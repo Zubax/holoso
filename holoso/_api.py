@@ -138,8 +138,9 @@ class Options:
     regalloc_effort: int = int(os.getenv("HOLOSO_REGALLOC_EFFORT", "10_000"))
     """
     How hard to search for the best register allocation, in annealing proposals (candidate moves) per decision: a
-    value's register, the operand order of a commutative operation, and the instance of an operation whose operator
-    has several. 0 skips the annealing and keeps the greedy starting allocation after one local-improvement pass.
+    value's register, the operand order of an operation that reads its operands either way round (a commutative one,
+    or a relation with a mirrored form), and the instance of an operation whose operator has several. 0 skips the
+    annealing and keeps the greedy starting allocation after one local-improvement pass.
     Better machines take longer to build.
     """
 

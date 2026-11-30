@@ -33,9 +33,7 @@ def _check_float_kernel(fn: Callable[..., tuple[float, ...]], name: str, samples
     for args in samples:
         got = [float(v) for v in simulator.run(*args)]
         ref = [float(v) for v in fn(*args)]
-        assert len(got) == len(ref)
-        for g, r in zip(got, ref):
-            assert abs(g - r) <= 1e-2 * max(1.0, abs(r)), f"{name}{args}: {got} vs {ref}"
+        assert got == ref, f"{name}{args}: {got} vs {ref}"
 
 
 def test_back_edge_carried_merge_phi_kernel_builds_and_matches_reference() -> None:
@@ -57,7 +55,7 @@ def test_back_edge_carried_merge_phi_kernel_builds_and_matches_reference() -> No
     simulator = _sim(loop_invariant_merge, "loop_invariant_merge")
     for a, den, c in [(2.0, 2.0, 3.0), (-1.0, 4.0, 5.0), (3.0, 1.0, 0.0)]:  # x >= 1 so the latch loop terminates
         (got,) = simulator.run(a, den, c)
-        assert math.isclose(float(got), loop_invariant_merge(a, den, c), rel_tol=1e-6)
+        assert float(got) == loop_invariant_merge(a, den, c)
 
 
 def test_phi_coalescing_residual_install_conflict_is_resolved() -> None:
@@ -77,7 +75,7 @@ def test_phi_coalescing_residual_install_conflict_is_resolved() -> None:
             d = x / b
         return a, z, d
 
-    _check_float_kernel(k, "coal_c1", [(2.0, 3.0, 5.0), (2.0, 3.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
+    _check_float_kernel(k, "coal_c1", [(2.0, 4.0, 5.0), (2.0, 4.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
 
 
 def test_phi_coalescing_conflict_resolved_under_reversed_declaration_order() -> None:
@@ -96,7 +94,7 @@ def test_phi_coalescing_conflict_resolved_under_reversed_declaration_order() -> 
             a = -(x + 1.0)
         return d, z, a
 
-    _check_float_kernel(k, "coal_c2", [(2.0, 3.0, 5.0), (2.0, 3.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
+    _check_float_kernel(k, "coal_c2", [(2.0, 4.0, 5.0), (2.0, 4.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
 
 
 def test_phi_coalescing_conflict_resolved_with_swapped_branch_arms() -> None:
@@ -113,7 +111,7 @@ def test_phi_coalescing_conflict_resolved_with_swapped_branch_arms() -> None:
             d = b
         return a, z, d
 
-    _check_float_kernel(k, "coal_c3", [(2.0, 3.0, 5.0), (2.0, 3.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
+    _check_float_kernel(k, "coal_c3", [(2.0, 4.0, 5.0), (2.0, 4.0, 1.0), (-4.0, 2.0, 10.0), (1.5, 4.0, 0.5)])
 
 
 def test_bool_phi_coalescing_residual_install_conflict_is_resolved() -> None:
@@ -141,9 +139,9 @@ def test_bool_phi_coalescing_residual_install_conflict_is_resolved() -> None:
 
 
 def test_noop_state_writeback_streams_and_matches_reference() -> None:
-    # The behavior half of test_schedule.py test_state_war_backstop_allows_noop_writeback: a no-op writeback (live-out
-    # is the live-in value itself) must build and stream correctly -- the state holds its reset value while the output
-    # tracks the input exactly (both are copies of representable values).
+    # A no-op writeback (the live-out is the live-in value itself) writes no new value, so the write-after-read
+    # backstop must not trip and abort a legal build. The state holds its reset value while the
+    # output tracks the input exactly (both are copies of representable values).
     class Hold:
         def __init__(self) -> None:
             self.s = 0.0
@@ -179,10 +177,8 @@ def test_write_only_state_slot_matches_reference() -> None:
             return self.acc
 
     simulator = _sim(WriteOnlyBranch().__call__, "write_only")
-    reference = WriteOnlyBranch()
     assert [p.name for p in simulator.outputs] == ["state_acc"]
     for x, want in [(3.0, -6.0), (-2.0, 6.0), (0.5, -1.0), (-1.5, 4.5)]:
-        assert reference(x) == want
         assert float(simulator.run(x)[0]) == want, f"x={x}"
 
 

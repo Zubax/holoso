@@ -16,6 +16,7 @@ _TCL = "run_vivado.tcl"
 _XDC = "ooc.xdc"
 _LOG = "vivado_run.log"  # our captured stdout; Vivado writes its own vivado.log in the same dir
 _UTIL = "utilization.rpt"
+_UTIL_HIERARCHY = "utilization_hierarchy.rpt"
 _TIMING = "worst_path.rpt"
 _ROUTE = "route_status.rpt"
 
@@ -95,6 +96,8 @@ def _tcl(top: str, part: str, verilog_paths: list[Path]) -> str:
             "route_design -directive Default -tns_cleanup",
             f"report_route_status -file {_ROUTE}",
             f"report_utilization -file {_UTIL}",
+            # By default the hierarchy omits cells under a primitive-count threshold, a small block RAM owner included.
+            f"report_utilization -hierarchical -hierarchical_min_primitive_count 0 -file {_UTIL_HIERARCHY}",
             f"report_timing -delay_type max -max_paths 1 -nworst 1 -file {_TIMING}",
             "",
         ]
@@ -119,6 +122,30 @@ def _parse_utilization(text: str) -> dict[str, ResourceUse]:
         if len(cells) >= 6 and cells[1] and cells[2].isdigit() and cells[-3].isdigit():
             resources[cells[1]] = ResourceUse(cells[1], int(cells[2]), int(cells[-3]))
     return resources
+
+
+def _block_ram_owners(text: str) -> dict[str, int]:
+    """
+    The hierarchical report's instance rows, indented two spaces a level, as `/`-joined paths with their RAMB36 and
+    RAMB18 counts, descendants included; a parenthesized row is its parent's own share and is left out.
+    """
+    lines = [line for line in text.splitlines() if line.startswith("|")]
+    # The header row comes first; a top module named `Instance` repeats the word in its own row.
+    start = next(index for index, line in enumerate(lines) if line.split("|")[1].strip() == "Instance")
+    header = [cell.strip() for cell in lines[start].split("|")]
+    ramb36, ramb18 = header.index("RAMB36"), header.index("RAMB18")
+    owners: dict[str, int] = {}
+    path: list[str] = []
+    for line in lines[start + 1 :]:
+        cells = line.split("|")
+        name = cells[1].rstrip()
+        stripped = name.lstrip()
+        if stripped.startswith("("):
+            continue
+        depth = (len(name) - len(stripped) - 1) // 2
+        path[depth:] = [stripped]
+        owners["/".join(path)] = int(cells[ramb36]) + int(cells[ramb18])
+    return owners
 
 
 def _parse(flow: VivadoArtix7Flow, directory: Path) -> SynthReport:
@@ -147,5 +174,12 @@ def _parse(flow: VivadoArtix7Flow, directory: Path) -> SynthReport:
         slack_ns=slack_ns,
         resources=resources,
         artifact_dir=directory,
-        logs=[directory / _LOG, directory / _TIMING, directory / _UTIL, directory / _ROUTE],
+        logs=[
+            directory / _LOG,
+            directory / _TIMING,
+            directory / _UTIL,
+            directory / _UTIL_HIERARCHY,
+            directory / _ROUTE,
+        ],
+        block_ram_owners=_block_ram_owners((directory / _UTIL_HIERARCHY).read_text(errors="replace")),
     )

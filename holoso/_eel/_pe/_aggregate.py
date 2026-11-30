@@ -100,25 +100,28 @@ def static_index(origin: Origin, value: Value, what: str) -> int:
             reject(origin, f"{what} must be a compile-time constant int")
 
 
-def index_read(origin: Origin, base: Value, axis: ResolvedAxis) -> Value:
-    """`b[i]` or `b[lo:hi]`; a sliced axis arrives as its resolved `(lo, hi)` bounds pair."""
+def index_read(origin: Origin, base: Value, axis: ResolvedAxis, *, prefix: bool) -> Value:
+    """
+    `b[i]` or `b[lo:hi]`; a sliced axis arrives as its resolved `(lo, hi)` bounds pair. A `prefix` read is a step of a
+    read path short of its end, whose result is bound to no handle, so it shares nothing.
+    """
     match base:
         case SequenceValue(items=items):
             if isinstance(axis, tuple):
                 lo, hi = axis
                 taken = items[lo:hi]
                 for item in taken:
-                    if isinstance(item, AGGREGATES):
+                    if isinstance(item, AGGREGATES) and not prefix:
                         share(item)
                 return SequenceValue(taken, Allocation())
             position = static_index(origin, axis, "a subscript index")
             item = items[resolved_index(origin, position, len(items), a_kind(base))]
-            if isinstance(item, AGGREGATES):
+            if isinstance(item, AGGREGATES) and not prefix:
                 share(base)
                 share(item)
             return item
         case TensorValue(shape=shape):
-            return _tensor_read(origin, base, (axis, *[(None, None)] * (len(shape) - 1)))
+            return _tensor_read(origin, base, (axis, *[(None, None)] * (len(shape) - 1)), prefix=prefix)
         case _ if isinstance(axis, tuple):
             reject(origin, f"{a_kind(base)} cannot be sliced")
         case Opaque(name=name):
@@ -127,14 +130,17 @@ def index_read(origin: Origin, base: Value, axis: ResolvedAxis) -> Value:
             reject(origin, f"{a_kind(base)} is not subscriptable")
 
 
-def multi_index_read(origin: Origin, base: Value, axes: tuple[ResolvedAxis, ...]) -> Value:
-    """The `m[i, j]` / `m[:, k]` / `m[a:b, c:d]` read; a trailing axis the subscript leaves out is taken whole."""
+def multi_index_read(origin: Origin, base: Value, axes: tuple[ResolvedAxis, ...], *, prefix: bool) -> Value:
+    """
+    The `m[i, j]` / `m[:, k]` / `m[a:b, c:d]` read; a trailing axis the subscript leaves out is taken whole. A
+    `prefix` read shares nothing, as `index_read`'s does not.
+    """
     if not isinstance(base, TensorValue):
         reject(origin, f"too many indices: a multi-axis subscript works only on an array, not {a_kind(base)}")
     rank = len(base.shape)
     if len(axes) > rank:
         reject(origin, f"too many indices for an array: the array is {rank}-D, got {len(axes)}")
-    return _tensor_read(origin, base, (*axes, *[(None, None)] * (rank - len(axes))))
+    return _tensor_read(origin, base, (*axes, *[(None, None)] * (rank - len(axes))), prefix=prefix)
 
 
 def axis_position(origin: Origin, index: Value, dim: int) -> int:
@@ -150,7 +156,7 @@ def resolved_index(origin: Origin, position: int, length: int, what: str) -> int
     return resolved
 
 
-def _tensor_read(origin: Origin, base: TensorValue, axes: tuple[ResolvedAxis, ...]) -> Value:
+def _tensor_read(origin: Origin, base: TensorValue, axes: tuple[ResolvedAxis, ...], *, prefix: bool) -> Value:
     """An indexed axis drops out of the result and a sliced one stays, so indexing every axis reads a leaf."""
     selections: list[list[int]] = []
     kept: list[int] = []
@@ -169,6 +175,8 @@ def _tensor_read(origin: Origin, base: TensorValue, axes: tuple[ResolvedAxis, ..
     if not kept:
         assert len(picked) == 1
         return picked[0]
+    if prefix:
+        return TensorValue(tuple(kept), base.family, picked, base.allocation)
     return derive(base, tuple(kept), picked)
 
 

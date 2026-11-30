@@ -6,7 +6,7 @@ from typing import assert_never
 from .._util import BlockId, ValueId
 from ._const import BoolConst, Const, FloatConst, IntConst
 from ._operators import Operator
-from ._types import BoolType, FloatType, Type
+from ._types import BoolType, Type
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,9 +303,6 @@ class HirBuilder:
     def state_read(self, slot: str, type: Type) -> ValueId:
         # Interned globally: repeated live-in reads of a slot share one value, resident from the initiation start.
         return self._global(StateRead(slot, type))
-
-    def float_state_read(self, slot: str) -> ValueId:
-        return self.state_read(slot, FloatType())
 
     def state_slot(self, name: str, reset_value: Const, live_out: ValueId) -> None:
         assert reset_value.type == self.type_of(live_out)

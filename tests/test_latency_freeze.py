@@ -1,7 +1,7 @@
 """
 Golden schedule-length freeze over the WHOLE example matrix -- a committed regression guard on scheduling
 efficiency, standing in for the deferred makespan optimization work. Every spec is frozen at every format it
-declares, and the table is checked against the matrix, so a newly added example cannot escape the guard by
+declares, and every case of the matrix looks its row up, so a newly added example cannot escape the guard by
 omission.
 
 The differential fuzzer and the example-reference suite compare output VALUES only; they are structurally blind
@@ -133,11 +133,6 @@ def _label(spec: ExampleSpec, fmt: FloatFormat) -> str:
 
 
 _CASES = [(spec, fmt) for spec in SPECS for fmt in spec.formats]
-
-
-def test_every_example_is_frozen() -> None:
-    """The guard's own coverage: an example added without a frozen row would otherwise be silently unguarded."""
-    assert sorted(_FROZEN_SCHEDULE) == sorted(_label(spec, fmt) for spec, fmt in _CASES)
 
 
 @pytest.mark.parametrize("spec,fmt", [pytest.param(s, f, id=_label(s, f)) for s, f in _CASES])

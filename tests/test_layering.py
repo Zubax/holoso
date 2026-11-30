@@ -1,7 +1,7 @@
 """
 The compiler's layers depend one way: MIR on HIR and the operators, LIR on MIR and the operators, the backends on
-LIR and MIR. The transitive closures pin the two edges that can be pinned; LIR and the backends reach HIR through MIR
-by design, so they are pinned by their direct imports instead.
+LIR and MIR. The transitive closures pin the edges that can be pinned; LIR and the backends reach HIR through MIR by
+design, so they are pinned by their direct imports instead.
 """
 
 import ast
@@ -45,11 +45,18 @@ def test_mir_never_reaches_lir() -> None:
     assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
 
 
-def test_hir_never_reaches_mir_or_lir() -> None:
+def test_hir_never_reaches_the_front_end_mir_or_lir() -> None:
     offenders = {
-        module: forbidden_imports(module, "holoso._mir") + forbidden_imports(module, "holoso._lir")
+        module: forbidden_imports(module, "holoso._eel")
+        + forbidden_imports(module, "holoso._mir")
+        + forbidden_imports(module, "holoso._lir")
         for module in _modules("_hir")
     }
+    assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
+
+
+def test_operators_never_reach_hir() -> None:
+    offenders = {module: forbidden_imports(module, "holoso._hir") for module in _modules("_operators")}
     assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
 
 

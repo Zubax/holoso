@@ -32,9 +32,8 @@ def collapse_signs(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, F
 def collapse_bool_inversions(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, BoolInversion]:
     """
     Peel a chain of semantic NOT operations, returning the base value and the combined inversion -- the boolean dual
-    of collapse_signs. Folding happens on the CONSUMER side only: a NOT over a comparison must never flip
-    the producer's tap conditioner (two taps of one comparator port with different inversions cannot fuse and would
-    serialize two firings), and consumer-side folding keeps one shared producer for both polarities of a value.
+    of collapse_signs. Folding happens on the CONSUMER side only, which keeps one shared producer, and one register,
+    for both polarities of a value.
     """
     invert = False
     node = nodes[vid]

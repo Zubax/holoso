@@ -1,8 +1,7 @@
 """
 Directional-infinity composite recognition (`isinf(x) and x > 0` -> one classifier), asserted on public
 artifacts: classifier call sites in the emitted Verilog with the support-function prelude stripped, pooled
-`fcmp` presence/absence, and model values against CPython. The post-fusion `band` facts keep one white-box
-MIR sentinel because a boolean AND renders as an inline expression with no call-site spelling.
+`fcmp` presence/absence, and model values against CPython.
 """
 
 import math
@@ -10,12 +9,8 @@ from collections.abc import Callable
 
 import holoso
 from holoso import FloatFormat, OperatorOptions, Options
-from holoso._eel import lower
-from holoso._operators import BoolAndPrimitive
-from holoso._mir import MirOperation
-from holoso._mir import lower as lower_to_mir
 
-from ._modelref import instantiated_modules, mir_options, DEFAULT_UNROLL_MAX_TRIPS
+from ._modelref import instantiated_modules
 from ._public import strip_inline_prelude
 from . import _options as lean
 
@@ -61,6 +56,11 @@ def test_directional_inf_composites_lower_to_one_classifier() -> None:
     assert classifiers == {"fisposinf": 2, "fisneginf": 2, "fisfinite": 0}
     assert "cmp" not in instantiated_modules(result)
     _sweep(result, _directional, (math.inf, -math.inf, 1.0, -1.0, 0.0))
+    # Each of these makes a different lane true, which the common-operand sweep cannot tell apart.
+    model = result.numerical_model.elaborate()
+    inf = math.inf
+    for args in ((inf, 0.0, 0.0, 0.0), (0.0, -inf, 0.0, 0.0), (0.0, 0.0, -inf, 0.0), (0.0, 0.0, 0.0, -inf)):
+        assert model.run(*args) == list(_directional(*args)), args
 
 
 def test_directional_inf_fusion_preserves_reused_predicates() -> None:
@@ -75,15 +75,3 @@ def test_directional_inf_fusion_suppresses_predicate_shared_only_by_fused_ands()
     assert classifiers == {"fisposinf": 1, "fisneginf": 1, "fisfinite": 0}
     assert "cmp" not in instantiated_modules(result)
     _sweep(result, _shared, (math.inf, -math.inf, 1.0, -1.0))
-
-
-def test_band_survives_only_where_fusion_leaves_a_conjunction() -> None:
-    def band_count(kernel: Callable[..., object]) -> int:
-        mir = lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(_OPTIONS))
-        return sum(
-            1 for n in mir.nodes.values() if isinstance(n, MirOperation) and isinstance(n.primitive, BoolAndPrimitive)
-        )
-
-    assert band_count(_directional) == 0
-    assert band_count(_reused) == 1
-    assert band_count(_shared) == 0

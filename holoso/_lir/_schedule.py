@@ -3,10 +3,10 @@ Software-pipelined (zero-bubble) list scheduling over selected MIR.
 
 The hardware operators' latencies are static and data-independent, so the whole schedule is computed here at compile
 time and the backend controller is just a cycle counter replaying it. The scheduling unit is the FIRING: operations
-sharing one block, primitive, operands, and operand conditioners while tapping distinct output ports fuse into a
-single firing (a multi-output module computes all its results at once), so each member value gets the same issue
-cycle and bound instance. Pooled primitives contend for their operator's physical instances through per-instance busy
-windows; inline primitives are independent gates.
+sharing one block, drive, operands, and operand conditioners fuse into a single firing (a multi-output module
+computes all its results at once), so each member value gets the same issue cycle and bound instance. Pooled
+primitives contend for their operator's physical instances through per-instance busy windows; inline primitives are
+independent gates.
 
 Every firing issues from cycle 0, reclaiming each block's first control word: inputs and other block-resident operands
 load into the register array before that word reaches the datapath, so a consumer reads them from the first cycle.
@@ -65,19 +65,12 @@ def _scheduled_operands(nodes: dict[ValueId, MirNode], vid: ValueId, schedulable
     return [operand for operand in _op(nodes, vid).operands if operand in schedulable]
 
 
-def _port(nodes: dict[ValueId, MirNode], vid: ValueId) -> str:
-    primitive = _op(nodes, vid).primitive
-    assert isinstance(primitive, PooledPrimitive)
-    return primitive.output_name
-
-
 def _fuse_block_firings(nodes: dict[ValueId, MirNode], schedulable: set[ValueId]) -> dict[ValueId, list[ValueId]]:
     """
     Group one block's pooled operations into firings: leader (smallest member id) -> members.
-    Operations fuse when they share the drive, operands, and operand conditioners while tapping DISTINCT output ports
-    -- one module firing computes them all. Two taps of the same port (e.g. a flag and its inversion) do not fuse:
-    each output-port lane writes once per firing, so they become separate firings serialized by instance
-    contention. Inline operations enter the result directly as singleton firings -- they never group.
+    Operations fuse when they share the drive, operands, and operand conditioners -- one module firing computes them
+    all, and two members tapping one port land it in two registers. Inline operations enter the result directly as
+    singleton firings -- they never group.
     """
     firings: dict[ValueId, list[ValueId]] = {}
     by_key: dict[_FiringKey, list[ValueId]] = {}
@@ -89,17 +82,7 @@ def _fuse_block_firings(nodes: dict[ValueId, MirNode], schedulable: set[ValueId]
         key: _FiringKey = (node.primitive.drive, node.operands, node.operand_conditioners)
         by_key.setdefault(key, []).append(vid)
     for members in by_key.values():
-        open_groups: list[tuple[set[str], list[ValueId]]] = []  # (ports taken, members) per firing being assembled
-        for vid in members:  # ascending id order keeps the grouping deterministic
-            port = _port(nodes, vid)
-            group = next((g for g in open_groups if port not in g[0]), None)
-            if group is None:
-                group = (set(), [])
-                open_groups.append(group)
-            group[0].add(port)
-            group[1].append(vid)
-        for _ports, group_members in open_groups:
-            firings[min(group_members)] = group_members
+        firings[members[0]] = members  # ascending id order: the leader is the smallest
     return firings
 
 

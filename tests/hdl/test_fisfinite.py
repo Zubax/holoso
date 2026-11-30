@@ -33,6 +33,9 @@ async def holoso_fisfinite_cocotb(dut: Any) -> None:
     for x in (0x7FC00001, 0xFFC00001):
         await check(x)
 
+    for bit in range(8):  # every exponent short of all-ones by one bit, so the check must read each bit
+        await check(F32_EXP_MASK ^ (1 << (23 + bit)))
+
 
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_holoso_fisfinite(sim: str) -> None:

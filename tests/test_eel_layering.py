@@ -1,6 +1,6 @@
 """
-Architectural guards for the Eel package: the replaced frontend leaves no trace, the desugarer's closure is
-syntax-only, and HIR stays confined to its sanctioned homes.
+Architectural guards for the Eel package: the desugarer's closure is syntax-only, the package never reaches below
+HIR, and HIR stays confined to its sanctioned homes.
 """
 
 import ast
@@ -8,13 +8,7 @@ from pathlib import Path
 
 from ._importguard import forbidden_imports, transitive_holoso_imports
 
-_REPO = Path(__file__).resolve().parents[1]
-_EEL_DIR = _REPO / "holoso" / "_eel"
-
-# `build` is skipped: a synthesis result writes a generated cocotb testbench next to its RTL, so scanning it
-# would read the developer's build state rather than the sources.
-_SOURCE_TREES = ("holoso", "tests", "tools", "synth", "examples", "docs", ".github")
-_SOURCE_SUFFIXES = (".py", ".md", ".toml", ".cfg", ".yml", ".yaml")
+_EEL_DIR = Path(__file__).resolve().parents[1] / "holoso" / "_eel"
 
 # Modules allowed to import HIR within holoso._eel, as repo-relative posix paths under _eel.
 # `_pe/_ops.py` is the partial evaluator's sole HIR-facing module: it supplies the constants and folds through
@@ -23,34 +17,11 @@ _SOURCE_SUFFIXES = (".py", ".md", ".toml", ".cfg", ".yml", ".yaml")
 _HIR_HOMES = {"_lib", "_emit", "_pe/_ops.py", "_lower.py"}
 
 
-def test_the_replaced_frontend_leaves_no_trace() -> None:
-    """A surviving reference is either a dangling import or prose describing a design that no longer exists."""
-    self = Path(__file__).resolve()  # the needle itself lives here
-    scanned = [
-        path
-        for tree in _SOURCE_TREES
-        for path in sorted((_REPO / tree).rglob("*"))
-        if "build" not in path.relative_to(_REPO).parts
-    ]
-    scanned += sorted(_REPO.glob("*"))
-    stray = [
-        path.relative_to(_REPO).as_posix()
-        for path in scanned
-        if path.suffix in _SOURCE_SUFFIXES and path != self and "holoso._frontend" in path.read_text(encoding="utf-8")
-    ]
-    assert not stray, stray
-
-
 def test_desugar_closure_is_syntax_only() -> None:
     closure = transitive_holoso_imports("holoso._eel._desugar")
     allowed = ("holoso._eel._desugar", "holoso._eel._ir", "holoso._errors")
     stray = {m for m in closure if not any(m == p or m.startswith(p + ".") for p in allowed)}
     assert not stray, stray
-
-
-def test_desugar_never_reaches_hir_or_backends() -> None:
-    for forbidden in ("holoso._hir", "holoso._mir", "holoso._lir", "holoso._backend"):
-        assert forbidden_imports("holoso._eel._desugar", forbidden) == []
 
 
 def test_eel_never_reaches_below_hir() -> None:

@@ -237,8 +237,13 @@ class SliceSel:
 
 @dataclass(frozen=True, slots=True)
 class IndexRead:
+    """
+    `b[i]` or `b[lo:hi]`. A base that is itself a subscript is the prefix of a read path (`m[i][j]`): its value is
+    bound to no handle, so reading through it shares nothing, as the prefix of a store path does not.
+    """
+
     origin: Origin
-    base: Atom
+    base: Atom | IndexRead | MultiIndexRead
     index: Atom | SliceSel
 
 
@@ -251,7 +256,7 @@ class MultiIndexRead:
     """
 
     origin: Origin
-    base: Atom
+    base: Atom | IndexRead | MultiIndexRead
     axes: tuple[Atom | SliceSel, ...]
 
 

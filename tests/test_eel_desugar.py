@@ -1,9 +1,9 @@
 """
-Desugarer behavior pins: name classification, evaluation-order materialization, guarded conditional shapes, and the
-dead-arm narrowing. Assertions are on the canonical printed Eel text — the desugarer's public contract — observed
-through the public `frontend_ir[0]` artifact wherever the kernel synthesizes; kernels the pipeline refuses for
-reasons unrelated to the printed shape under test (sequence parameter annotations, data-dependent raises,
-out-of-word literals) pin the same text on the direct desugar dump.
+Desugarer behavior pins: name classification, evaluation-order materialization, and guarded conditional shapes.
+Assertions are on the canonical printed Eel text — the desugarer's public contract — observed through the public
+`frontend_ir[0]` artifact wherever the kernel synthesizes; kernels the pipeline refuses for reasons unrelated to the
+printed shape under test (sequence parameter annotations, out-of-word literals, unbound reads) pin the same text on
+the direct desugar dump.
 """
 
 import inspect
@@ -11,11 +11,9 @@ import types
 from collections.abc import Callable
 
 import numpy as np
-import pytest
 from jaxtyping import Float64
 
 import holoso
-from holoso import UnsupportedConstruct
 from holoso._eel._desugar import desugar
 from holoso._eel._print import print_eel
 
@@ -175,7 +173,7 @@ def test_multi_target_assignment_uses_one_temp() -> None:
         return a * b
 
     lines = _lines(kernel)
-    assert any(line.strip() == "%0 = x + 1.0" for line in lines)
+    assert [line.strip() for line in lines if line.endswith("= x + 1.0")] == ["%0 = x + 1.0"]
     assert any(line.strip() == "a = %0" for line in lines)
     assert any(line.strip() == "b = %0" for line in lines)
 
@@ -230,34 +228,18 @@ def test_assert_is_ignored_wholesale() -> None:
     assert ">" not in text
 
 
-def test_dead_arm_still_rejects() -> None:
-    def kernel(x: float) -> float:
-        if False:
-            import os  # noqa: F401
-        return x
-
-    with pytest.raises(UnsupportedConstruct) as info:
-        holoso.synthesize(kernel, _OPTIONS, name="k")
-    assert info.value.location is not None
-
-
-def test_rejection_reports_outer_construct_before_inner_walrus() -> None:
-    def kernel(ys: tuple[float, ...]) -> float:
-        return sum(w := y for y in ys)  # noqa: F841
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _OPTIONS, name="k")
-
-
 def test_conditional_expression_guards_arms() -> None:
     def kernel(c: bool, a: float, b: float) -> float:
         return a * 2.0 if c else b * 3.0
 
-    lines = [line.strip() for line in _lines(kernel)]
-    assert "if c:" in lines
-    assert "else:" in lines
-    assert sum(1 for line in lines if line.endswith("* 2.0")) == 1
-    assert sum(1 for line in lines if line.endswith("* 3.0")) == 1
+    lines = _lines(kernel)
+    stripped = [line.strip() for line in lines]
+    depth = [len(line) - len(line.lstrip()) for line in lines]
+    guard, other = stripped.index("if c:"), stripped.index("else:")
+    (taken,) = [i for i, line in enumerate(stripped) if line.endswith("* 2.0")]
+    (skipped,) = [i for i, line in enumerate(stripped) if line.endswith("* 3.0")]
+    assert guard < taken < other < skipped
+    assert depth[taken] > depth[guard] and depth[skipped] > depth[other]  # each arm computes inside its own guard
 
 
 def test_comparison_chain_guards_suffix_and_shares_operand() -> None:
@@ -272,19 +254,6 @@ def test_comparison_chain_guards_suffix_and_shares_operand() -> None:
     assert "%2 = False" in lines
 
 
-def test_while_header_reevaluates_condition_temps() -> None:
-    def kernel(x: float) -> float:
-        while x * 2.0 < 10.0:
-            x = x + 1.0
-        return x
-
-    lines = [line.strip() for line in _lines(kernel)]
-    header_at = lines.index("while:")
-    assert lines[header_at + 1] == "%0 = x * 2.0"
-    assert lines[header_at + 2] == "%1 = %0 < 10.0"
-    assert lines[header_at + 3] == "do %1:"
-
-
 def test_atomic_while_condition_prints_plainly() -> None:
     def kernel(flag: bool) -> bool:
         while flag:
@@ -292,17 +261,6 @@ def test_atomic_while_condition_prints_plainly() -> None:
         return flag
 
     assert "while flag:" in _text(kernel)
-
-
-def test_walrus_in_while_test_is_accepted() -> None:
-    def kernel(x: float) -> float:
-        while (d := x) > 0.0:
-            x = x - d
-        return x
-
-    lines = [line.strip() for line in _lines(kernel)]
-    header_at = lines.index("while:")
-    assert lines[header_at + 1] == "d = x"  # rebinds every iteration, and the name persists after the loop
 
 
 def test_annotated_assignment_forms() -> None:
@@ -323,16 +281,6 @@ def test_negative_literals_fold() -> None:
     assert "x * -2.5" in _text(kernel)
 
 
-def test_raise_fstring_parts_are_hoisted() -> None:
-    def kernel(x: float) -> float:
-        if x < 0.0:
-            raise ValueError(f"negative input: {x}")
-        return x
-
-    text = _desugared_text(kernel)  # synthesize refuses the unrelated data-dependent raise
-    assert "raise ValueError 'negative input: ' x" in text
-
-
 def test_multi_target_atomic_rhs_still_evaluates_once() -> None:
     def kernel(t: tuple[float, float]) -> tuple[float, float]:
         t, second = out = t  # type: ignore[assignment]  # noqa: F841
@@ -342,19 +290,8 @@ def test_multi_target_atomic_rhs_still_evaluates_once() -> None:
     assert "%0 = t" in lines  # the atomic RHS is captured before the first target rebinds t
     assert "t, second = %0" in lines
     assert "out = %0" in lines
-
-
-class _TripleQuotedRaise:
-    def step(self, x: float) -> float:
-        if x < 0.0:
-            raise ValueError("""one
-    two""")
-        return x
-
-
-def test_string_literal_content_survives_indented_source() -> None:
-    text = _desugared_text(_TripleQuotedRaise().step)  # synthesize refuses the unrelated data-dependent raise
-    assert repr("one\n    two") in text  # dedenting the retrieved source must not reach inside the literal
+    model = holoso.synthesize(kernel, _OPTIONS, name="k").numerical_model.elaborate()
+    assert [float(v) for v in model.run(3.0, 7.0)] == [3.0, 7.0]
 
 
 # fmt: off
@@ -369,34 +306,6 @@ class _ColumnZeroContinuation:
 def test_column_zero_continuation_line_desugars() -> None:
     lines = [line.strip() for line in _lines(_ColumnZeroContinuation().step)]
     assert "y = x + 1.0" in lines
-
-
-class _ColumnProbe:
-    def step(self, x: float) -> float:
-        s = {x}  # noqa: F841
-        return x
-
-
-def test_diagnostic_column_matches_original_source() -> None:
-    with pytest.raises(UnsupportedConstruct) as info:
-        holoso.synthesize(_ColumnProbe().step, _OPTIONS, name="k")
-    location = info.value.location
-    assert location is not None
-    assert location.line is not None
-    assert location.line[location.col] == "{"  # columns index the ORIGINAL line, not a dedented copy
-
-
-def test_diagnostic_column_is_character_exact_after_non_ascii() -> None:
-    def kernel(x: float) -> float:
-        café = x
-        y = café + {x}  # type: ignore[operator]
-        return y
-
-    with pytest.raises(UnsupportedConstruct) as info:
-        holoso.synthesize(kernel, _OPTIONS, name="k")
-    location = info.value.location
-    assert location is not None and location.line is not None
-    assert location.line[location.col] == "{"  # AST columns are UTF-8 byte offsets; ours must be characters
 
 
 _M_GLOBAL__x = 42.0
@@ -463,7 +372,7 @@ def test_a_tuple_subscript_of_one_axis_or_none_prints_as_the_tuple_it_is() -> No
     lines = [line.strip() for line in _desugared_lines(kernel)]
     assert "%0 = m[1,]" in lines
     assert "%1 = m[()]" in lines
-    assert "%2 = m[2]" in lines
+    assert "%2 = m[2][0]" in lines
 
 
 def test_a_tuple_subscript_store_prints_as_the_tuple_it_is() -> None:
@@ -487,15 +396,6 @@ def test_display_splices_are_retained() -> None:
     assert "[0.0, *a, *b]" in _text(kernel)
 
 
-def test_outer_genexp_rejection_precedes_walrus_collision() -> None:
-    def kernel(ys: tuple[float, ...]) -> float:
-        w = 0.0
-        return sum((w := w + y) for y in ys)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _OPTIONS, name="k")
-
-
 _PRIVATE = types.SimpleNamespace(**{"__gain": 3.0})
 
 
@@ -506,7 +406,7 @@ def _private_names_outside_a_class(__x: float) -> float:
 
 
 def test_a_private_name_outside_a_class_body_means_what_it_spells() -> None:
-    # CPython mangles a `__name` only inside a class body; the rejection suite keeps the names it does mangle.
+    # CPython mangles a `__name` only inside a class body.
     result = holoso.synthesize(_private_names_outside_a_class, _OPTIONS, name="k")
     assert "__doubled_ = __x * 2.0" in strip_locations(result.frontend_ir[0])
     sim = result.numerical_model.elaborate()

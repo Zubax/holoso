@@ -21,6 +21,17 @@ compile-time integer, so a later `v[i]` is refused as a non-static index. Only t
 loop computes correctly. Exactness needs a fold-aware carried set, which the loop setup cannot have without
 interpreting the body first.
 
+The same carried set takes a local array whole: a data-dependent loop that stores into one element (`v[1] = ...`)
+carries every element, so the ones it never writes stop being compile-time constants. The loop computes correctly but
+builds more than it needs -- `x ** v[0]` with `v[0] == 2.0` untouched builds the general power path (`fexp2`, `flog2`)
+instead of a multiplication -- and an untouched element used as an index is refused as a non-static subscript.
+Keeping the constant in an array of its own is the rewrite. Exactness needs the carried set per element.
+
+A chained subscript reads through its prefix without sharing it (`m[1][j] = m[0][k] + x` is admitted), but only while
+every selector after the prefix is a name or a literal. A computed selector (`m[0][j + 1]`) runs after the prefix, as
+in CPython, so the prefix is taken into a temp first, and that temp counts as a second handle: the store is refused as
+shared. `m[0, j + 1]` is the rewrite. Lifting it needs a desugarer temp that is not a handle.
+
 Re-installing a tensor derivation into the state attribute it came from (`self.P = self.P.T`) is refused by the
 state-disjointness rule even though the slot is fully overwritten, because the derivation shares its source's storage.
 The diagnostic names the fix (`np.array(self.P.T)`); lifting it needs the install check to see that the source and the
@@ -36,6 +47,19 @@ join a branch only when every arm agrees in kind; a comprehension `if` filter or
 `True` header is decidable on every trip, so the loop unrolls until the budget stops it, while a runtime `break` opens
 an exit lane without ever closing the fall path. The exit condition belongs in the header. This is deliberate --
 every cheap detector for the shape misfires on the legitimate counter-spelled loop.
+
+A statement behind a pending `break` or `return` is emitted once per arm that reaches it, and the copies are not drawn
+from the graph expansion budget, so they double with every unrolled trip or early return. Eight trips of
+`if x < y: x = x + 1.0; continue`, `x = x - y`, `if x < 0.5: break` make 1,532 HIR blocks, and twenty-four run out of
+6 GB; a helper of eight `if a > i: if b < i: return i` makes as many. A flat `break` and the root's own returns grow
+linearly, and `unroll_max_trips=0` avoids it for a loop whose index need not be static. The Eel is a tree, where arms
+that rejoin ahead of a pending exit have no common continuation; a residual region with a named exit, as a frame is for
+a return out of a loop, would give them one.
+
+State seeding scans every readable method of a component's class, reached or not, so an unreached setter makes its
+attribute a runtime value and can refuse a kernel that needs it as a constant; a write in a function a decorator
+forwards to is not scanned at all and is refused as unseeded. Seeding from reached writes alone, re-running when a
+run reaches a new one, would remove both and would also free the held audit items that only fail through seeding.
 
 A state attribute's shape and type come from the reset snapshot, so a field annotation contradicting it
 (`P: Float64[np.ndarray, "2 2"]` on an instance holding a 3x3) is documentation rather than a checked declaration.
@@ -62,19 +86,34 @@ Gaining here needs overlap across a multi-predecessor edge.
 ### Interference that keeps a copy-only arm
 
 A copy-only arm, such as an empty `continue` path, keeps its frame when its phi-arm copy cannot coalesce, and the
-allocator has no live-range splitting to make it coalesce. In three nested `while` loops whose middle-loop value stays
+allocator splits a live range only where an operation produces it (a second landing at the producer), never a phi's,
+which is what such an arm carries. In three nested `while` loops whose middle-loop value stays
 live across the innermost loop, each of the middle loop's two `continue` arms pays a frame, 4 cycles per middle-loop
 trip (80, 652 and 1307 cycles at n = 1, 3 and 4). A variant with an unchanged innermost carry (`b = b * 1.0`) folds to
 this kernel and pays the same, although the carry's phi, were it kept, would hold the two ranges apart and save those
 cycles (76, 616 and 1243).
 
-### Arm-threading trial cost
+### A coalescing conflict forbids its whole class
 
-Arm threading judges each candidate by rescheduling and reconverging the whole graph, so build time grows with the
-candidate count times the graph size: negligible on every example, but a generated 4,896-block kernel with 1,693
-threadable arms spends about 13 minutes in it at regalloc effort 0 (0.45 s per candidate). A candidate's effect is
-local to its predecessor's frame and the merge phi's interference, so an incremental judgement is possible; it is
-deferred until a real kernel needs it.
+Where the final interference shows a coalescing class conflicting with itself, every merge of the class is given up,
+the sound ones included. A flag set before a loop and again in its body (`matched = not different` on one branch arm,
+then `matched = sample + i <= threshold` every trip) loses the loop's merge along with the arm's and copies the flag
+every trip, 92 cycles against 87 over five trips. Giving up the guilty merge alone needs the conflict traced to it.
+
+### Rewrites that pay only together
+
+The layout trial judges one candidate at a time, so a landing and a threading that shorten a path only in combination
+are both declined: `alarm = sample > threshold`, `in_range = not alarm`, `if alarm: alarm = fallback > limit` ahead of a
+counted loop keeps a four-cycle arm (37 cycles against 33).
+
+### Layout trial cost
+
+Arm threading and landing a merge arm at its producer judge each candidate by rescheduling and reconverging the whole
+graph, so build time grows with the candidate count times the graph size: negligible on every example, but a generated
+4,896-block kernel with 1,693 threadable arms spends about 13 minutes in threading at regalloc effort 0 (0.45 s per
+candidate). Each landing candidate, a predecessor with residual arms a producer's write can carry, adds a trial of
+its own. A candidate's effect is local to its predecessor's frame and the merge phi's interference, so an incremental
+judgement is possible; it is deferred until a real kernel needs it.
 
 ### Primitive-aware binding
 
@@ -106,7 +145,7 @@ We need inline primitives and lower comparisons against zero through them:
   Exponent is needed always to handle `-0.0` correctly; it is cheap because always narrow.
 
 The integer absolute value then needs no operator of its own: it lowers to the saturating `0 + x` and `0 - x` and an
-inline select between them on the sign test, which removes `holoso_iabss`.
+inline select between them on the sign test, which removes the `iabss` operator.
 
 ### An early product output on the fused multiply-add
 
@@ -122,6 +161,28 @@ would then tap that firing instead of taking a multiplier, as a comparison taps 
 
 Running plain multiplications on the same output would let a kernel with `ffma` do without `fmul`,
 and enable kernels with both to achieve greater issue parallelism.
+
+### A shared firing lands all its results at once
+
+Operations of one drive over the same operands are one firing, which saves an issue slot but lands every result at
+the commit: `if a < b: ...; if b < a: ...` (or `if a > b: ...`, the same firing's other flag) holds both flags in two
+boolean registers where two firings could land the second after the first's last read and reuse one. Measured over
+368 random single-comparator builds, 3 pay a register (10 of 476 in a sample of if-converted builds, where 2 save one
+and 26 are faster); with two comparators a split buys none and costs an instance in 28; on signal_window the shared
+firing saves a wide register. Splitting where it pays needs a register allocation per candidate firing, which the
+build cannot afford today.
+
+### A relation and its complement are folded too late
+
+`a < b and a >= b` builds a comparator and takes five cycles, while `p = a < b` with `p and not p` folds to a constant.
+Comparisons are related to one another only as MIR settles their polarity, after the HIR folds have run; folding the
+first form needs an HIR identity that reads `a >= b` as `not (a < b)`.
+
+### Landing a merge arm at its producer
+
+A merge arm that cannot coalesce lands at its producer only where its value is an operation result under the identity
+or a boolean inversion: a float arm's sign is never written at a producer, and an input, a state read, a constant or a
+phi has no producer to land it, so those copies stay.
 
 ### Sign-insensitive operands as an HIR identity
 
@@ -169,8 +230,3 @@ wherever the ROM depth is a power of two, or a separate error flag accompanies i
 
 `holoso_support_inline.vh` is spliced into every kernel module. Its helpers are all very simple expressions, and each
 inline primitive could render its own through `verilog_expr()`, as some already do, retiring the header.
-
-- State seeding scans every readable method of a component's class, reached or not, so an unreached setter makes its
-  attribute a runtime value and can refuse a kernel that needs it as a constant; a write in a function a decorator
-  forwards to is not scanned at all and is refused as unseeded. Seeding from reached writes alone, re-running when a
-  run reaches a new one, would remove both and would also free the held audit items that only fail through seeding.

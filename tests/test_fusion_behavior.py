@@ -79,7 +79,10 @@ def unguarded_unrolled(x: float, y: float) -> float:
 def test_a_settled_guard_costs_no_cycle_in_each_unrolled_trip() -> None:
     guarded_latency = _synthesize(guarded_unrolled).latency
     assert guarded_latency == _synthesize(unguarded_unrolled).latency
-    assert _cycles(guarded_unrolled, [(1.5, 1.0), (-2.0, -1.0)]) == [guarded_latency[0]] * 2
+    # Factors that move the accumulator on every trip, so a dropped trip changes the answer the cycle count reads.
+    vectors: list[tuple[float | int, ...]] = [(1.5, 0.5), (-2.0, 2.0)]
+    for kernel in (guarded_unrolled, unguarded_unrolled):
+        assert _cycles(kernel, vectors) == [guarded_latency[0]] * 2
 
 
 def guarded_while(x: float, y: float, n: int) -> float:

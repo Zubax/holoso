@@ -43,13 +43,14 @@ classifiers = [
 dependencies = [
     "amaranth[builtin-yosys]~=0.5",
     "numpy~=2.4",
-    "zkf~=0.10.0.dev7",
+    "zkf==0.10.0.dev7",
 ]
 
 [project.optional-dependencies]
 test = [
     "cocotb~=2.0",
     "jaxtyping~=0.3", # Holoso supports Jaxtyping annotations, but doesn't require Jaxtyping itself at the moment.
+    "numba~=0.68", # Holoso reads through a numba dispatcher, but doesn't require numba itself.
     "pytest~=9.0",
     "pytest-xdist~=3.8", # parallel workers; the synth_examples session pins -n explicitly (RAM-bound wide PAR)
 ]

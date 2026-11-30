@@ -51,12 +51,17 @@ def _inline_support() -> str:
 
 
 def _attributes(attrs: zkf.Attrs) -> str:
-    """A Verilog attribute instance, a string value quoted and an integer as is."""
+    """A Verilog attribute instance, a string value quoted and an integer as is, in name order for reproducibility."""
     assert attrs
     items = ", ".join(
-        f"{name} = {int(value)}" if isinstance(value, int) else f'{name} = "{value}"' for name, value in attrs.items()
+        f"{name} = {int(value)}" if isinstance(value, int) else f'{name} = "{_escape(value)}"'
+        for name, value in sorted(attrs.items())
     )
     return f"(* {items} *)"
+
+
+def _escape(text: str) -> str:
+    return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def private_module(lir: Lir, block: zkf.Block) -> str:
@@ -632,12 +637,8 @@ def _emit_read_case(w: _Writer, target: str, field: str, book: ReadCodebook) -> 
     read opcode selecting a register or a constant directly. The last entry is the `default` arm so the case is full
     (no inferred latch on this combinational path); unused high codes fall there too and are don't-cares on idle steps.
     The mux carries no indexed part-select, so there is no offset multiply for synthesis to (mis)infer as a DSP.
-    A port that no firing on its instance reads -- the instance's block keeps it, but no primitive run there reads it
-    -- is tied off; its sign field, never written, lifts out of the ROM as the identity.
     """
-    if not book.sources:
-        w(f"{target} = 0;")
-        return
+    assert book.sources, f"{target} is read by no firing"
     if len(book.sources) == 1:
         w(f"{target} = {_source_net(book.sources[0])};")
         return

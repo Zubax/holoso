@@ -3,6 +3,7 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 import cocotb
@@ -57,6 +58,13 @@ def _quotient_and_root(a: float, b: float) -> float:
     return a / b + math.sqrt(a)
 
 
+class _Fault(Enum):
+    """The operation of the divider firing that faults, by the value of its `op_sqrt` immediate."""
+
+    QUOTIENT = False
+    ROOT = True
+
+
 @dataclass(frozen=True, slots=True)
 class _Case:
     name: str
@@ -68,7 +76,7 @@ class _Case:
 @dataclass(frozen=True, slots=True)
 class _Vector:
     values: tuple[float, ...]
-    err_latched: bool
+    fault: _Fault | None
 
 
 CASES = (
@@ -77,23 +85,23 @@ CASES = (
         _sqrt,
         ("x",),
         (
-            _Vector((0.0,), False),
-            _Vector((-1.0,), True),
-            _Vector((0.0,), False),
+            _Vector((0.0,), None),
+            _Vector((-1.0,), _Fault.ROOT),
+            _Vector((0.0,), None),
         ),
     ),
-    # One instance runs both operations, so its one error port must report either's fault, and neither's on a clean
-    # run after one.
+    # One instance runs both operations, so its one error port must report either's fault at that firing's own step,
+    # and neither's on a clean run after one.
     _Case(
         "quotient_and_root",
         _quotient_and_root,
         ("a", "b"),
         (
-            _Vector((4.0, 2.0), False),
-            _Vector((4.0, 0.0), True),
-            _Vector((4.0, 2.0), False),
-            _Vector((-4.0, 2.0), True),
-            _Vector((0.0, 2.0), False),
+            _Vector((4.0, 2.0), None),
+            _Vector((4.0, 0.0), _Fault.QUOTIENT),
+            _Vector((4.0, 2.0), None),
+            _Vector((-4.0, 2.0), _Fault.ROOT),
+            _Vector((0.0, 2.0), None),
         ),
     ),
     # The expansion's only error-bearing primitive is the root, over a sum of squares. The ORDINARY vector is the
@@ -104,9 +112,9 @@ CASES = (
         _hypot,
         ("y", "x"),
         (
-            _Vector((0.0, 0.0), False),
-            _Vector((float("inf"), 2.0), False),
-            _Vector((3.0, 4.0), False),
+            _Vector((0.0, 0.0), None),
+            _Vector((float("inf"), 2.0), None),
+            _Vector((3.0, 4.0), None),
         ),
     ),
     # `FloatHypot` is speculatable, so if-conversion flattens this diamond and the expansion runs on the arm the
@@ -116,10 +124,10 @@ CASES = (
         _speculated_hypot,
         ("a", "b"),
         (
-            _Vector((3.0, 1.0), False),
-            _Vector((1.0, 3.0), False),
-            _Vector((0.0, 0.0), False),
-            _Vector((float("inf"), 1.0), False),
+            _Vector((3.0, 1.0), None),
+            _Vector((1.0, 3.0), None),
+            _Vector((0.0, 0.0), None),
+            _Vector((float("inf"), 1.0), None),
         ),
     ),
 )
@@ -153,11 +161,7 @@ async def err_pc_safe_algebraics(dut: Any) -> None:
         return latched
 
     for vector in config["vectors"]:
-        err_pc = await invoke(vector["bits"])
-        if vector["err_latched"]:
-            assert err_pc != 0, vector["label"]
-        else:
-            assert err_pc == 0, vector["label"]
+        assert await invoke(vector["bits"]) == vector["err_pc"], vector["label"]
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
@@ -167,6 +171,14 @@ def test_safe_algebraic_err_pc(sim: str, case: _Case) -> None:
         lower_to_mir(lower(case.fn, DEFAULT_UNROLL_MAX_TRIPS).hir, _ops()),
         f"err_{case.name}",
     )
+    # A single block: the speculated hypot's diamond is flattened, so its root runs whichever arm the inputs take.
+    (block,) = lir.blocks
+    steps = {
+        _Fault(dict(op.drive.immediates)["op_sqrt"]): lir.block_base[block.index] + op.commit_cycle
+        for op in block.ops
+        if op.inst.operator.error_ports
+    }
+    assert _Fault.ROOT in steps
     gen_dir = REPO_ROOT / "build" / "holoso_gen" / f"err_{case.name}_w{FMT.wexp}_{FMT.wman}"
     gen_dir.mkdir(parents=True, exist_ok=True)
     verilog_path = gen_dir / f"err_{case.name}.v"
@@ -175,7 +187,7 @@ def test_safe_algebraic_err_pc(sim: str, case: _Case) -> None:
     vectors = [
         {
             "bits": [FMT.encode(value).bits for value in vector.values],
-            "err_latched": vector.err_latched,
+            "err_pc": 0 if vector.fault is None else steps[vector.fault],
             "label": f"{case.name}{vector.values}",
         }
         for vector in case.vectors

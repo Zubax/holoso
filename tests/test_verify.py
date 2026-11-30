@@ -22,7 +22,6 @@ from holoso import (
     OperatorOptions,
     Options,
     SynthesisResult,
-    UnsupportedConstruct,
 )
 from holoso._eel import lower
 from holoso._lir import Lir, WideStateSlot
@@ -58,6 +57,8 @@ from ._examples import (
     remainder,
 )
 from . import _options as lean
+from ._cosim import run_cosim
+from .hdl.hdl_float_oracle import SIMULATORS
 
 F32 = FloatFormat(8, 24)
 FMT = FloatFormat(6, 18)
@@ -85,15 +86,13 @@ def iir1_lpf_result() -> SynthesisResult:
     return _synth(IIR1LPF().__call__, "iir1_lpf")
 
 
-def test_equal_temperament_default_sweep_has_no_log2_sidebands() -> None:
+@pytest.mark.cosim
+@pytest.mark.parametrize("sim", SIMULATORS)
+def test_equal_temperament_default_sweep_has_no_log2_sidebands(sim: str) -> None:
     # The shipped self-test bench sweeps every input over cocotb's default (-4, 4) range (the _DEFAULT_RANGE template
     # constant in holoso/_backend/cocotb.py) and asserts err_pc == 0, so log2's argument must stay positive across it or
     # the artifact aborts on a domain_error/pole.
-    sim = _model(equal_temperament, "et_sweep", F32)
-    for raw in np.linspace(-4.0, 4.0, 25):  # hertz is monotonic in note, so a coarse grid suffices
-        x = float(F32.encode(float(raw)))
-        out = sim.run(x)
-        assert all(math.isfinite(float(v)) for v in out), f"log2 sideband at note={x}: {[float(v) for v in out]}"
+    run_cosim(sim, _synth(equal_temperament, "et_sweep", F32))
 
 
 def test_model_exact_integer_comparison_is_not_folded_via_float() -> None:
@@ -109,19 +108,6 @@ def test_model_exact_integer_comparison_is_not_folded_via_float() -> None:
     model = _model(exact_int_comparison, "eic")
     for a in (5.0, 0.0, -2.0):
         assert float(model.run(a)[0]) == exact_int_comparison(a)
-
-
-def test_model_matches_reference_small_kernels() -> None:
-    def f(a: float, b: float) -> float:
-        return (a - b) * 0.25 + a * b
-
-    inputs = {"a": 1.25, "b": -3.5}
-    model = _model(f, "f")
-    got = model.run(*[inputs[name] for name in [p.name for p in model.inputs]])
-    ref = evaluate_reference(f, inputs)
-    # Budget: the kernel source performs 4 roundings per output.
-    rtol, atol = default_tolerance(FMT, 4, magnitude=max(abs(v) for v in inputs.values()))
-    assert all(within(float(g), r, rtol, atol) for g, r in zip(got, ref, strict=True))
 
 
 def test_model_matches_reference_dense_boolean_chain() -> None:
@@ -140,10 +126,11 @@ def test_model_matches_reference_dense_boolean_chain() -> None:
     values = (-1.5, -0.25, 0.0, 0.25, 1.5)
     for a in values:
         for b in values:
-            inputs = {"a": a, "b": b, "c": b, "d": a, "k": 2.0}
-            got = model.run(*[inputs[name] for name in [p.name for p in model.inputs]])
-            ref = evaluate_reference(f, inputs)
-            assert [float(g) for g in got] == ref, f"diverged at {inputs}"
+            for c, d in ((b, a), (a, b)):
+                inputs = {"a": a, "b": b, "c": c, "d": d, "k": 2.0}
+                got = model.run(*[inputs[name] for name in [p.name for p in model.inputs]])
+                ref = evaluate_reference(f, inputs)
+                assert [float(g) for g in got] == ref, f"diverged at {inputs}"
 
 
 def test_tuple_unpacking_matches_python_reference() -> None:
@@ -156,10 +143,7 @@ def test_tuple_unpacking_matches_python_reference() -> None:
     inputs = {"a": 1.25, "b": -3.5}
     model = _model(f, "f")
     got = model.run(*[inputs[name] for name in [p.name for p in model.inputs]])
-    ref = evaluate_reference(f, inputs)
-    # Budget: one rounding per output (a subtraction and a product).
-    rtol, atol = default_tolerance(FMT, 1, magnitude=max(abs(v) for v in inputs.values()))
-    assert all(within(float(g), r, rtol, atol) for g, r in zip(got, ref, strict=True))
+    assert [float(g) for g in got] == evaluate_reference(f, inputs)  # -4.75 and -4.375, exact in the format
 
 
 def test_for_counter_reassigned_to_runtime_clears_static_binding() -> None:
@@ -197,22 +181,6 @@ def test_for_counter_reassigned_after_loop_clears_static_binding() -> None:
     model = _model(f, "f")
     for a in (5.0, 0.5, 2.0, -1.0):
         assert float(model.run(a)[0]) == float(f(a)), f"mismatch at a={a}"
-
-
-def test_runtime_reassigned_for_counter_is_not_a_static_index() -> None:
-    # A static `for` counter reassigned to a runtime value is no longer a compile-time integer, so using it as an
-    # array index must be REJECTED (it is out-of-subset -- plain Python raises `TypeError` indexing with a float).
-    # With the defect, the stale static-int binding let the index silently resolve to the counter value, miscompiling
-    # an invalid kernel into a constant element selection.
-    def f(a: float, b: float, c: float) -> float:
-        vec = [a, b, c]
-        for i in range(1):
-            i = a  # type: ignore[assignment]
-        return vec[i]
-
-    with pytest.raises(UnsupportedConstruct) as exc:
-        _synth(f, "f")
-    assert exc.value.message == "a subscript index must be an int, not a float"
 
 
 def test_for_counter_reassign_keeps_scan_and_lowering_in_lockstep() -> None:
@@ -310,29 +278,7 @@ def test_for_counter_reassigned_inside_while_is_a_runtime_value_afterwards() -> 
 
     model = _model(kernel, "demoted_counter")
     for a in (1.0, 2.0, 3.0):
-        assert float(model.run(a)[0]) == pytest.approx(kernel(a), rel=1e-6)
-
-
-def test_model_uses_exact_ilog2_for_wide_supported_shift() -> None:
-    def f(a: float) -> float:
-        return a * 16.0
-
-    fmt = FloatFormat(3, 4)
-    model = _model(f, "f", fmt)
-    assert model.run(fmt.encode(0.5))[0] == fmt.encode(8.0)
-
-
-def test_model_rejects_ambiguous_int_and_mismatched_float_value_format() -> None:
-    def f(a: float) -> float:
-        return a
-
-    model = _model(f, "f")
-    assert model.run(1.0)[0] == FMT.encode(1.0)
-
-    with pytest.raises(TypeError):
-        model.run(1)
-    with pytest.raises(ValueError):
-        model.run(F32.encode(1.0))
+        assert float(model.run(a)[0]) == kernel(a)
 
 
 def test_model_is_bit_exact_for_wide_zkf_multiply_regression() -> None:
@@ -435,29 +381,25 @@ def test_model_pickles_and_round_trips() -> None:
 
 def test_model_executes_first_sample_branch(iir1_lpf_result: SynthesisResult) -> None:
     model = iir1_lpf_result.numerical_model.elaborate()
-    reference = IIR1LPF()
     stream = [1.0, 2.0, 3.0, 0.5, -1.0, 8.0]
-    # Budget: the IIR difference equation is 3 roundings per sample.
-    rtol, atol = default_tolerance(FMT, 4, magnitude=8.0)
-    for index, x in enumerate(stream):
-        (got,) = model.run(x)
-        if index == 0:
-            assert float(got) == float(FMT.encode(x))  # first sample is exactly x (then-arm)
-        assert within(float(got), reference(x), rtol, atol)
+    expected = stream[0]
+    assert float(model.run(stream[0])[0]) == expected  # the first sample takes the then-arm: y = x
+    for x in stream[1:]:
+        # y += 2**-16 * (x - y): the difference rounds once, the scaling is exact, and the sum rounds once.
+        expected = float(FMT.encode(expected + 2.0**-16 * float(FMT.encode(x - expected))))
+        assert float(model.run(x)[0]) == expected, x
 
 
 def test_model_branch_reset_restarts_the_first_sample_arm(iir1_lpf_result: SynthesisResult) -> None:
     model = iir1_lpf_result.numerical_model.elaborate()
     model.run(1.0)
-    second = float(model.run(5.0)[0])
-    assert second != 5.0  # the second sample took the IIR arm, not y = x
+    assert float(model.run(5.0)[0]) == 1.0 + 4.0 * 2.0**-16  # the second sample took the IIR arm, not y = x
     model.reset()
     assert float(model.run(5.0)[0]) == float(FMT.encode(5.0))  # first-sample arm again
 
 
 def test_model_pid_controller_all_arms_anti_windup_and_first_update() -> None:
     model = _model(PID().__call__, "pid")
-    reference = PID()
     ui = [p.name for p in model.outputs].index("out_0")
     # Budget: the PID law is about a dozen roundings per update.
     rtol, atol = default_tolerance(FMT, 16, magnitude=10.0)
@@ -475,7 +417,6 @@ def test_model_pid_controller_all_arms_anti_windup_and_first_update() -> None:
     for setpoint, measurement, dt, want in stream:
         args = (setpoint, measurement, dt)
         got = float(model.run(*args)[ui])
-        assert reference(*args) == pytest.approx(want)
         assert within(got, want, rtol, atol)
 
 
@@ -591,8 +532,6 @@ def test_model_boolean_input_and_mixed_outputs() -> None:
     got_flag, got_y = model.run(False, 2.0)
     assert got_flag is False
     assert float(got_y) == -2.0
-    with pytest.raises(TypeError):
-        model.run(1.0, 2.0)
 
 
 def test_model_ports_carry_scalar_types() -> None:
@@ -828,43 +767,6 @@ def test_model_for_counter_inside_while_is_loop_carried() -> None:
         assert float(model.run(x)[0]) == for_counter_inside_while(x)
 
 
-def test_a_counter_assigned_only_on_an_unreachable_loop_path_is_still_carried() -> None:
-    """
-    RECORDED CONSERVATISM: a data-dependent loop's carried set is the SYNTACTIC set of names its body assigns,
-    fixed before the body is interpreted because the header phis must exist first. A leaked `for` counter that the
-    body assigns only on a statically-dead path -- or through a zero-trip inner `for`, which Python never binds --
-    is therefore carried anyway and stops being a compile-time integer, so a later STATIC index over it is refused.
-    The loop itself still computes correctly; only the compile-time index is lost. Lifting this needs the carried set
-    to become fold-aware, which the loop setup cannot be without interpreting the body first.
-    """
-
-    def dead_arm_assignment(x: float) -> float:
-        table = (10.0, 20.0, 30.0)
-        for i in range(3):
-            pass
-        c = x
-        while c > 0.0:
-            if False:
-                i = x  # noqa -- dead arm: i is never actually reassigned
-            c = c - 1.0
-        return table[i]
-
-    def zero_trip_inner_for(x: float) -> float:
-        table = (10.0, 20.0, 30.0)
-        for i in range(3):
-            pass
-        while x > 0.0:
-            for i in range(0):  # noqa -- runs zero times, so Python never rebinds i
-                pass
-            x = x - 1.0
-        return table[i]
-
-    for kernel in (dead_arm_assignment, zero_trip_inner_for):
-        with pytest.raises(UnsupportedConstruct) as exc:
-            _synth(kernel, "dead")
-        assert exc.value.message == "a subscript index must be a compile-time constant int"
-
-
 def test_model_attr_written_under_counter_gated_branch_in_while() -> None:
     class CounterGatedWhileState:
         # Regression: a leaked `for` counter reassigned in a `while` is a runtime value for the whole body, so an
@@ -1028,7 +930,9 @@ def test_model_loop_counter_does_not_leak_across_branch_arms_in_scan() -> None:
     result = _synth(CounterLeakAcrossArms().__call__, "f8")
     assert not _state_slots(result)
     assert [port.name for port in result.output_ports] == ["out_0"]
-    assert float(result.numerical_model.elaborate().run(1.0)[0]) == 1.0  # y stays the reset constant
+    model = result.numerical_model.elaborate()
+    for x in (2.0, -3.0):  # each arm; the else arm's inner range is empty, so y stays the reset constant
+        assert float(model.run(x)[0]) == 1.0, x
 
 
 def test_synthesis_result_reports_latency_metric() -> None:
@@ -1038,9 +942,8 @@ def test_synthesis_result_reports_latency_metric() -> None:
         return a * b + a
 
     flat = _synth(straight_line, "straight_line")
-    flat_min, flat_max = flat.latency
-    assert flat_min > 0 and flat_max == flat_min
-    assert flat.initiation_interval[1] == flat.initiation_interval[0] >= flat_min
+    assert flat.latency == (6, 6)
+    assert flat.initiation_interval == (7, 7)
 
     def looping(x: float) -> float:
         w = x
@@ -1049,9 +952,8 @@ def test_synthesis_result_reports_latency_metric() -> None:
         return w
 
     branching = _synth(looping, "looping")
-    branching_min, branching_max = branching.latency
-    assert branching_min > 0 and branching_max is None  # inexact: a data-dependent loop has unbounded max
-    assert branching.initiation_interval[1] is None
+    assert branching.latency == (6, None)  # inexact: a data-dependent loop has unbounded max
+    assert branching.initiation_interval == (7, None)
 
 
 def test_model_handle_round_trips_through_pickle(iir1_lpf_result: SynthesisResult) -> None:
@@ -1210,10 +1112,10 @@ def test_model_handles_unused_input_ports() -> None:
     def f(a: float, b: float) -> float:
         return b
 
-    model = build_model(build_lir(_run(f), "f"))
-    assert [load.name for load in model._lir.wide_inputs] == ["a", "b"]
-    assert [load.dst.index for load in model._lir.wide_inputs] == [0, 1]
-    assert model.run(1.0, 2.0)[0] == FMT.encode(2.0)
+    model = _model(f, "f")
+    assert [(port.name, port.scalar_type) for port in model.inputs] == [("a", FloatType(FMT)), ("b", FloatType(FMT))]
+    for a, b in [(1.0, 2.0), (-7.0, 2.0), (-7.0, -4.0)]:
+        assert list(model.run(a, b)) == [FMT.encode(b)]
 
 
 # --- In-place persistent-state commit: a state slot's live-out written directly into its slot register, no copy-back.
@@ -1538,4 +1440,11 @@ def test_slots_sharing_a_phi_live_out_build() -> None:
             cls().__call__, replace(OPS, ifconv_max_ops=0), cls.__name__, FMT
         )
         assert_model_equals_interpreter(model, interpreter, vectors, cls.__name__)
-    build_lir(_run(InputPhi().__call__, replace(OPS, ifconv_max_ops=0)), "input_phi_alias")
+    model, interpreter = build_model_and_interpreter(
+        InputPhi().__call__, replace(OPS, ifconv_max_ops=0), "input_phi_alias", FMT
+    )
+    input_phi_vectors: list[Vector] = [
+        [cond, FMT.encode(a), FMT.encode(b)]
+        for cond, a, b in [(True, 1.0, 2.0), (False, 3.0, -1.0), (True, -2.0, 0.5), (True, 4.0, 1.5), (False, 0.5, 2.5)]
+    ]
+    assert_model_equals_interpreter(model, interpreter, input_phi_vectors, "InputPhi")

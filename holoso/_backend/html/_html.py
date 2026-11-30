@@ -94,7 +94,7 @@ def generate(lir: Lir, verilog_output: VerilogOutput) -> HtmlOutput:
 def _metrics(lir: Lir) -> str:
     fmt = lir.float_format
     arms = steering(lir)
-    read_ports = sum(1 for sources in read_sources_per_port(lir).values() if sources)
+    read_ports = len(read_sources_per_port(lir))
     write_lanes = {
         (event.source.inst, event.source.port)
         for event in write_events(lir)

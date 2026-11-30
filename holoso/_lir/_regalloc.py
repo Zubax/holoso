@@ -197,7 +197,8 @@ class Firing:
     issue: int
     seed_instance: int
     reads: list[_Source]
-    writes: dict[str, ValueId]
+    writes: list[tuple[str, ValueId]]
+    """Each landing in this bank: the output port and the value it writes, a port landing once per value it carries."""
     mirror: dict[str, str] | None
     """
     Each output port the firing taps, in either bank, to the port answering its value once the operands are exchanged;
@@ -313,7 +314,7 @@ class _State:
             for pos, source in enumerate(firing.reads):
                 if not isinstance(source, WideConstRef):
                     self._readers.setdefault(source, []).append((i, pos))
-            for result, value in firing.writes.items():
+            for result, value in firing.writes:
                 self._producers.setdefault(value, []).append((i, result))
         for vid in sorted(problem.fixed_producers):
             producers = problem.fixed_producers[vid]
@@ -387,7 +388,7 @@ class _State:
         firing = self._problem.firings[i]
         for pos, source in enumerate(firing.reads):
             self._read(self._port(i, pos), self._read_source(source), delta)
-        for result, value in firing.writes.items():
+        for result, value in firing.writes:
             self._write(self.assign[value], self._lane(i, result), delta)
         slot = self._slot(i, self.instance[i])
         for cycle in firing.window:
@@ -530,7 +531,7 @@ def _seed_incidence(
         for pos, source in enumerate(firing.reads):
             if not isinstance(source, WideConstRef):
                 ports[source].add(_Port(firing.drive.operator, firing.seed_instance, firing.drive.operand_ports[pos]))
-        for result, value in firing.writes.items():
+        for result, value in firing.writes:
             writers[value].add(_Lane(firing.drive.operator, firing.seed_instance, result))
     return ports, {vid: frozenset(w) for vid, w in writers.items()}
 

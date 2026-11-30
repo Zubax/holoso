@@ -31,16 +31,18 @@ def _multi_const_install(x: float) -> float:
 
 
 def test_multi_distinct_const_install_selects_among_constants() -> None:
-    """A register must select among >=2 distinct constants; otherwise the cosim below would not exercise that mux."""
+    """The merged register's write select chooses between the pool words of the two constants, one arm each."""
     verilog = holoso.synthesize(_multi_const_install, default_options(_FMT), name="multi_const").verilog_output.verilog
-    per_reg: dict[str, set[str]] = {}
+    words = {index: int(bits, 16) for index, bits in re.findall(r"const_(\d+) = \d+'h([0-9a-f]+);", verilog)}
+    per_reg: dict[str, set[int]] = {}
     for reg, const in re.findall(r"regs\[(\d+)\] <= const_(\d+);", verilog):
-        per_reg.setdefault(reg, set()).add(const)
-    assert any(len(consts) >= 2 for consts in per_reg.values()), "no register selects among >=2 distinct constants"
+        per_reg.setdefault(reg, set()).add(words[const])
+    assert list(per_reg.values()) == [{_FMT.encode(3.0).bits, _FMT.encode(5.0).bits}]
 
 
 @pytest.mark.cosim
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_multi_distinct_const_install_cosim(sim: str) -> None:
     """RTL == model for a register installing two distinct constants: one write-opcode case arm per const."""
-    run_cosim(sim, holoso.synthesize(_multi_const_install, default_options(_FMT), name="multi_const"))
+    vectors = [{"x": x} for x in (0.5, -0.5, 2.0, -2.0, 4.0, -1.5)]  # both installs in turn, every division defined
+    run_cosim(sim, holoso.synthesize(_multi_const_install, default_options(_FMT), name="multi_const"), vectors)

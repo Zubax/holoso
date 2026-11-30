@@ -1,7 +1,10 @@
 """
 The A-normal-form transformer: whitelisted CPython AST -> Eel, materializing evaluation order.
 
-Every non-atomic subexpression is hoisted to a fresh temp in CPython evaluation order; operands are atoms.
+Every non-atomic subexpression is hoisted to a fresh temp in CPython evaluation order; operands are atoms. A chained
+subscript's prefix is the exception: `m[i][j]` stays one read path, its prefix never bound to a temp, so the read does
+not hold a second handle on `m` -- as long as every selector after the prefix is a name or a literal, which evaluates
+nothing between the prefix and the read.
 Conditionally-evaluated positions (conditional-expression arms, comparison-chain suffixes) become real guarded
 branches assigning a result temp — never eager hoists, so a loop or non-speculatable operation in an untaken
 arm cannot execute. `and`/`or` stay eager binary gates, which is a deliberate deviation from Python.
@@ -112,12 +115,8 @@ class _Transformer:
 
     def _statement(self, node: ast.stmt, sink: list[Stmt]) -> None:
         match node:
-            case ast.Expr(value=ast.Constant(value=str())):
-                pass  # a docstring or stray string constant: a no-op in CPython
-            case ast.Expr(value=ast.Constant(value=v)) if v is Ellipsis:
-                # `...` marks a body left undefined, where `pass` defines one that does nothing; hardware built
-                # from an undefined body would be an invented meaning, so it must be refused.
-                self._reject(node, "an `...` statement has no effect (a stub body cannot be synthesized)")
+            case ast.Expr(value=ast.Constant()):
+                pass  # a docstring, an `...` or another stray literal: a no-op in CPython
             case ast.Expr(value=ast.Call() as call):
                 # A bare call runs for its effects (a void state-writing helper).
                 self._to_temp(call, self._call(call, sink), sink)
@@ -543,8 +542,12 @@ class _Transformer:
             args.append(KwArg(keyword.arg, self._atom(keyword.value, sink)))
         return Call(self._origin(node), callee, tuple(args))
 
-    def _subscript(self, node: ast.Subscript, sink: list[Stmt]) -> Expr:
-        base = self._atom(node.value, sink)
+    def _subscript(self, node: ast.Subscript, sink: list[Stmt]) -> IndexRead | MultiIndexRead:
+        base: Atom | IndexRead | MultiIndexRead
+        if isinstance(node.value, ast.Subscript) and _inert(node.slice):
+            base = self._subscript(node.value, sink)
+        else:  # a selector that evaluates anything runs after the prefix it subscripts, as in CPython
+            base = self._atom(node.value, sink)
         if isinstance(node.slice, ast.Tuple):  # one selector per axis, bounds hoisted in source order
             return MultiIndexRead(self._origin(node), base, tuple(self._axis(elt, sink) for elt in node.slice.elts))
         return IndexRead(self._origin(node), base, self._axis(node.slice, sink))
@@ -588,3 +591,16 @@ class _Transformer:
         finally:
             self._comp_renames.pop()
         return Comp(self._origin(node), fresh, iterable, tuple(body_sink), element)
+
+
+def _inert(selector: ast.expr | None) -> bool:
+    """Whether a selector is names and literals alone, so that reading it evaluates nothing."""
+    match selector:
+        case ast.Tuple(elts=elts):
+            return all(map(_inert, elts))
+        case ast.Slice(lower=lower, upper=upper):
+            return _inert(lower) and _inert(upper)
+        case ast.UnaryOp(operand=ast.Constant()):
+            return True
+        case _:
+            return selector is None or isinstance(selector, (ast.Name, ast.Constant))

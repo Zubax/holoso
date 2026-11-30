@@ -2,7 +2,8 @@
 Black-box integer synthesis through the public API: every kernel drives `synthesize` and the numerical model against
 CPython or independent literals, or against the fixed-width integer oracle where CPython has no answer (a negative
 shift count). Selection facts are asserted through the one public spelling they have -- the private modules the kernel
-instantiates and their instances `u_<operator>_<n>` in `verilog_output.verilog` -- and refusal diagnostics verbatim.
+instantiates and their instances `u_<operator>_<n>` in `verilog_output.verilog` -- and the scalar families through the
+raw model values, which `==` alone would conflate (`True == 1`, `3 == 3.0`).
 `wint_min` alone pins the machine word of a float-free kernel, so the vectors that depend on it say so; the inline
 primitives (the constant shift, the bitwise gates, ...) have no public name, so their selection lives in
 `test_int_selection`.
@@ -173,13 +174,6 @@ def test_a_divider_kernel_model_matches_python() -> None:
         assert [_as_int(value) for value in sim.run(a, 0)] == [fmt.min if a < 0 else fmt.max, a]
 
 
-def test_an_integer_input_rejects_a_bool(accumulator_result: holoso.SynthesisResult) -> None:
-    """`bool` is an `int` subclass, so a silently float-free miscoercion -- not a crash -- is the failure mode."""
-    sim = accumulator_result.numerical_model.elaborate()
-    with pytest.raises(TypeError):
-        sim.run(True)
-
-
 # ----------------------------------------------------------------------------------------------------------------
 # The integer vocabulary, comparisons, casts and state, promoted from the retired MIR-level module.
 
@@ -206,6 +200,7 @@ def test_every_relation_answers_and_stays_boolean() -> None:
     sim = _elaborate(six_relations, "SixRelations")
     for a, b in [(1, 2), (2, 2), (3, 2), (MIN, MAX), (MAX, MIN)]:
         assert _run(sim, a, b) == [a < b, a <= b, a == b, a != b, a >= b, a > b], (a, b)
+        assert [type(value) for value in sim.run(a, b)] == [bool] * 6, (a, b)
 
 
 def mux_and_casts(a: int, b: int, c: bool) -> tuple[int, bool, int]:
@@ -220,6 +215,7 @@ def test_a_select_and_the_boolean_casts_cross_the_families() -> None:
     sim = _elaborate(mux_and_casts, "MuxAndCasts")
     for a, b, c in [(5, 6, True), (5, 6, False), (0, -3, True), (MIN, MAX, False), (MIN, MAX, True)]:
         assert _run(sim, a, b, c) == _expected(mux_and_casts, a, b, c), (a, b, c)
+        assert [type(value) for value in sim.run(a, b, c)] == [holoso.IntValue, bool, holoso.IntValue], (a, b, c)
     inverted = _elaborate(inverted_pick, "InvertedPick")
     for c, a, b in [(True, 3, -4), (False, 3, -4), (True, MIN, MAX), (False, MIN, MAX)]:
         assert _run(inverted, c, a, b) == [_expected(inverted_pick, c, a, b)[0]], (c, a, b)
@@ -257,6 +253,7 @@ def test_an_integer_constant_and_both_conversions_cross_in_one_kernel() -> None:
     for value in (0.0, 3.75, 300.0, -3.75, -300.0):
         expected = int(value) & 0xFF  # CPython truncates toward zero too
         assert _run(sim, value) == [float(expected), expected], value
+        assert [type(v) for v in sim.run(value)] == [holoso.FloatValue, holoso.IntValue], value
 
 
 def scaled_by_a_constant_power_of_two(x: float) -> float:
@@ -519,12 +516,12 @@ def test_a_comparison_rides_the_subtraction_of_its_own_operands() -> None:
 
 def test_every_relation_reads_a_reversed_subtraction_mirrored() -> None:
     """
-    Each relation of `a` against `b` taps the flags of `b - a` as its mirror. A flag and its complement take a firing
-    each, so the six relations ride two subtractions where three firings would serve them apart.
+    Each relation of `a` against `b` taps the flags of `b - a` as its mirror, a flag and its complement from one
+    firing, so the six relations and the difference ride the one subtraction.
     """
     result = holoso.synthesize(every_relation_beside_reversed_difference, _INT16, name="EveryRelationReversed")
     assert _modules(result) == ["iadds"] and instance_count(result.verilog_output.verilog, "iadds") == 1
-    assert result.latency == (4, 4)
+    assert result.latency == (3, 3)
     sim = result.numerical_model.elaborate()
     for a, b in [*_ADDER_PAIRS, *(pair for pair, _ in _ADDER_RAILS)]:
         assert _run(sim, a, b) == [_clamp(b - a), a < b, a <= b, a > b, a >= b, a == b, a != b], (a, b)
@@ -581,7 +578,9 @@ def test_a_folded_shift_answers_exactly_as_the_runtime_shifter_does(
     shift_pair_sim: holoso.NumericalSimulator, count: int
 ) -> None:
     """Folding removes hardware without changing the answer: both agree with CPython at the shared count."""
-    sim = _elaborate(_fixed_shift(count), f"FixedShift{count}")
+    folded = holoso.synthesize(_fixed_shift(count), _INT16, name=f"FixedShift{count}")
+    assert _modules(folded) == [], "a constant count takes no shifter"
+    sim = folded.numerical_model.elaborate()
     for x in (0, 1, -1, 5, -5, 12345, MIN, MAX):
         want = [_wrap(x << count), x >> count]
         assert _run(sim, x) == want, (count, x)
@@ -625,7 +624,7 @@ def shift_past_every_word(x: int) -> tuple[int, int]:
     return x << 100000, x >> 100000
 
 
-def test_a_shift_past_every_word_answers_where_it_used_to_be_refused() -> None:
+def test_a_shift_past_every_word_answers() -> None:
     sim = _elaborate(shift_past_every_word, "PastEveryWord")
     for x in (0, 1, -1, 5, -5, 12345, MIN, MAX):
         assert _run(sim, x) == [_wrap(x << 100000), x >> 100000], x
@@ -738,22 +737,11 @@ def a_negative_count_the_word_erases(x: int, y: int) -> int:
     ],
     ids=lambda value: getattr(value, "__name__", str(value)),
 )
-def test_what_the_word_erases_is_no_longer_judged(
+def test_what_the_word_erases_is_not_judged(
     target: Callable[..., object], args: tuple[int, ...], expected: int
 ) -> None:
-    # Each was refused before the word could speak. Judging before the substitution rounds convicts the compiler of
-    # expressions its own machine erases.
+    # Judging before the substitution rounds would convict the compiler of expressions its own machine erases.
     assert _run(_elaborate(target, "Erased"), *args) == [expected]
-
-
-def a_quotient_only_the_word_names(x: int) -> int:
-    return 7 // (x << 100000)
-
-
-def test_what_only_the_word_names_is_judged_after_all() -> None:
-    # Why the judgement cannot stay in HIR: nothing names this quotient until the word settles its divisor.
-    with pytest.raises(holoso.SynthesisError):
-        holoso.synthesize(a_quotient_only_the_word_names, _INT16, name="NamesNoNumber")
 
 
 def shifted_to_zero_then_added(x: int, y: int) -> int:
@@ -774,58 +762,6 @@ def test_the_zero_a_shift_folds_to_is_absorbed_by_what_reads_it(target: Callable
     result = holoso.synthesize(target, _INT16, name="AbsorbedZero")
     assert _modules(result) == []
     assert _run(result.numerical_model.elaborate(), 3, 7) == [expected]
-
-
-def shift_left_by_a_negative_constant(x: int) -> int:
-    return x << -1
-
-
-def shift_right_by_a_negative_constant(x: int) -> int:
-    return x >> -1
-
-
-def shift_by_a_count_a_loop_phi_carries(x: int, n: int) -> int:
-    # An optimizer that stops before the phi folds leaves a runtime count, and the shifter reverses it into `x >> 1`.
-    count = (x * 0) - 1
-    t = n
-    while t > 0:
-        count = (x * 0) - 1
-        t = t - 1
-    return x << count
-
-
-@pytest.mark.parametrize(
-    "target",
-    [shift_left_by_a_negative_constant, shift_right_by_a_negative_constant, shift_by_a_count_a_loop_phi_carries],
-)
-def test_a_constant_negative_shift_count_is_refused_rather_than_reversed(target: Callable[..., object]) -> None:
-    """
-    CPython raises on a negative count, and the shifter would read one as its OPPOSITE direction --
-    a wrong answer, not a rail. HIR cannot fold it away here because the shifted value is a runtime input.
-    """
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(target, _INT16, name="NegativeCount")
-
-
-def a_count_a_runtime_select_keeps(y: int, c: bool) -> int:
-    return y << (100000 if c else 3)
-
-
-def test_a_count_a_runtime_select_keeps_is_still_a_value_the_machine_must_hold() -> None:
-    # The negative pin: a genuinely runtime count is settled by nothing, so the literal really is a value the
-    # machine must hold.
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(a_count_a_runtime_select_keeps, _INT16, name="RuntimeCount")
-
-
-def a_shift_and_a_sum_over_one_huge_literal(x: int) -> tuple[int, int]:
-    return x << 100000, x + 100000
-
-
-def test_a_literal_too_wide_for_the_machine_is_still_refused_where_it_is_read_as_a_value() -> None:
-    """The fold carries an over-wide count because nothing reads it; one the kernel also adds is an ordinary value."""
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(a_shift_and_a_sum_over_one_huge_literal, _INT16, name="HugeLiteral")
 
 
 def diamond_over_zero_shifts(x: int, y: int, c: bool) -> int:
@@ -1076,6 +1012,7 @@ def test_a_rounding_answers_as_float_and_as_integer_in_one_firing() -> None:
     sim = both.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(every_rounding_both_ways, x), x
+        assert [type(value) for value in sim.run(x)] == [holoso.FloatValue, holoso.IntValue] * 4, x
 
 
 def truncated_and_converted_back(x: float) -> tuple[int, float]:
@@ -1091,6 +1028,7 @@ def test_converting_an_integer_back_is_the_float_result_of_the_same_firing() -> 
     sim = result.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(truncated_and_converted_back, x), x
+        assert [type(value) for value in sim.run(x)] == [holoso.IntValue, holoso.FloatValue], x
 
 
 def rounded_to_float(x: float) -> float:
@@ -1099,7 +1037,11 @@ def rounded_to_float(x: float) -> float:
 
 def test_a_float_only_kernel_reaching_an_integer_operator_still_synthesizes() -> None:
     """`float(math.floor(x))` folds the conversion pair away, so the built machine is float-only throughout."""
-    holoso.synthesize(rounded_to_float, _INT16, name="RoundedToFloat")
+    result = holoso.synthesize(rounded_to_float, _INT16, name="RoundedToFloat")
+    assert _modules(result) == ["add", "rint"]
+    sim = result.numerical_model.elaborate()
+    for x in _ROUNDINGS:
+        assert _run(sim, x) == [math.floor(x) + 1.0], x
 
 
 def popcount_of(x: int) -> int:

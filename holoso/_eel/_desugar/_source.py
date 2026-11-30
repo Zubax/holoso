@@ -13,13 +13,11 @@ the ORIGINAL source exactly; only line numbers carry a constant offset.
 
 import ast
 import inspect
-import linecache
 import tokenize
 import types
 from dataclasses import dataclass
 
 from ..._errors import SourceLocation, SourceUnavailable, UnsupportedConstruct
-from ._classify import mangles
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,78 +49,30 @@ def load(fn: types.FunctionType) -> SourceUnit:
         # Not `inspect.getsourcelines`, which follows `__wrapped__` to another function's text.
         source, index = inspect.findsource(fn)
     except (OSError, TypeError) as exc:
-        if linecache.getline(code.co_filename, 1):
-            raise _changed(code, filename) from exc  # there is text, but it ends before the function's line
-        raise SourceUnavailable(
-            f"cannot retrieve source for {code.co_qualname!r} at {code.co_filename!r}; "
-            "a runtime-generated function needs its text registered in linecache under that filename"
-        ) from exc
+        raise _unavailable(code) from exc
     start = index + 1
+    location = SourceLocation(filename, start, 0, source[index])
     if code.co_name == "<lambda>":
-        location = SourceLocation(filename, start, max(source[index].find("lambda"), 0), source[index])
         raise UnsupportedConstruct("lambdas are not supported; define the kernel with `def`", location)
+    if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+        raise UnsupportedConstruct("async functions are not supported", location)
+    # Generated code need not have a `def` of its own at its line: a class's `__annotate__` is at the class statement,
+    # and the methods a dataclass generates name a file that is not theirs.
     try:
         lines = inspect.getblock(source[index:])
-        text = "".join(lines)
-        if lines and lines[0][:1] in (" ", "\t"):
-            body = _parse_block("if 1:\n" + text)
-            line_offset = 1
-        else:
-            body = ast.parse(text).body
-            line_offset = 0
+        indented = lines[0][:1] in (" ", "\t")
+        body = ast.parse(("if 1:\n" if indented else "") + "".join(lines)).body
     except (SyntaxError, tokenize.TokenError) as exc:
-        raise _changed(code, filename) from exc
-    for node in body:
-        if isinstance(node, ast.FunctionDef) and node.name == code.co_name and _declares(node, code):
-            return SourceUnit(node, lines, start, filename, line_offset)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == code.co_name:
-            lineno = node.lineno - line_offset
-            snippet = lines[lineno - 1]
-            location = SourceLocation(filename, start + lineno - 1, _char_col(snippet, node.col_offset), snippet)
-            raise UnsupportedConstruct("async functions are not supported", location)
-    raise _changed(code, filename)
+        raise _unavailable(code) from exc
+    match body:
+        case [ast.FunctionDef() as fndef] | [ast.If(body=[ast.FunctionDef() as fndef])] if fndef.name == code.co_name:
+            return SourceUnit(fndef, lines, start, filename, line_offset=int(indented))
+        case _:
+            raise _unavailable(code)
 
 
-def _changed(code: types.CodeType, filename: str) -> SourceUnavailable:
-    """
-    The text is read when the function is compiled for hardware, not when Python compiled it, so a file edited in
-    between holds something else at the recorded line.
-    """
+def _unavailable(code: types.CodeType) -> SourceUnavailable:
     return SourceUnavailable(
-        f"the text at {filename}:{code.co_firstlineno} is not what {code.co_qualname!r} was compiled from; "
-        "the file changed after the function was loaded, so load it again"
+        f"cannot retrieve source for {code.co_qualname!r} at {code.co_filename!r}; "
+        "a runtime-generated function needs its text registered in linecache under that filename"
     )
-
-
-def _declares(fndef: ast.FunctionDef, code: types.CodeType) -> bool:
-    """
-    Whether the definition declares the code object's parameters, each of its own kind, a private one being stored
-    mangled in a class.
-    """
-    args = fndef.args
-    kinds = (
-        len(args.posonlyargs),
-        len(args.args),
-        len(args.kwonlyargs),
-        args.vararg is not None,
-        args.kwarg is not None,
-    )
-    compiled = (
-        code.co_posonlyargcount,
-        code.co_argcount - code.co_posonlyargcount,
-        code.co_kwonlyargcount,
-        bool(code.co_flags & inspect.CO_VARARGS),
-        bool(code.co_flags & inspect.CO_VARKEYWORDS),
-    )
-    starred = [arg for arg in (args.vararg, args.kwarg) if arg is not None]
-    declared = [arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs, *starred)]
-    return kinds == compiled and all(
-        stored == name or (mangles(name) and stored.startswith("_") and stored.endswith(name))
-        for name, stored in zip(declared, code.co_varnames, strict=False)
-    )
-
-
-def _parse_block(wrapped: str) -> list[ast.stmt]:
-    module = ast.parse(wrapped)
-    assert len(module.body) == 1 and isinstance(module.body[0], ast.If)
-    return module.body[0].body

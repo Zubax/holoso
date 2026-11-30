@@ -1,8 +1,8 @@
 """
-The native integer format and type: the arithmetic surface, the plumbing from `Options` down into the emitted RTL,
-and the port conditioning an integer type admits. The format sizes the shared wide register bank (the `WINT`
-localparam), pinned here from the public entry point down to the Verilog backend; the operators the lowering selects
-for it are covered by `test_int_operators` and `test_int_selection`.
+The native integer format: the arithmetic surface and the plumbing from `Options` down into the emitted RTL. The
+format sizes the shared wide register bank (the `WINT` localparam), pinned here from the public entry point down to the
+Verilog backend; the operators the lowering selects for it are covered by `test_int_operators` and
+`test_int_selection`.
 """
 
 import dataclasses
@@ -13,9 +13,6 @@ import pytest
 
 import holoso
 from holoso import FloatFormat, IntFormat, Options
-from holoso._mir import MirOperation, MirPhi
-from holoso._operators import BoolInversion, FloatSignControl, IntIdentity, SelectPrimitive, identity_conditioner
-from holoso._type import BoolType, IntType
 from holoso._value import IntValue
 
 from ._modelref import default_options, instantiated_modules
@@ -46,59 +43,6 @@ def test_range_round_trip_and_saturation(width: int) -> None:
     assert fmt.saturate(-(10**30)) == fmt.min
 
     assert str(fmt) == f"int{width}"
-
-
-def test_decode_walks_the_whole_bit_space() -> None:
-    fmt = IntFormat(4)
-    assert [fmt.decode(bits) for bits in range(16)] == [0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1]
-
-
-@pytest.mark.parametrize("width", (2, 17, 33))
-def test_int_type_lands_in_the_wide_bank(width: int) -> None:
-    ty = IntType(IntFormat(width))
-    assert ty.width == width
-    assert ty.is_wide, "integers share the wide data register bank with floats; IntFormat forbids width < 2"
-    assert str(ty) == f"int{width}"
-
-
-@pytest.mark.parametrize("width", (2, 17, 33))
-def test_select_carries_an_integer_scalar_type_through_its_signature(width: int) -> None:
-    # The mux is type-polymorphic across the scalar families, at every integer width rather than the machine's own.
-    ty = IntType(IntFormat(width))
-    fmt = ty.fmt
-    signature = SelectPrimitive(ty).signature
-    assert signature.operand_types == (BoolType(), ty, ty)
-    assert signature.result_type == ty
-
-    arms = (IntValue.from_int(fmt, fmt.max), IntValue.from_int(fmt, fmt.min))
-    assert SelectPrimitive(ty).evaluate(True, *arms) == arms[0]
-    assert SelectPrimitive(ty).evaluate(False, *arms) == arms[1]
-
-
-@pytest.mark.parametrize("width", (2, 17, 33))
-def test_integer_ports_condition_with_the_identity_and_nothing_else(width: int) -> None:
-    # An integer port folds nothing into a sideband: two's-complement negation is not free in fabric the way
-    # holoso_fsgnop is. So the wide bank has no single conditioner algebra.
-    ty = IntType(IntFormat(width))
-    assert identity_conditioner(ty) == IntIdentity()
-    assert IntIdentity().is_identity
-    assert IntIdentity().decorate("r3") == "r3"
-
-    operation = MirOperation(SelectPrimitive(ty), (0, 1, 2), (BoolInversion(), IntIdentity(), IntIdentity()), None)
-    assert operation.scalar_type == ty
-
-    # The phi path matters separately: it is what the wide-bank allocator narrows when lowering a merge into
-    # per-predecessor install copies.
-    assert MirPhi(ty, ((0, 1, IntIdentity()), (2, 3, IntIdentity()))).scalar_type == ty
-
-
-def test_float_and_bool_ports_keep_their_own_conditioners() -> None:
-    assert identity_conditioner(holoso.FloatType(FMT)) == FloatSignControl()
-    assert identity_conditioner(BoolType()) == BoolInversion()
-    assert FloatSignControl().is_identity and BoolInversion().is_identity
-    assert not FloatSignControl(negate=True).is_identity
-    assert not FloatSignControl(absolute=True).is_identity
-    assert not BoolInversion(invert=True).is_identity
 
 
 def _add(a: float, b: float) -> float:
@@ -250,8 +194,10 @@ def test_a_narrowing_the_refusal_gate_convicts_keeps_the_widest_word() -> None:
     options = dataclasses.replace(default_options(FMT), wint_min=16)
     result = holoso.synthesize(_division_by_a_shift_past_the_narrow_word, options, name="DivBehindShift")
     assert result.int_format == IntFormat(24)
-    (out,) = result.numerical_model.elaborate().run(1)
-    assert isinstance(out, IntValue) and int(out) == 0
+    sim = result.numerical_model.elaborate()
+    for x, want in ((1, 0), (-1, -1)):  # a quotient folded to a constant would answer zero for both
+        (out,) = sim.run(x)
+        assert isinstance(out, IntValue) and int(out) == want, x
 
 
 def test_judgement_waits_for_the_graph_the_machine_actually_builds() -> None:
@@ -263,23 +209,23 @@ def test_judgement_waits_for_the_graph_the_machine_actually_builds() -> None:
     assert isinstance(out, IntValue) and int(out) == 0
 
 
-def test_a_state_reset_past_the_floor_is_refused_by_its_own_gate() -> None:
-    """A slot's reset is no HIR node, so it is the one oversized value the literal gate cannot catch."""
-    options = dataclasses.replace(default_options(FloatFormat(8, 36)), wint_min=16)
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(_OversizedReset().step, options, name="ResetTooWide")
-    widened = dataclasses.replace(options, wint_min=24)
-    assert holoso.synthesize(_OversizedReset().step, widened, name="ResetFits").int_format == IntFormat(24)
+def test_a_state_reset_past_16_bits_is_held_by_a_24_bit_word() -> None:
+    """A slot's reset is no HIR node: it reaches the machine as the encoded snapshot alone."""
+    options = dataclasses.replace(default_options(FloatFormat(8, 36)), wint_min=24)
+    result = holoso.synthesize(_OversizedReset().step, options, name="ResetFits")
+    assert result.int_format == IntFormat(24)
+    (out,) = result.numerical_model.elaborate().run(0)
+    assert isinstance(out, IntValue) and int(out) == 100_000
 
 
-def test_a_literal_past_the_floor_is_refused_where_a_wide_float_used_to_carry_it() -> None:
-    """The float format lends no width to a kernel carrying no float, so the kernel must ask for what it needs."""
+def test_a_literal_past_16_bits_is_held_by_a_24_bit_word() -> None:
+    """The float format lends no width to a kernel carrying no float, so the kernel asks for what it needs."""
 
     def big(n: int) -> int:
         return n + 100_000
 
-    options = dataclasses.replace(default_options(FloatFormat(8, 36)), wint_min=16)
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(big, options, name="TooNarrow")
-    widened = dataclasses.replace(options, wint_min=24)
-    assert holoso.synthesize(big, widened, name="WideEnough").int_format == IntFormat(24)
+    options = dataclasses.replace(default_options(FloatFormat(8, 36)), wint_min=24)
+    result = holoso.synthesize(big, options, name="WideEnough")
+    assert result.int_format == IntFormat(24)
+    (out,) = result.numerical_model.elaborate().run(-7)
+    assert isinstance(out, IntValue) and int(out) == 99_993

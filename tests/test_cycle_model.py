@@ -142,8 +142,8 @@ def test_loop_latency_grows_with_the_trip_count() -> None:
     # transaction -- the data-dependent latency a single static figure cannot express.
     result = _synthesize(lambda: NewtonReciprocal().__call__, "recip")
     model = result.numerical_model.elaborate()
-    latencies = {_drive(model, [x])[1] for x in (0.5, 0.9, 1.3, 1.7, 2.5, 3.5, 6.0, 12.0)}
-    assert len(latencies) >= 3, f"loop latency should vary with the trip count, saw {sorted(latencies)}"
+    latencies = [_drive(model, [x])[1] for x in (0.5, 0.9, 1.3, 1.7, 2.5, 3.5, 6.0, 12.0)]
+    assert latencies == [83, 51, 51, 51, 67, 147, 115, 99]
     assert min(latencies) > result.latency[0], "every realized latency exceeds the not-taken lower bound"
 
 
@@ -176,15 +176,19 @@ def test_deep_loop_runs_in_bounded_memory() -> None:
     # The per-clock model holds only the register files and a small in-flight buffer, so a loop with a very high trip
     # count executes without unbounded growth. `count_down` runs `n` iterations; at n=20000 that is hundreds of
     # thousands of ticks completing in bounded memory and time -- a global-timeline design would be O(trips^2).
-    result = _synthesize(lambda: _count_down, "count_down")
-    shallow_cycles = _drive(result.numerical_model.elaborate(), [10.0])[1]
-    model = result.numerical_model.elaborate()
-    out, deep_cycles = _drive(model, [20000.0])
-    assert abs(float(out[0])) <= 1e-3
-    assert deep_cycles > shallow_cycles * 100, "the deep run must genuinely iterate thousands of times"
-    # The in-flight landing buffers drain every cycle, so after the transaction they hold nothing -- the state the
-    # model retains does not grow with the trip count, which is what keeps an arbitrarily deep loop bounded.
-    assert not model._pending  # noqa: SLF001
+    # The in-flight landing buffer holds at most the one write in flight on every tick, however many trips run.
+    model = _synthesize(lambda: _count_down, "count_down").numerical_model.elaborate()
+    for trips in (0, 10, 20000):
+        model.set_inputs(float(trips))
+        model.tick(in_valid=True, out_ready=False)
+        cycles = 1
+        while not model.out_valid:
+            assert sum(len(writes) for writes in model._pending.values()) <= 1  # noqa: SLF001
+            model.tick(in_valid=False, out_ready=False)
+            cycles += 1
+        assert cycles == 6 + 10 * trips
+        assert model.output_values == [_FMT.encode(0.0)]
+        model.tick(in_valid=False, out_ready=True)
 
 
 def _count_down(n: float) -> float:
@@ -224,7 +228,7 @@ _WORST_CASE_LATENCY: dict[str, tuple[Callable[[], Callable[..., object]], list[l
     "majority_voter": (
         lambda: MajorityVoter().__call__,
         [[_T, _T, _T, _F, _F, _F], [_T, _T, _T, _T, _T, _T], [_T, _F, _T, _F, _T, _F], [_F, _T, _T, _T, _T, _T]],
-        16,
+        14,
     ),
     "recip_newton": (lambda: NewtonReciprocal().__call__, [[0.5], [1.0], [2.0], [1.7], [2.9], [0.35]], 115),
     "remainder": (
@@ -232,7 +236,7 @@ _WORST_CASE_LATENCY: dict[str, tuple[Callable[[], Callable[..., object]], list[l
         [[1.0, 1.0], [7.0, 3.0], [1000.0, 1.0], [123.0, 4.0], [50.0, 7.0], [2.5, 2.5]],
         235,
     ),
-    "octave_index": (lambda: octave_index, [[8.0], [0.1], [1.0], [32.0], [0.03], [-3.0]], 90),
+    "octave_index": (lambda: octave_index, [[8.0], [0.1], [1.0], [32.0], [0.03], [-3.0]], 84),
 }
 
 
@@ -240,8 +244,7 @@ _WORST_CASE_LATENCY: dict[str, tuple[Callable[[], Callable[..., object]], list[l
 def test_realized_worst_case_latency_does_not_regress(name: str) -> None:
     # The realized per-transaction latency over a fixed adversarial input set must not exceed its frozen worst case.
     # This is the teeth behind the latency-reduction work: a per-block drain regression re-inflates the count,
-    # amplified across loop trips. Freezing the post-optimization figure makes the gate fail on
-    # any future change that lengthens a transaction, while still allowing a genuine improvement (the bound is `<=`).
+    # amplified across loop trips.
     factory, vectors, worst = _WORST_CASE_LATENCY[name]
     model = _synthesize(factory, name).numerical_model.elaborate()
     realized = [_drive(model, inputs)[1] for inputs in vectors]
@@ -293,9 +296,18 @@ def test_a_kernel_with_an_empty_self_loop_returns_on_its_other_path() -> None:
                 pass
         return x
 
-    model = holoso.synthesize(conditional_wait, default_options(_FMT), name="conditional_wait").numerical_model
-    (value,) = model.elaborate().run(False, 7)
+    result = holoso.synthesize(conditional_wait, default_options(_FMT), name="conditional_wait")
+    model = result.numerical_model.elaborate()
+    (value,) = model.run(False, 7)
     assert isinstance(value, IntValue) and int(value) == 7
+    model.set_inputs(True, 7)
+    model.tick(in_valid=True, out_ready=True)
+    for _ in range(result.latency[0] + 16):
+        model.tick(in_valid=False, out_ready=True)
+        assert not model.in_ready and not model.out_valid, "the self-loop must hold the transaction"
+    model.reset()
+    (value,) = model.run(False, 11)
+    assert isinstance(value, IntValue) and int(value) == 11
 
 
 def test_branches_left_without_work_take_no_cycles() -> None:

@@ -48,11 +48,10 @@ import enum
 import inspect
 import logging
 import types
-import typing
 from dataclasses import dataclass
 
 from ..._errors import HolosoError, SynthesisError
-from .._annotations import accepted_stypes, annotation_stype, unaliased
+from .._annotations import accepted_stypes, annotation_stype, tuple_items, unaliased
 from .._desugar import desugar
 from .._ir import *
 from .._decorator import mro_attr, plain_function
@@ -70,6 +69,7 @@ from ._state import (
     StateKey,
     StateModel,
     TensorSpec,
+    attribute_dict,
     build_component_tree,
     environment_aggregates,
     overridden_protocol,
@@ -555,13 +555,10 @@ class Interpreter:
         stype = annotation_stype(annotation)
         if stype is not None:
             return [Param(param.origin, name, param.kind, stype)], ResidualScalar(stype, LocalRef(param.origin, name))
-        if typing.get_origin(annotation) is tuple:
-            args = typing.get_args(annotation)
+        args = tuple_items(annotation)
+        if args is not None:
             if len(args) == 2 and args[1] is Ellipsis:
                 reject(param.origin, f"{what}: a variadic tuple[X, ...] has no fixed arity to decompose into ports")
-            # A bare `typing.Tuple` names no items at all, unlike `tuple[()]`, which names none.
-            if getattr(annotation, "__args__", None) is None:
-                reject(param.origin, f"{what}: a bare tuple annotation has no fixed arity to decompose into ports")
             params: list[Param] = []
             items: list[Value] = []
             for position, arg in enumerate(args):
@@ -1512,9 +1509,8 @@ class Interpreter:
         stype = annotation_stype(annotation)
         if stype is not None:
             return self.conform(value, stype, origin, sink, what)
-        shaped = typing.get_origin(annotation)
-        if shaped is tuple:
-            args = typing.get_args(annotation)
+        args = tuple_items(annotation)
+        if args is not None:
             if not isinstance(value, SequenceValue):
                 reject(origin, f"{what} is not a sequence")
             if len(args) == 2 and args[1] is Ellipsis:
@@ -1640,17 +1636,27 @@ class Interpreter:
                 return self._display(origin, items, frame, sink)
             case AttrRead(origin=origin, base=base, attr=attr):
                 return _express.attr_read(self, origin, self.expr(base, frame, sink), attr, frame, sink)
-            case IndexRead(origin=origin, base=base, index=index):
-                base_value = _aggregate.decay(self.budget, self.expr(base, frame, sink), origin)
-                return _aggregate.index_read(origin, base_value, self._axis(index, frame, sink))
-            case MultiIndexRead(origin=origin, base=base, axes=axes):
-                base_value = _aggregate.decay(self.budget, self.expr(base, frame, sink), origin)
-                resolved = tuple(self._axis(axis, frame, sink) for axis in axes)
-                return _aggregate.multi_index_read(origin, base_value, resolved)
+            case IndexRead() | MultiIndexRead():
+                return self._subscript(expr, frame, sink, prefix=False)
             case Comp():
                 return self._comp(expr, frame, sink)
             case _:
                 assert False, expr
+
+    def _subscript(self, expr: IndexRead | MultiIndexRead, frame: Frame, sink: Sink, *, prefix: bool) -> Value:
+        """A `prefix` read is a step of a read path short of its end: it extracts without sharing."""
+        base = expr.base
+        if isinstance(base, (IndexRead, MultiIndexRead)):
+            found = self._subscript(base, frame, sink, prefix=True)
+        else:
+            found = self.expr(base, frame, sink)
+        base_value = _aggregate.decay(self.budget, found, expr.origin)
+        match expr:
+            case IndexRead(origin=origin, index=index):
+                return _aggregate.index_read(origin, base_value, self._axis(index, frame, sink), prefix=prefix)
+            case MultiIndexRead(origin=origin, axes=axes):
+                resolved = tuple(self._axis(axis, frame, sink) for axis in axes)
+                return _aggregate.multi_index_read(origin, base_value, resolved, prefix=prefix)
 
     def _axis(self, axis: Atom | SliceSel, frame: Frame, sink: Sink) -> _aggregate.ResolvedAxis:
         if isinstance(axis, SliceSel):
@@ -1738,8 +1744,8 @@ class Interpreter:
             return self.snapshot.admit(f"{base.name}.{attr}", slotted, origin)
         if found is not _MISSING and inspect.isdatadescriptor(found):
             reject(origin, f"the attribute {attr!r} is a descriptor the compiler cannot read")
-        instance_dict = getattr(base.value, "__dict__", None)
-        if isinstance(instance_dict, dict) and attr in instance_dict:
+        instance_dict = attribute_dict(base.value)
+        if attr in instance_dict:
             return self.snapshot.admit(f"{base.name}.{attr}", instance_dict[attr], origin)
         if found is _MISSING:
             reject(origin, f"{base.name!r} has no attribute {attr!r}")
@@ -1837,7 +1843,7 @@ class Interpreter:
             return
         recognized = (
             annotation_stype(declared) is not None
-            or typing.get_origin(declared) is tuple
+            or tuple_items(declared) is not None
             or (
                 isinstance(declared, type)
                 and dataclasses.is_dataclass(declared)

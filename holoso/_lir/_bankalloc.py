@@ -255,7 +255,7 @@ class _WideBank(_Bank[_Placement | Boundary]):
                     )
                     reads.append(template.source)
                 taps = pooled_primitives(ctx.mir, sched.firings[leader])
-                writes = {primitive.output_name: member for member, primitive in taps.items() if member in values}
+                writes = [(primitive.output_name, member) for member, primitive in taps.items() if member in values]
                 seed = sched.inst_of[leader].index
                 # Every tap decides the orientation, a boolean one included, though only this bank's taps are written.
                 mirrors = flipped(taps)
@@ -668,7 +668,7 @@ def _color_quotient[D: _Placement | Boundary](
         replace(
             firing,
             reads=[source if isinstance(source, WideConstRef) else lead(source) for source in firing.reads],
-            writes={port: lead(value) for port, value in firing.writes.items()},
+            writes=[(port, lead(value)) for port, value in firing.writes],
         )
         for firing in firings
     ]

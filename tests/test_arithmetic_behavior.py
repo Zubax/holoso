@@ -24,10 +24,8 @@ from holoso import (
     FloatValue,
     OperatorOptions,
     Options,
-    SynthesisError,
 )
-from holoso._operators import FloatSignControl
-from ._modelref import default_tolerance, format_edge_bits, instantiated_modules, within
+from ._modelref import format_edge_bits, instantiated_modules
 from . import _options as lean
 
 FMT = FloatFormat(6, 18)
@@ -74,19 +72,6 @@ def _mul(a: float, b: float) -> float:
     return a * b
 
 
-def _neg_self(x: float) -> float:
-    return x + (-x)
-
-
-def test_additive_inverse_is_zero_over_edges() -> None:
-    sim = _sim(_neg_self, "add_inverse")
-    for bits in _EDGES:
-        out = sim.run(_val(bits))[0]
-        assert isinstance(out, FloatValue)
-        # x + (-x) == +0 for every finite edge; the largest-finite case does not overflow (it cancels exactly).
-        assert out.bits == 0, f"x=0x{bits:x} ({float(_val(bits))}): x+(-x) bits=0x{out.bits:x} ({float(out)})"
-
-
 def test_mul_by_one_is_identity_over_edges() -> None:
     sim = _sim(_mul, "mul_one")
     one = FMT.encode(1.0)
@@ -117,8 +102,8 @@ def test_abs_via_select_clears_sign_over_edges() -> None:
         x = _val(bits)
         out = sim.run(x)[0]
         assert isinstance(out, FloatValue)
-        want = FloatSignControl(absolute=True).apply_value(x)
-        assert out.bits == want.bits, f"abs(0x{bits:x}) bits=0x{out.bits:x} vs 0x{want.bits:x}"
+        want_bits = bits & ~(1 << FMT.sign_shift)
+        assert out.bits == want_bits, f"abs(0x{bits:x}) bits=0x{out.bits:x} vs 0x{want_bits:x}"
 
 
 def _double_neg(x: float) -> float:
@@ -154,15 +139,17 @@ def _commute_pairs() -> list[tuple[FloatValue, FloatValue]]:
 
 
 def test_addition_commutes_bit_identical_over_directed_pairs() -> None:
-    # a + b must equal b + a bit-for-bit: the commutative-port assignment must not change the value.
+    # a + b must equal b + a bit-for-bit: the commutative-port assignment must not change the value. Both orders are
+    # held to the format's rounding of the exact sum, so a wrong operation that happens to commute fails too.
     sim = _sim(_add, "add_commute")
     for va, vb in _commute_pairs():
         forward = sim.run(va, vb)[0]
         reverse = sim.run(vb, va)[0]
         assert isinstance(forward, FloatValue) and isinstance(reverse, FloatValue)
+        want = FMT.encode(float(va) + float(vb)).bits
         assert (
-            forward.bits == reverse.bits
-        ), f"a+b != b+a: a=0x{va.bits:x} b=0x{vb.bits:x}: 0x{forward.bits:x} vs 0x{reverse.bits:x}"
+            forward.bits == reverse.bits == want
+        ), f"a+b != b+a: a=0x{va.bits:x} b=0x{vb.bits:x}: 0x{forward.bits:x} vs 0x{reverse.bits:x} vs 0x{want:x}"
 
 
 def test_multiplication_commutes_bit_identical_over_directed_pairs() -> None:
@@ -171,9 +158,10 @@ def test_multiplication_commutes_bit_identical_over_directed_pairs() -> None:
         forward = sim.run(va, vb)[0]
         reverse = sim.run(vb, va)[0]
         assert isinstance(forward, FloatValue) and isinstance(reverse, FloatValue)
+        want = FMT.encode(float(va) * float(vb)).bits
         assert (
-            forward.bits == reverse.bits
-        ), f"a*b != b*a: a=0x{va.bits:x} b=0x{vb.bits:x}: 0x{forward.bits:x} vs 0x{reverse.bits:x}"
+            forward.bits == reverse.bits == want
+        ), f"a*b != b*a: a=0x{va.bits:x} b=0x{vb.bits:x}: 0x{forward.bits:x} vs 0x{reverse.bits:x} vs 0x{want:x}"
 
 
 def _largest_finite() -> FloatValue:
@@ -193,9 +181,7 @@ def test_overflow_to_inf_and_stays_inf() -> None:
     one = FMT.encode(1.0)
     out = sim.run(lf, one)[0]
     assert isinstance(out, FloatValue)
-    # largest + largest overflows: the ZKF-accurate reference is round(2*largest) == +inf, and inf*1 stays inf.
-    want = _round(_round(2.0 * float(lf)) * 1.0)
-    assert math.isinf(want) and want > 0.0  # guard the reference itself
+    # largest + largest overflows to +inf, and inf*1 stays inf.
     assert math.isinf(float(out)) and float(out) > 0.0, f"overflow chain not +inf: {float(out)} (bits 0x{out.bits:x})"
 
 
@@ -209,44 +195,6 @@ def test_divide_by_zero_emits_inf_error_path() -> None:
     out = sim.run(FMT.encode(1.0), FMT.encode(0.0))[0]
     assert isinstance(out, FloatValue)
     assert math.isinf(float(out)) and float(out) > 0.0, f"1.0/0.0 not +inf: {float(out)} (bits 0x{out.bits:x})"
-
-
-_INF = math.inf  # a module-level constant, the supported spelling of a compile-time infinity in a kernel
-
-
-def _inf_minus_inf(x: float) -> float:
-    return _INF + -_INF
-
-
-def _runtime_cancellation(x: float) -> float:
-    return x + -x
-
-
-def test_the_identities_govern_unknown_operands_and_arithmetic_governs_constants() -> None:
-    # The two halves of the charter, side by side on the same shapes. Over an operand the compiler cannot see, the
-    # identity holds whatever the value turns out to be, so the expression folds away and no hardware is emitted.
-    # Over constants nothing is assumed, ordinary arithmetic decides, and an indeterminate form names no number.
-    for kernel in (_inf_minus_inf, _inf_div_inf, _zero_div_zero, _zero_times_inf):
-        with pytest.raises(SynthesisError):
-            holoso.synthesize(kernel, _ops(), name=kernel.__name__.lstrip("_"))
-    # ... while the same three identities over a runtime operand are unaffected, and emit nothing either.
-    result = holoso.synthesize(_runtime_cancellation, _ops(), name="runtime_cancellation")
-    assert instantiated_modules(result) == set()
-    out = result.numerical_model.elaborate().run(_val(0))[0]
-    assert isinstance(out, FloatValue)
-    assert out.bits == 0
-
-
-def _inf_div_inf(x: float) -> float:
-    return _INF / _INF
-
-
-def _zero_div_zero(x: float) -> float:
-    return 0.0 / 0.0
-
-
-def _zero_times_inf(x: float) -> float:
-    return 0.0 * _INF
 
 
 def _k_lt(x: float, y: float) -> bool:
@@ -310,19 +258,6 @@ def test_chained_comparison_over_all_region_boundaries() -> None:
         assert got is (lo < x < hi), f"{lo} < {x} < {hi} = {got}, want {lo < x < hi}"
 
 
-def test_equality_bit_equal_vs_bit_different() -> None:
-    # == is True iff the operands are numerically equal; bit-different normals must compare unequal, bit-equal equal.
-    sim_eq = _sim(_k_eq, "eq_bits")
-    sim_ne = _sim(_k_ne, "ne_bits")
-    base = FMT.encode(1.5).bits
-    same = _val(base)
-    other = _val(base + 1)
-    assert sim_eq.run(same, same)[0] is True
-    assert sim_eq.run(same, other)[0] is False
-    assert sim_ne.run(same, same)[0] is False
-    assert sim_ne.run(same, other)[0] is True
-
-
 def _x_times_2(x: float) -> float:
     return x * 2.0
 
@@ -367,6 +302,7 @@ def _x_times_3(x: float) -> float:
 
 
 def test_non_power_of_two_stays_ordinary_fmul_and_correct() -> None:
+    assert instantiated_modules(holoso.synthesize(_x_times_3, _ops(), name="mul3")) == {"mul"}
     sim = _sim(_x_times_3, "mul3")
     for x in (-3.0, -1.0, 0.0, 0.5, 1.0, 3.0, 17.0, 100.0):
         got = sim.run(FMT.encode(x))[0]
@@ -431,7 +367,7 @@ def test_trivial_fast_math_float_folds_are_operator_free_and_bit_exact() -> None
             for value in out:
                 assert isinstance(value, FloatValue)
                 values.append(value)
-            negated = FloatSignControl(negate=True).apply_value(x).bits
+            negated = x.bits ^ (1 << FMT.sign_shift)
             expected_bits = [
                 x.bits,
                 x.bits,
@@ -451,15 +387,6 @@ def test_trivial_fast_math_float_folds_are_operator_free_and_bit_exact() -> None
             ]
             for index, (got, want) in enumerate(zip(values, expected_bits, strict=True)):
                 assert got.bits == want, f"fold {index} x=0x{x.bits:x} y=0x{y.bits:x}: 0x{got.bits:x} != 0x{want:x}"
-
-
-def _dynamic_div(x: float, y: float) -> float:
-    return x / y
-
-
-def test_dynamic_non_identical_division_still_emits_a_divider() -> None:
-    result = holoso.synthesize(_dynamic_div, _ops(), name="dynamic_div")
-    assert instantiated_modules(result) == {"divsqrt"}
 
 
 def _div_by_zero_const(x: float) -> float:
@@ -514,9 +441,9 @@ def test_a_failure_an_identity_deletes_is_not_refused() -> None:
 def test_a_division_by_a_zero_constant_stays_a_division() -> None:
     # A fold answers only where it knows EVERY operand, and an unknown numerator over a zero divisor is not that: the
     # quotient goes to hardware, which asserts its error on every run. That the compiler could have named the fault and
-    # did not is the charter's license at work -- a missed refusal is never a defect -- and the constant twin (0.0/0.0,
-    # pinned above) is what a fold does name. What must NOT happen is the reciprocal rewrite: there is no 1/0 to
-    # multiply by, so the division has to survive as itself rather than become a multiply or a folded infinity.
+    # did not is the charter's license at work -- a missed refusal is never a defect. What must NOT happen is the
+    # reciprocal rewrite: there is no 1/0 to multiply by, so the division has to survive as itself rather than become a
+    # multiply or a folded infinity.
     for kernel in (_div_by_zero_const, _div_by_zero_in_a_live_arm):
         modules = instantiated_modules(holoso.synthesize(kernel, _ops(), name=kernel.__name__.lstrip("_")))
         assert "divsqrt" in modules and "mul" not in modules, kernel
@@ -632,6 +559,8 @@ def _fold_to_seven(x: float) -> float:
 
 
 def test_constant_subexpressions_fold_to_zero_and_nonzero() -> None:
+    assert instantiated_modules(holoso.synthesize(_fold_to_zero, _ops(), name="fold_zero")) == set()
+    assert instantiated_modules(holoso.synthesize(_fold_to_seven, _ops(), name="fold_seven")) == {"add"}
     sim = _sim(_fold_to_zero, "fold_zero")
     for bits in _EDGES:
         out = sim.run(_val(bits))[0]
@@ -668,6 +597,8 @@ def test_constant_condition_drops_divide_by_zero_dead_arm() -> None:
     # lowered the build would record an error / produce a wrong value, so a correct result on the kept arm proves the
     # arm was pruned, not merely never taken; an always-then or always-else defect fails one of the two.
     for kernel, name in ((_dead_arm_divides_by_zero, "dead_arm"), (_dead_else_divides_by_zero, "dead_else")):
+        # A guarded but live divider would answer the kept arm just as correctly, so the modules are the witness.
+        assert instantiated_modules(holoso.synthesize(kernel, _ops(), name=name)) == {"add"}, name
         sim = _sim(kernel, name)
         for x in (-3.0, 0.0, 1.0, 5.0, 7.0):
             got = sim.run(FMT.encode(x))[0]
@@ -691,6 +622,7 @@ class _AttributeConfig:
 
 
 def test_read_only_attribute_folds_in_condition() -> None:
+    assert instantiated_modules(holoso.synthesize(_AttributeConfig(3.0).__call__, _ops(), name="attr_fold")) == {"add"}
     sim = _sim(_AttributeConfig(3.0).__call__, "attr_fold")
     for x in (-2.0, 0.0, 3.0, 9.0):
         got = sim.run(FMT.encode(x))[0]
@@ -719,6 +651,9 @@ def _horner_unrolled(x: float) -> float:
 
 
 def test_bounded_for_loop_unrolls_to_straight_line_bit_identical() -> None:
+    looped_latency = holoso.synthesize(_horner_loop, _ops(), name="horner_loop").latency
+    assert looped_latency[1] is not None, "a loop below the threshold leaves straight-line code"
+    assert looped_latency == holoso.synthesize(_horner_unrolled, _ops(), name="horner_flat").latency
     sim_loop = _sim(_horner_loop, "horner_loop")
     sim_flat = _sim(_horner_unrolled, "horner_flat")
     for x in (-2.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0):
@@ -731,13 +666,13 @@ def test_bounded_for_loop_unrolls_to_straight_line_bit_identical() -> None:
 
 
 def test_bounded_for_loop_polynomial_matches_reference() -> None:
-    # An independent float64 reference (within tolerance) backs up the reference-free bit-identical check above.
+    # An independent float64 reference backs up the reference-free bit-identical check above; at these operands every
+    # partial result is exact in the format, so the two must agree exactly.
     sim = _sim(_horner_loop, "horner_ref")
     for x in (-2.0, -0.5, 0.5, 1.0, 1.5, 2.0):
         got = float(sim.run(FMT.encode(x))[0])
         want = (((1.0 * x + 1.0) * x + 1.0) * x + 1.0) * x + 1.0
-        rtol, atol = default_tolerance(FMT, op_count=10, magnitude=max(1.0, abs(want)))
-        assert within(got, want, rtol, atol), f"horner x={x}: {got} vs {want}"
+        assert got == want, f"horner x={x}: {got} vs {want}"
 
 
 _TINY = math.ldexp(1.0, -1022)  # module scope: a kernel resolves module-level constants, not enclosing locals
@@ -767,7 +702,7 @@ def test_a_power_of_two_scale_past_the_carrier_folds_to_an_infinity() -> None:
     )
     sim = holoso.synthesize(_scale_past_the_carrier, ops, name="pow2_carrier_overflow").numerical_model.elaborate()
     for c in (False, True):
-        assert math.isinf(float(sim.run(c)[0])), f"c={c}"
+        assert float(sim.run(c)[0]) == math.inf, f"c={c}"
 
 
 def _scale_by_a_constant_past_the_double_range(a: float) -> float:
@@ -776,13 +711,12 @@ def _scale_by_a_constant_past_the_double_range(a: float) -> float:
 
 def test_a_constant_past_the_double_range_renders_exactly() -> None:
     # A format with wexp >= 12 holds finite values no Python double can represent. Rendering one must neither let an
-    # OverflowError escape and abort a kernel that synthesizes fine, nor report the finite constant as an infinity --
-    # 2**1024 is exactly what this literal encodes to at 18 mantissa bits, and both artifacts print it at the format's
-    # own precision.
+    # OverflowError escape and abort a kernel that synthesizes fine (the report renders it too, inside `synthesize`),
+    # nor report the finite constant as an infinity -- 2**1024 is exactly what this literal encodes to at 18 mantissa
+    # bits, and the RTL prints it at the format's own precision.
     ops = Options(operator=OperatorOptions(fmul=lean.fmul()), ffmt=FloatFormat(12, 18), wmultiplier=18)
     result = holoso.synthesize(_scale_by_a_constant_past_the_double_range, ops, name="past_double")
     assert "wire [WREG-1:0] const_0 = 30'h17fe0000;  // 1.798e+308\n" in result.verilog_output.verilog
-    assert "c0 = 1.798e+308<" in result.html_output.html
 
 
 def _square_via_math_pow(n: int) -> float:

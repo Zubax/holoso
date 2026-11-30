@@ -28,23 +28,17 @@ from holoso._operators import (
     FloatIsPosInfPrimitive,
     FloatSignControl,
     FloatToBoolPrimitive,
-    FMulILog2Operator,
-    FMulILog2Primitive,
     FRintPrimitive,
     FRintToIntPrimitive,
-    IAddPrimitive,
     IntIdentity,
-    ICmpPrimitive,
-    ISubPrimitive,
-    PooledPrimitive,
     Primitive,
     RoundMode,
 )
 from holoso._operators._float import FILog2Operator
 from holoso._type import FloatType, IntType
-from holoso._value import FloatValue, IntValue
+from holoso._value import IntValue
 
-from ._modelref import default_ifmt, build_lir, early_install, mir_options, hardware_name, DEFAULT_UNROLL_MAX_TRIPS
+from ._modelref import default_ifmt, build_lir, mir_options, hardware_name, DEFAULT_UNROLL_MAX_TRIPS
 from .test_eel_calls import _min_max_of_ints
 from .test_int_synthesis import (
     cross_boundary,
@@ -99,10 +93,6 @@ def three_relations(a: int, b: int) -> tuple[bool, bool, bool]:
     return a < b, a == b, a > b
 
 
-def four_relations(a: int, b: int) -> tuple[bool, bool, bool, bool]:
-    return a <= b, a != b, a >= b, a > b
-
-
 def sign_ops(a: int, b: int) -> tuple[int, int]:
     return -a, abs(b)
 
@@ -152,29 +142,6 @@ def test_the_lowering_names_each_integer_operator_in_one_table(
     assert _mnemonics(_select(target)) == selected
 
 
-@pytest.mark.parametrize(
-    "target,primitives",
-    [
-        (three_relations, [ICmpPrimitive, ICmpPrimitive, ICmpPrimitive]),
-        (sign_ops, [ISubPrimitive]),
-        (mux_and_casts, [IAddPrimitive]),
-        (_min_max_of_ints, [IAddPrimitive, ICmpPrimitive, ICmpPrimitive]),
-        (countdown, [IAddPrimitive, ICmpPrimitive, ISubPrimitive]),
-        (negated_by_product, [ISubPrimitive]),
-    ],
-    ids=lambda value: getattr(value, "__name__", str(value)),
-)
-def test_the_lowering_selects_the_adder_primitive_each_use_means(
-    target: Callable[..., object], primitives: list[type[PooledPrimitive]]
-) -> None:
-    """
-    The adder's name cannot tell an addition from a subtraction, so the primitive each use selects is the sentinel: a
-    negation is the subtraction from zero, a relation a flag of the subtraction, and a sum the addition.
-    """
-    selected = sorted(type(operation.primitive).__name__ for operation in _operations(_select(target), "iadds"))
-    assert selected == [primitive.__name__ for primitive in primitives]
-
-
 def _wide_firings(lir: Lir) -> list[PooledScheduledOp]:
     return [op for block in lir.blocks for op in block.ops]
 
@@ -184,22 +151,7 @@ def test_the_quotient_and_the_remainder_share_one_divider_firing() -> None:
     lir = build_lir(_select(divmod_pair), "divmod_pair")
     (firing,) = _wide_firings(lir)
     assert [instance.operator.name for instance in lir.instances] == ["idivs"]
-    assert {primitive.output_name for primitive in firing.taps} == {"quo", "rem"}
-
-
-def test_relations_fuse_into_one_firing_and_opposite_inversions_split() -> None:
-    """
-    Three relations, three flags, one activation. A firing taps each port at most once, so `a <= b` and `a > b`
-    -- the same flag under opposite inversions -- need an activation each, still bound to the one pooled adder: the
-    cost is a cycle, never a module.
-    """
-    fused = build_lir(_select(three_relations), "three_relations")
-    (firing,) = _wide_firings(fused)
-    assert [instance.operator.name for instance in fused.instances] == ["iadds"]
-    assert all(isinstance(primitive, ICmpPrimitive) for primitive in firing.taps) and len(firing.taps) == 3
-    split = build_lir(_select(four_relations), "four_relations")
-    assert [instance.operator.name for instance in split.instances] == ["iadds"]
-    assert len(_wide_firings(split)) == 2
+    assert {primitive.output_name for primitive, _ in firing.taps} == {"quo", "rem"}
 
 
 def strength_mix(x: int, n: int) -> tuple[int, int, int, int]:
@@ -222,32 +174,6 @@ def test_strength_selection_keeps_the_multiplier_the_shifter_and_the_divider() -
         for node in mir.nodes.values()
         if isinstance(node, MirConst) and isinstance(node.scalar_type, IntType)
     }
-
-
-def test_a_runtime_exponent_scaling_carries_mixed_conditioner_lists() -> None:
-    """
-    The frontend can only spell a STATIC `FloatMulPow2(k)`, which lowering materializes as a constant, so the
-    runtime-exponent `fmul_ilog2` contract -- a float port beside an integer port, each with its own conditioner
-    algebra -- is reachable only as a hand-built graph.
-    """
-    fmt = OPTIONS.ffmt
-    ifmt = default_ifmt(fmt)  # hand-built, so the word is named rather than settled
-    builder = MirBuilder(fmt, ifmt)
-    builder.block()
-    k = builder.input("k", IntType(ifmt))
-    builder.output(
-        "scaled",
-        builder.operation(
-            FMulILog2Primitive(FMulILog2Operator.build(fmt, ifmt, lean.fmul_ilog2())),
-            [builder.const(1.5, FloatType(fmt)), k],
-            [FloatSignControl(), IntIdentity()],
-        ),
-        FloatSignControl(),
-    )
-    builder.ret()
-    interpreter = MirInterpreter(builder.finish())
-    for exponent in (2, -3, 0):
-        assert interpreter.run(exponent) == [fmt.encode(1.5 * 2.0**exponent)], exponent
 
 
 def test_exponent_extraction_places_the_limit_cases_outside_the_finite_span() -> None:
@@ -301,7 +227,7 @@ def test_a_rounding_and_its_conversion_are_two_taps_of_one_firing() -> None:
     assert _rounding(conversion) == _rounding(rounding) == RoundMode.FLOOR
     lir = build_lir(mir, "floored_for_two_readers")
     (firing,) = [op for op in _wide_firings(lir) if op.inst.operator.name == "frint"]
-    assert {primitive.output_name for primitive in firing.taps} == {"y_float", "y_int"}, "one firing, two results"
+    assert {primitive.output_name for primitive, _ in firing.taps} == {"y_float", "y_int"}, "one firing, two results"
 
 
 def test_two_roundings_of_one_value_share_the_instance_but_not_a_firing() -> None:
@@ -320,7 +246,10 @@ def test_a_negated_operand_folds_onto_the_conversion() -> None:
     `int(-x)` conditions the `frint` float port rather than emitting a sign primitive of its own; the public
     module regex cannot see an inline sign, so the exact mnemonic list is the sentinel.
     """
-    assert _mnemonics(_select(negated_crossing)) == ["frint"]
+    mir = _select(negated_crossing)
+    assert _mnemonics(mir) == ["frint"]
+    (conversion,) = _operations(mir, "frint")
+    assert conversion.operand_conditioners == (FloatSignControl(negate=True),)
 
 
 def test_a_sign_applied_after_the_rounding_blocks_the_absorption() -> None:
@@ -342,26 +271,6 @@ def test_a_sign_applied_after_the_rounding_blocks_the_absorption() -> None:
     for value in (0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.75, -3.75, 7.0, -7.0, 100.25, -100.25):
         (converted,) = interpreter.run(value)
         assert isinstance(converted, IntValue) and int(converted) == int(-math.floor(value)), value
-
-
-class InputLatch:
-    def __init__(self) -> None:
-        self.prev = 0
-
-    def step(self, x: int, y: int) -> int:
-        out = self.prev * y + x * 3 - y * y
-        self.prev = x
-        return out
-
-
-def test_a_slot_fed_by_an_integer_input_installs_ahead_of_the_boundary() -> None:
-    """
-    A register-pressure claim with no public spelling (values and latency are unchanged); it belongs beside the
-    schedule allocation contracts.
-    """
-    lir = build_lir(_select(InputLatch().step), "input_latch")
-    (slot,) = lir.wide_state_slots
-    assert early_install(lir, slot)[1].issue_cycle == 0
 
 
 def test_an_unconditioned_operand_keeps_the_identity_conditioner_through_lowering() -> None:

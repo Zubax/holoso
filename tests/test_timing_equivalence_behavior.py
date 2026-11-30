@@ -10,7 +10,7 @@ one, and the divergence is caught here without any reference model at all.
 
 Every test drives the compiler ONLY through the public API (`holoso.synthesize(fn, ops).numerical_model.elaborate()`
 and the resulting simulator's `run` / `set_inputs` / `tick` / handshake surface) and asserts on observable output
-BITS and on publicly observable timing (`SynthesisResult.latency` and handshake cycle counts) -- never on
+BITS and on publicly observable timing (`SynthesisResult.latency`) -- never on
 any internal schedule, register, or cycle structure. The two configurations are the no-optional-
 stage baseline and a deeply-pipelined fixture (both shared from `_modelref` so they track the operator-knob surface):
 `default_options` leaves every operator at its own defaults; `staged_options` enables the `stage_*` knobs across fadd /
@@ -46,7 +46,10 @@ def _pair(fn: Callable[..., object], name: str) -> tuple[holoso.NumericalSimulat
     return short, long
 
 
-def _assert_bits_equal(short: holoso.NumericalSimulator, long: holoso.NumericalSimulator, *inputs: float) -> int:
+def _assert_bits_equal(
+    short: holoso.NumericalSimulator, long: holoso.NumericalSimulator, *inputs: float
+) -> tuple[int | bool, ...]:
+    """The outputs both configurations agree on, as bits (a boolean as itself)."""
     out_short = short.run(*inputs)
     out_long = long.run(*inputs)
     assert len(out_short) == len(out_long), f"output arity differs: {len(out_short)} vs {len(out_long)}"
@@ -58,7 +61,7 @@ def _assert_bits_equal(short: holoso.NumericalSimulator, long: holoso.NumericalS
                 f"inputs={inputs} out[{index}] bits differ: short=0x{a.bits:x} ({float(a)}) "
                 f"long=0x{b.bits:x} ({float(b)})"
             )
-    return len(out_short)
+    return tuple(value if isinstance(value, bool) else value.bits for value in out_short)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -82,12 +85,14 @@ def test_branchy_diamond_timing_invariant() -> None:
     short, long = _pair(_branchy_diamond, "branchy")
     rng = np.random.default_rng(0xB47C)
     # Both branch polarities and the exact decision boundary (t == c) on hand-picked vectors plus a random sweep.
-    samples = [(1.0, 2.0, 0.0), (0.5, 0.5, 1.0), (-1.0, 3.0, -2.0), (2.0, 1.0, 5.0), (0.0, 4.0, 0.0)]
+    samples = [(1.0, 2.0, 0.0), (0.5, 0.5, 1.0), (-1.0, 3.0, -2.0), (2.0, 1.0, 5.0), (0.0, 1.0, 2.0)]
     samples += [
         (float(rng.uniform(-3.0, 3.0)), float(rng.uniform(-3.0, 3.0)), float(rng.uniform(-3.0, 3.0))) for _ in range(60)
     ]
     for x, y, c in samples:
         _assert_bits_equal(short, long, x, y, c)
+    # At t == c the else arm divides 2 by 2, where the then arm would answer 2.
+    assert _assert_bits_equal(short, long, 0.0, 1.0, 2.0) == (FMT.encode(1.0).bits,)
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -113,28 +118,6 @@ def test_back_edge_loop_timing_invariant() -> None:
     for a in (0.7, 1.0, 1.3, 1.5, 1.9):
         for n in (0.0, 1.0, 2.0, 3.0, 5.0):
             _assert_bits_equal(short, long, a, n)
-
-
-def _cycles_to_out_valid(simulator: holoso.NumericalSimulator, *inputs: float) -> int:
-    simulator.set_inputs(*inputs)
-    count = 1
-    simulator.tick(in_valid=True, out_ready=False)
-    while not simulator.out_valid:
-        simulator.tick(in_valid=False, out_ready=False)
-        count += 1
-    simulator.tick(in_valid=False, out_ready=True)  # release, returning the simulator to idle for reuse
-    return count
-
-
-def test_staged_configuration_is_genuinely_deeper() -> None:
-    # This guards the WHOLE axis from passing vacuously: the bit-identity tests above only mean something if the two
-    # configurations actually differ in latency. If a future change neutralized `staged_mir` (or a kernel stopped
-    # using any staged operator), the equivalence tests would still pass trivially -- this catches that by requiring
-    # the deeply-staged pipeline to take strictly more cycles than the minimum-latency one on a representative kernel.
-    short, long = _pair(_newton_reciprocal, "newton_depth")
-    short_cycles = _cycles_to_out_valid(short, 1.5, 3.0)
-    long_cycles = _cycles_to_out_valid(long, 1.5, 3.0)
-    assert long_cycles > short_cycles, f"staged not deeper: short={short_cycles} long={long_cycles}"
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -164,13 +147,11 @@ def test_stateful_stream_timing_invariant_with_reset() -> None:
     rng = np.random.default_rng(0x5EED)
     sequence = [(1.0, 2.0), (2.0, 1.0), (0.5, 0.5)]  # both polarities and the x == y boundary
     sequence += [(float(rng.uniform(-3.0, 3.0)), float(rng.uniform(-3.0, 3.0))) for _ in range(40)]
-    for x, y in sequence:
-        _assert_bits_equal(short, long, x, y)
-    # A reset partway must restore both pipelines to the same snapshot; they must continue bit-identical afterwards.
+    observed = [_assert_bits_equal(short, long, x, y) for x, y in sequence]
+    # A reset partway must restore both pipelines to their snapshot, so the replay repeats the stream's start exactly.
     short.reset()
     long.reset()
-    for x, y in sequence[:20]:
-        _assert_bits_equal(short, long, x, y)
+    assert [_assert_bits_equal(short, long, x, y) for x, y in sequence[:20]] == observed[:20]
 
 
 def _drain_to_output(

@@ -57,7 +57,6 @@ _DEFAULT_TUNING = RegallocTuning(effort=_DEFAULTS.regalloc_effort, register_pric
 class OperatorCase:
     label: str
     make_mir: Callable[[FloatFormat], MirOptions]
-    fcmp_latency: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,11 +314,10 @@ def _fcmp_s1_mir(fmt: FloatFormat) -> MirOptions:
 
 def branch_boundary_kernel(a: float, b: float, c: float) -> float:
     """
-    The boundary-slack corner kernel shared by the cosim test and its white-box schedule twin: the comparison is the
-    LAST commit in its block and feeds the branch, so its result lands in the condition register exactly one step
-    before the terminator reads it. The two tests must exercise the same kernel, so it lives here. The division in
-    the else arm is unspeculatable, which keeps the diamond a REAL branch under default if-conversion -- the corner
-    under test exists only on a branchy schedule.
+    The boundary-slack corner kernel: the comparison is the LAST commit in its block and feeds the branch, so its
+    result lands in the condition register exactly one step before the terminator reads it. The division in the else
+    arm is unspeculatable, which keeps the diamond a REAL branch under default if-conversion -- the corner under test
+    exists only on a branchy schedule.
     """
     t = a * b + c
     if t > c:
@@ -478,14 +476,14 @@ def combinational_options(fmt: FloatFormat) -> Options:
 
 
 PIPELINE_OP_CASES = (
-    OperatorCase("default", default_mir, 1),
-    OperatorCase("staged", staged_mir, 2),
+    OperatorCase("default", default_mir),
+    OperatorCase("staged", staged_mir),
 )
 
 COMPARATOR_OP_CASES = (
-    OperatorCase("default", default_mir, 1),
-    OperatorCase("fcmp_s1", _fcmp_s1_mir, 2),
-    OperatorCase("staged", staged_mir, 2),
+    OperatorCase("default", default_mir),
+    OperatorCase("fcmp_s1", _fcmp_s1_mir),
+    OperatorCase("staged", staged_mir),
 )
 
 PIPELINE_OPTIONS_CASES = (

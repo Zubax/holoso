@@ -11,11 +11,11 @@ from cocotb_tools.runner import get_runner
 
 from .hdl_float_oracle import (
     DIRECTED_F32,
+    F32_SIGN_MASK,
     HDL_DIR,
     REPO_ROOT,
     SGNOP_OPS,
     SIMULATORS,
-    apply_sgnop,
     build_args,
     get_random_count,
     get_seed,
@@ -24,7 +24,12 @@ from .hdl_float_oracle import (
 
 _WEXP = 8
 _WMAN = 24
-_WFULL = _WEXP + _WMAN
+
+
+def _expected(x_bits: int, op: int) -> int:
+    """The operand as kept, negated, made positive, and made negative, in the order of the operation codes."""
+    magnitude = x_bits & (F32_SIGN_MASK - 1)
+    return [x_bits, x_bits ^ F32_SIGN_MASK, magnitude, magnitude | F32_SIGN_MASK][op]
 
 
 @cocotb.test()
@@ -34,7 +39,7 @@ async def holoso_fsgnop_fn_cocotb(dut: Any) -> None:
         dut.op.value = op
         await Timer(1, unit="ns")
         actual = int(dut.y.value)
-        expected = apply_sgnop(x_bits, op, _WFULL)
+        expected = _expected(x_bits, op)
         assert actual == expected, f"x=0x{x_bits:08x} op={op}: got 0x{actual:08x}, want 0x{expected:08x}"
 
     for x in DIRECTED_F32:

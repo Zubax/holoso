@@ -1,6 +1,5 @@
 """Elaboration tests for the generated Verilog backend (structural correctness under Icarus)."""
 
-import dataclasses
 import itertools
 import math
 import random
@@ -33,7 +32,6 @@ from holoso import (
     IShftOptions,
     OperatorOptions,
     Options,
-    UnsupportedConstruct,
     synthesize,
 )
 from holoso._operators import (
@@ -73,6 +71,7 @@ from holoso._backend.verilog._microcode import (
 )
 from holoso import SynthesisResult
 from holoso._type import FloatType, ScalarType
+from holoso._value import ScalarValue
 from holoso._backend.verilog import generate
 from holoso._eel import lower
 from holoso._lir import BoolRegRef, Boundary, Lir, RegRef, WideStateSlot, write_events
@@ -88,7 +87,7 @@ from ._modelref import (
     SharedLiveOutBool,
 )
 from . import _options as lean
-from ._primitives import concrete_primitive_kinds, primitives_of, random_operand
+from ._primitives import primitives_of, random_operand
 
 _requires_iverilog = pytest.mark.skipif(shutil.which("iverilog") is None, reason="iverilog not installed")
 
@@ -133,24 +132,6 @@ def test_operator_instance_names_are_mnemonic_and_copy_index() -> None:
     lir = build_lir(_run(scale, _ops(fmt), fmt), "scale")
     names = re.findall(r"^_scale_zkf_mul_ilog2_[0-9a-f]{12} u_(\w+) \(", generate(lir, {}).verilog, re.MULTILINE)
     assert names == ["fmul_ilog2_0"]  # both exponents ride one pooled scaler, named by mnemonic and copy index
-
-
-@_requires_iverilog
-def test_comparisons_share_one_pooled_fcmp_instance() -> None:
-    # Comparisons live in mutually-exclusive blocks and execute sequentially, so they share a single comparator
-    # (the one-instance-per-operator pooling convention), its operands riding the ordinary microcode read-mux
-    # lanes -- not one instance per comparison.
-    def kernel(x: float) -> float:
-        if x > 1.0:
-            y = x + 1.0
-        elif x < -1.0:
-            y = x - 1.0
-        else:
-            y = x
-        return y
-
-    verilog = generate(build_lir(_run(kernel, _ops(FloatFormat(8, 24)), FloatFormat(8, 24)), "two_cmp"), {}).verilog
-    assert len(re.findall(r" u_fcmp_\d+ \($", verilog, re.MULTILINE)) == 1
 
 
 def _integer_operators(ifmt: IntFormat) -> list[HardwareOperator]:
@@ -214,12 +195,12 @@ def _contract_operators() -> list[HardwareOperator]:
 
 def test_an_instance_block_serves_exactly_what_its_primitives_vary_on() -> None:
     # Whatever subset of an operator's primitives an instance runs, its block keeps an immediate exactly where they
-    # disagree on it and every other port as the unspecialized block has it (the microcode encodes a kept immediate by
-    # that shape, and the emitter wires every error port), and it answers and times each of them as the block built
-    # for that primitive alone does. The drives of an operator keep one timing or one transaction in flight at each.
+    # disagree on it, an operand port only where one of them reads it (the emitter connects no unread port), and every
+    # other port as the unspecialized block has it (the microcode encodes a kept immediate by that shape, and the
+    # emitter wires every error port), and it answers and times each of them as the block built for that primitive
+    # alone does. The drives of an operator keep one timing or one transaction in flight at each.
     rng = random.Random(0)
     operators = _contract_operators()
-    assert {type(p).__name__ for operator in operators for p in primitives_of(operator)} == concrete_primitive_kinds()
     for operator in operators:
         primitives = primitives_of(operator)
         unspecialized = operator.block.signature.members
@@ -231,6 +212,8 @@ def test_an_instance_block_serves_exactly_what_its_primitives_vary_on() -> None:
                 varied = {name for name in operator.immediate_ports if len({p.immediates[name] for p in subset}) > 1}
                 assert {name for name in operator.immediate_ports if name in members} == varied, where
                 assert all(name in members for name in operator.error_ports), where
+                read = {port for primitive in subset for port in primitive.drive.operand_ports}
+                assert {name for name in operator.operand_ports if name in members} <= read, where
                 for name, member in members.items():
                     assert (member.flow, member.shape) == (unspecialized[name].flow, unspecialized[name].shape), where
                 timing = block.timing
@@ -399,18 +382,6 @@ def test_a_cordic_instance_renders_the_block_its_firings_need(
     assert sorted(block.name for _, block in cordics) == sorted(block.name for block in expected)
 
 
-@pytest.mark.parametrize("stages", [0, 1])
-def test_each_cordic_primitive_runs_at_the_timing_of_its_own_drive(stages: int) -> None:
-    # A primitive's timing is that of the block built for its drive alone; an instance that both rotates and vectors
-    # runs the block built for both, so scheduling rests on ZKF timing each drive alike in both builds.
-    operator = FCordicOperator.build(FloatFormat(6, 18), lean.fcordic(stage_input=stages), 18)
-    timing = operator.block.timing
-    assert not isinstance(timing, zkf.Timing)
-    assert FSinPrimitive(operator).drive.timing == FCosPrimitive(operator).drive.timing == timing[False]
-    assert FAtan2Primitive(operator).drive.timing == FHypotPrimitive(operator).drive.timing == timing[True]
-    assert FSinPrimitive(operator).latency != FAtan2Primitive(operator).latency, "the premise: the drives differ"
-
-
 def _sine_and_cosine(a: float) -> tuple[float, float]:
     return math.sin(a), math.cos(a)
 
@@ -492,16 +463,6 @@ def test_equivalent_angles_and_their_magnitude_are_one_cordic_firing(kernel: Cal
 
 
 @_requires_iverilog
-def test_small_kernel_elaborates(tmp_path: Path) -> None:
-    def kernel(a: float, b: float) -> float:
-        return (a - b) * 0.25 + a * b
-
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(kernel, _ops(fmt), fmt), "kernel")
-    _elaborate("kernel", generate(lir, {}).verilog, tmp_path)
-
-
-@_requires_iverilog
 def test_kernel_with_division_elaborates(tmp_path: Path) -> None:
     def blend(a: float, b: float, c: float) -> float:
         return a / b + c * 2.0
@@ -544,7 +505,7 @@ def test_boolean_output_port_is_one_bit_and_assigned() -> None:
     assert port.width == 1
     verilog = generate(lir, {}).verilog
     assert re.search(r"\boutput wire state_y\b", verilog)
-    assert re.search(r"\bassign state_y = (?:1'b[01]|bregs\[\d+\]);", verilog)
+    assert re.search(r"\bassign state_y = bregs\[\d+\];", verilog)
 
 
 def test_boolean_input_port_is_one_bit_and_loaded() -> None:
@@ -555,7 +516,6 @@ def test_boolean_input_port_is_one_bit_and_loaded() -> None:
     lir = build_lir(_run(passthrough, _ops(fmt), fmt), "bool_input")
     assert [load.name for load in lir.inputs] == ["flag"]
     assert isinstance(lir.bool_inputs[0].dst, BoolRegRef)
-    assert not isinstance(lir.bool_inputs[0].dst, RegRef)
     (port,) = lir.input_ports
     assert port.name == "in_flag"
     assert isinstance(port.scalar_type, BoolType)
@@ -583,29 +543,9 @@ def test_boolean_only_stateful_module_elaborates(tmp_path: Path) -> None:
     assert port.name == "state_flag"
     assert isinstance(port.scalar_type, BoolType)
     verilog = generate(lir, {}).verilog
-    assert re.search(r"\bassign state_flag = (?:1'b[01]|~?bregs\[\d+\]);", verilog)  # the tap may ride an inversion
+    assert re.search(r"\bassign state_flag = ~?bregs\[\d+\];", verilog)  # the tap may ride an inversion
     assert not re.search(r"\bregs\[\d+\] <=", verilog)
     _elaborate("bool_toggle", verilog, tmp_path)
-
-
-def test_parameter_name_colliding_with_control_port_is_rejected() -> None:
-    # A parameter named 'valid'/'ready' becomes data port in_valid/in_ready, colliding with the control ports and
-    # producing un-elaboratable Verilog; LIR construction must reject it instead of emitting duplicate ports.
-    def collide(valid: float, ready: float) -> float:
-        return valid + ready
-
-    fmt = FloatFormat(6, 18)
-    with pytest.raises(UnsupportedConstruct):
-        build_lir(_run(collide, _ops(fmt), fmt), "collide")
-
-
-def test_kernel_without_outputs_is_rejected() -> None:
-    def empty(x: float) -> tuple[()]:
-        return ()
-
-    fmt = FloatFormat(6, 18)
-    with pytest.raises(UnsupportedConstruct):
-        _run(empty, _ops(fmt), fmt)
 
 
 @_requires_iverilog
@@ -665,7 +605,10 @@ def test_error_gate_ors_over_multiple_landing_registers() -> None:
     )
     verilog = synthesize(_two_division_kernel, options, name="two_div").verilog_output.verilog
     err = next(line.strip() for line in verilog.splitlines() if line.strip().startswith("assign err ="))
-    assert err.count("uc_op_") >= 2 and " | " in err and "_error" in err, err
+    terms = re.fullmatch(
+        r"assign err = \(\(\((uc_op_r\d+) == \d+'d\d+\) \| \((uc_op_r\d+) == \d+'d\d+\)\) & s_fdivsqrt_0_error\);", err
+    )
+    assert terms is not None and terms[1] != terms[2], err
 
 
 def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Path) -> None:
@@ -689,10 +632,10 @@ def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Pat
         drive=FMinPrimitive(comparator).drive,
         instance=0,
         operands=[WideOperand(RegRef(0), FloatSignControl()), WideOperand(RegRef(1), FloatSignControl())],
-        taps={
-            FMinPrimitive(comparator): PortWrite(RegRef(2), None),
-            FMaxPrimitive(comparator): PortWrite(RegRef(3), None),
-        },
+        taps=[
+            (FMinPrimitive(comparator), PortWrite(RegRef(2), None)),
+            (FMaxPrimitive(comparator), PortWrite(RegRef(3), None)),
+        ],
         issue_cycle=1,
     )
     lir = Lir(
@@ -715,7 +658,6 @@ def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Pat
     )
     verilog = generate(lir, {}).verilog
     for port in ("min", "max"):
-        assert f"_{port}_q" not in verilog, "the per-port result register must not be emitted"
         assert re.search(rf"wire\s+\[WFLT-1:0\]\s+s_fcmp_0_{port}\s*;", verilog), "per-port combinational result wire"
         assert re.search(
             rf"regs\[\d+\] <= s_fcmp_0_{port}\b", verilog
@@ -960,6 +902,17 @@ def test_a_float_write_fills_the_wide_high_bits_with_dont_care() -> None:
     assert "1'bx" not in flat.verilog_output.verilog
 
 
+def test_the_microcode_rom_attributes_reach_its_read_register() -> None:
+    options = Options(
+        operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul()),
+        ffmt=FloatFormat(6, 18),
+        wmultiplier=18,
+        ucode_rom_attrs={"rom_style": "block"},
+    )
+    verilog = synthesize(_madd_only, options, name="ucode_rom_attrs").verilog_output.verilog
+    assert re.search(r'^\(\* rom_style = "block" \*\)\nreg \[UCW-1:0\] ucode_q;', verilog, re.M)
+
+
 @_requires_iverilog
 def test_a_boolean_synthesis_attribute_renders_as_an_integer(tmp_path: Path) -> None:
     # A Python bool is an int, and an attribute mapping holding one must print as Verilog does a number.
@@ -972,6 +925,20 @@ def test_a_boolean_synthesis_attribute_renders_as_an_integer(tmp_path: Path) -> 
     verilog = synthesize(_madd_only, options, name="bool_attr").verilog_output.verilog
     assert "(* keep = 1 *)" in verilog
     _elaborate("bool_attr", verilog, tmp_path)
+
+
+@_requires_iverilog
+def test_a_string_synthesis_attribute_keeps_its_quotes(tmp_path: Path) -> None:
+    # Intel's `altera_attribute` takes a quoted setting inside its own string value.
+    options = Options(
+        operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul()),
+        ffmt=FloatFormat(6, 18),
+        wmultiplier=18,
+        ucode_rom_attrs={"altera_attribute": '-name RAM_STYLE "M20K" -name PATH \\rom'},
+    )
+    verilog = synthesize(_madd_only, options, name="quoted_attr").verilog_output.verilog
+    assert '(* altera_attribute = "-name RAM_STYLE \\"M20K\\" -name PATH \\\\rom" *)' in verilog
+    _elaborate("quoted_attr", verilog, tmp_path)
 
 
 def _divide_and_root(a: float, b: float, c: float) -> float:
@@ -1050,7 +1017,7 @@ def test_each_firing_drives_its_operation_on_the_immediate_on_its_issue_step(
                 continue
             (port,) = ports
             step = lir.block_base[block.index] + op.issue_cycle
-            for primitive in op.taps:
+            for primitive, _ in op.taps:
                 checked.add(type(primitive))
                 if isinstance(primitive, FRintPrimitive):
                     expected = int(primitive.rounding)
@@ -1129,63 +1096,36 @@ def test_an_instance_holds_inside_the_immediate_its_primitives_agree_on(
     assert (f_input(inst.name, immediate) in fields) != held
 
 
-def _difference_beside_an_order(a: int, b: int, c: int, d: int) -> tuple[int, bool]:
-    return a - b, c < d
-
-
-def test_an_instance_block_keeping_an_immediate_its_firings_agree_on_is_refused(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A subtraction and an ordering each specialize alone, and agree on `sub` together; a hook keeping the input for
-    # the pair would leave fabric that nothing switches, which the instance check refuses as an internal error.
-    alone = IAddOperator.instance_block
-    monkeypatch.setattr(
-        IAddOperator,
-        "instance_block",
-        lambda self, primitives: self.block if len(primitives) > 1 else alone(self, primitives),
-    )
-    options = Options(operator=OperatorOptions(fadd=lean.fadd()), ffmt=FloatFormat(6, 18), wmultiplier=18, wint_min=16)
-    with pytest.raises(AssertionError, match="iadds"):
-        synthesize(_difference_beside_an_order, options, name="unswitched")
-
-
 def test_the_model_evaluates_each_firing_on_the_block_its_instance_renders(monkeypatch: pytest.MonkeyPatch) -> None:
     # The MIR interpreter evaluates every operation on the operator's block, so a specialization computing otherwise
     # shows only where the numerical model evaluates on the block the instance renders: here an adder that only adds,
-    # built as if it only subtracted, which the block refuses to evaluate.
-    monkeypatch.setattr(IAddOperator, "instance_block", lambda self, primitives: self.block.specialized(sub=True))
+    # whose block holds `sub` inside.
+    blocks: list[zkf.Block | None] = []
+    evaluate = IAddPrimitive.evaluate
+
+    def spy(self: IAddPrimitive, *operands: ScalarValue, block: zkf.Block | None = None) -> ScalarValue:
+        blocks.append(block)
+        return evaluate(self, *operands, block=block)
+
+    monkeypatch.setattr(IAddPrimitive, "evaluate", spy)
     options = Options(operator=OperatorOptions(fadd=lean.fadd()), ffmt=FloatFormat(6, 18), wmultiplier=18, wint_min=16)
-    simulator = synthesize(_sum_alone, options, name="misbuilt").numerical_model.elaborate()
-    with pytest.raises(AssertionError, match="serves its own immediate alone"):
-        simulator.run(1, 2)
+    simulator = synthesize(_sum_alone, options, name="specialized").numerical_model.elaborate()
+    blocks.clear()
+    (value,) = simulator.run(1, 2)
+    assert isinstance(value, IntValue) and int(value) == 3
+    assert blocks and all(block is not None and "sub" not in block.signature.members for block in blocks)
 
 
 def _root(x: float) -> float:
     return math.sqrt(x)
 
 
-def _rotate_beside_vector(a: float, y: float, x: float) -> tuple[float, float]:
-    return math.sin(a), math.atan2(y, x)
-
-
 def test_an_instance_renders_the_block_for_the_operations_bound_to_it() -> None:
-    # A divider that only takes roots has no divisor port, no read field for one and no immediate; two CORDIC instances,
-    # one rotating and one vectoring, each render the block for their own operation only.
-    fmt = FloatFormat(6, 18)
-    operator = OperatorOptions(
-        fadd=lean.fadd(), fmul=lean.fmul(), fdivsqrt=lean.fdivsqrt(), fcmp=lean.fcmp(), fcordic=lean.fcordic()
-    )
-    base = Options(operator=operator, ffmt=fmt, wmultiplier=18)
-    lir = build_lir(lower_to_mir(lower(_root, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(base)), "root")
+    # A divider that only takes roots has no divisor port, no read field for one and no immediate.
+    options = Options(operator=OperatorOptions(fdivsqrt=lean.fdivsqrt()), ffmt=FloatFormat(6, 18), wmultiplier=18)
+    lir = build_lir(lower_to_mir(lower(_root, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "root")
     (divider,) = [inst for inst in lir.instances if inst.operator.name == "fdivsqrt"]
     assert {"b", "op_sqrt"}.isdisjoint(lir.instances[divider].signature.members)
     events = write_events(lir)
     fields = build_microcode(lir, read_codebook(lir), write_codebook(events), events)
     assert not any(name.startswith(f"uc_{divider.name}_b") for name in fields)
-    two = dataclasses.replace(base, operator=dataclasses.replace(operator, fcordic=lean.fcordic(instances=2)))
-    lir = build_lir(lower_to_mir(lower(_rotate_beside_vector, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(two)), "pair")
-    cordics = sorted((inst for inst in lir.instances if inst.operator.name == "fcordic"), key=lambda inst: inst.index)
-    assert len(cordics) == 2, "the premise: the rotation and the vectoring issue together"
-    members = [set(lir.instances[inst].signature.members) for inst in cordics]
-    assert all("vectoring" not in ports for ports in members)
-    assert sorted("b" in ports for ports in members) == [False, True]

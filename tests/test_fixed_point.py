@@ -38,7 +38,8 @@ def test_enumerations_and_records_cross_the_boundary_as_integers() -> None:
     assert [p.name for p in result.input_ports] == ["in_sample_current_word", "in_sample_mode", "in_mask"]
     sim = result.numerical_model.elaborate()
     for word, mode, mask in ((100, Mode.RUN, Fault(0)), (-2048, Mode.RUN, Fault.SATURATED), (7, Mode.IDLE, Fault(0))):
-        got = [v for v in sim.run(word, int(mode), int(mask)) if isinstance(v, holoso.IntValue)]
+        got = sim.run(word, int(mode), int(mask))
+        assert all(isinstance(v, holoso.IntValue) for v in got)
         assert [int(v) for v in got] == list(Monitor()(Sample(Current(word), mode), mask))
 
 

@@ -31,7 +31,7 @@ async def holoso_ftobool_cocotb(dut: Any) -> None:
         await Timer(1, unit="ns")
         return int(dut.y.value)
 
-    for x in DIRECTED_F32:
+    for x in (*DIRECTED_F32, *(1 << (23 + bit) for bit in range(8))):  # each exponent bit alone must read as true
         expected = 0 if (x & F32_EXP_MASK) == 0 else 1
         actual = await answer(x)
         assert actual == expected, f"x=0x{x:08x}: got {actual}, want {expected}"

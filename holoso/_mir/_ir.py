@@ -1,6 +1,7 @@
 """Selected mid-level IR (MIR): hardware primitives with typed scalar sidebands, arranged into a CFG."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import assert_never
 
@@ -81,9 +82,8 @@ class MirOperation:
     """
     One use of a selected primitive, producing its one value, a boolean one through its `output_inversion`. A wide
     result is never conditioned at its producer -- its sign folds into whatever reads it -- so the inversion is present
-    exactly for a boolean result. Operations sharing one block, drive, operands, and operand conditioners while tapping
-    DISTINCT output ports fuse into a single firing at LIR build -- a multi-output module computes all its results at
-    once.
+    exactly for a boolean result. Operations sharing one block, drive, operands, and operand conditioners fuse into a
+    single firing at LIR build -- a multi-output module computes all its results at once.
     """
 
     primitive: Primitive
@@ -285,6 +285,126 @@ def thread_arm(mir: Mir, arm: BlockId) -> Mir:
     return replace(mir, nodes=nodes, blocks=[other for other in blocks if other.id != arm])
 
 
+type Read = Callable[[ValueId, PortConditioner], tuple[ValueId, PortConditioner]]
+"""A read of a value under a conditioner -> the value and conditioner read in its place."""
+
+
+def map_reads(mir: Mir, read: Read, dropped: set[ValueId]) -> Mir:
+    """
+    Every read site -- operand, phi arm, branch, output and state slot -- through `read`; `dropped` leaves. A branch
+    reads its condition plain, so a read redirected through an inversion takes the other target instead.
+    """
+    nodes = {}
+    for vid, node in mir.nodes.items():
+        if vid in dropped:
+            continue
+        match node:
+            case MirOperation(operands=operands, operand_conditioners=conditioners):
+                pairs = [
+                    read(operand, conditioner) for operand, conditioner in zip(operands, conditioners, strict=True)
+                ]
+                node = replace(
+                    node, operands=tuple(v for v, _ in pairs), operand_conditioners=tuple(c for _, c in pairs)
+                )
+            case MirPhi(arms=arms):
+                node = replace(node, arms=tuple((pred, *read(value, c)) for pred, value, c in arms))
+        nodes[vid] = node
+    blocks = []
+    for block in mir.blocks:
+        terminator = block.terminator
+        if isinstance(terminator, MirBranch):
+            cond, inversion = read(terminator.cond, BoolInversion())
+            assert isinstance(inversion, BoolInversion)
+            if_true, if_false = terminator.if_true, terminator.if_false
+            terminator = MirBranch(cond, *((if_false, if_true) if inversion.invert else (if_true, if_false)))
+        operations = tuple(vid for vid in block.operations if vid not in dropped)
+        blocks.append(replace(block, operations=operations, terminator=terminator))
+    outputs = []
+    for out in mir.outputs:
+        value, conditioner = read(out.value, out.conditioner)
+        outputs.append(replace(out, value=value, conditioner=conditioner))
+    slots = []
+    for slot in mir.state_slots:
+        live_out, conditioner = read(slot.live_out, slot.conditioner)
+        slots.append(replace(slot, live_out=live_out, conditioner=conditioner))
+    return replace(mir, nodes=nodes, blocks=blocks, outputs=outputs, state_slots=slots)
+
+
+def reads(mir: Mir) -> list[tuple[ValueId, PortConditioner]]:
+    """Every read of a value with the conditioner it applies, at the read sites `map_reads` rewrites."""
+    found: list[tuple[ValueId, PortConditioner]] = []
+
+    def record(vid: ValueId, conditioner: PortConditioner) -> tuple[ValueId, PortConditioner]:
+        found.append((vid, conditioner))
+        return vid, conditioner
+
+    map_reads(mir, record, set())
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class ArmLanding:
+    """A phi, the value an arm of it takes, and the conditioner the arm applies."""
+
+    phi: ValueId
+    value: ValueId
+    conditioner: PortConditioner
+
+
+def land_at_producer(mir: Mir, landings: list[ArmLanding]) -> tuple[Mir, dict[ArmLanding, ValueId]]:
+    """
+    Give each landing a write of its own at the producer: a twin of the operation computing the value, in its block
+    right after it, carrying the arm's conditioner at its write (an inversion composed into a boolean result's), and
+    every arm of the phi taking that value under that conditioner reads the twin instead. A pooled twin is a second
+    landing of its original's port from the same firing, an inline one a second write of the same expression. An
+    original no longer read leaves the graph. Returns the graph and each landing's twin.
+    """
+    nodes = dict(mir.nodes)
+    fresh = max(nodes) + 1
+    twins: dict[ArmLanding, ValueId] = {}
+    after: dict[ValueId, list[ValueId]] = {}
+    assert len(set(landings)) == len(landings)
+    for landing in landings:
+        value, conditioner = landing.value, landing.conditioner
+        node = mir.nodes[value]
+        assert isinstance(node, MirOperation)
+        inversion = node.output_inversion
+        if isinstance(conditioner, BoolInversion):
+            assert inversion is not None
+            inversion = BoolInversion(invert=inversion.invert != conditioner.invert)
+        else:
+            assert conditioner.is_identity, "a wide result is never conditioned at its producer"
+        nodes[fresh] = replace(node, output_inversion=inversion)
+        twins[landing] = fresh
+        after.setdefault(value, []).append(fresh)
+        fresh += 1
+    for phi in {landing.phi for landing in twins}:
+        node = nodes[phi]
+        assert isinstance(node, MirPhi)
+        arms = tuple(
+            (
+                (pred, twins[ArmLanding(phi, value, cond)], identity_conditioner(node.scalar_type))
+                if ArmLanding(phi, value, cond) in twins
+                else (pred, value, cond)
+            )
+            for pred, value, cond in node.arms
+        )
+        nodes[phi] = replace(node, arms=arms)
+    read = {vid for vid, _conditioner in reads(replace(mir, nodes=nodes))}
+    unread = {value for value in after if value not in read}
+    blocks = []
+    for block in mir.blocks:
+        operations: list[ValueId] = []
+        for vid in block.operations:
+            if vid not in unread:
+                operations.append(vid)
+            operations.extend(after.get(vid, ()))
+        blocks.append(replace(block, operations=tuple(operations)))
+    for value in unread:
+        del nodes[value]
+    return replace(mir, nodes=nodes, blocks=blocks), twins
+
+
 @dataclass
 class _MirBlockUC:
     phis: list[ValueId]
@@ -375,7 +495,8 @@ class MirBuilder:
         """
         Append a use of a primitive producing its value, a boolean one through `output_inversion`, interned by the whole
         node within the current block, so two relations over one comparator firing -- or two rounding modes over one
-        operand -- stay distinct values while identical taps collapse.
+        operand -- stay distinct values while identical taps collapse; only `land_at_producer`, after selection, adds a
+        twin.
         """
         signature = primitive.signature
         assert len(operands) == signature.arity

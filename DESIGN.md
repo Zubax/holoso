@@ -175,9 +175,9 @@ the slow HDL-emission/simulation iteration begins.
 - Initiation interval (II) -- the cycles between consecutive accepts with `in_valid` and `out_ready` held high. The
   release returns the PC to the accept dwell, where the next transaction is accepted a step later, so the II is the
   latency plus one; the two are reported separately because that relation belongs to the controller, not to the API.
-- Firing -- one issue of one drive: the operation, or the fused group of operations tapping distinct output ports of
-  the drive over the same operands, that a single issue computes; a pooled firing's members share the issue cycle, the
-  drive and the operator instance.
+- Firing -- one issue of one drive: the operation, or the fused group of operations of the drive over the same
+  operands, that a single issue computes, each member one landing of its output port in a register of its own; a
+  pooled firing's members share the issue cycle, the drive and the operator instance.
 - Instance -- one physical copy of an operator. The scheduler binds each firing to an instance; the register allocator
   may rebind it. An instance renders its operator's block specialized to the primitives bound to it.
 - Specialization -- building an operator's block with exactly the immediates an instance's primitives agree on frozen
@@ -264,24 +264,22 @@ thus read off the block, and its reference arithmetic is an explicit call of the
 wiring follows the ports the primitive and its drive name. This is how one operator serves several primitives, and why
 latency is per firing yet statically known. A drive answers several results at once -- a rotation the sine and the
 cosine, a vectoring the angle and the magnitude, a subtraction the difference and the order flags, the comparator its
-flags beside the min and the max -- so operations of one drive over the same operands, tapping distinct output ports,
-are one FIRING, and the scheduler fuses them however lowering reached them. A firing whose primitives all have a MIRROR
--- the primitive of the same drive answering the same value once the two operands are exchanged, itself for a
-commutative one, `a < b` for `a > b` -- may read its operands either way round; a min, a max or a difference has none. A
-primitive's initiation interval exceeds its latency by at most one, which keeps an instance's busy window from outliving
-the block that issued it (see Control flow), and a firing's busy window is its own. A latency may be zero: an operator
-with no register stage is combinational, and its firing reads its operands and commits its result on one step, as an
-inline primitive does.
+flags beside the min and the max -- so operations of one drive over the same operands are one FIRING, and the
+scheduler fuses them however lowering reached them; two members tapping one port land it in two registers. A firing
+whose primitives all have a MIRROR -- the primitive of the same drive answering the same value once the two operands
+are exchanged, itself for a commutative one, `a < b` for `a > b` -- may read its operands either way round; a min, a
+max or a difference has none. A primitive's initiation interval exceeds its latency by at most one, which keeps an
+instance's busy window from outliving the block that issued it (see Control flow), and a firing's busy window is its
+own. A latency may be zero: an operator with no register stage is combinational, and its firing reads its operands and
+commits its result on one step, as an inline primitive does.
 
 Results leave an instance in issue order, so the busy window is the only per-instance constraint. A block of one timing
 guarantees it by construction; an operator whose drives differ in timing -- the CORDIC, rotating or vectoring -- holds
-one transaction in flight at each of them (initiation interval at least the latency). The LIR build checks this once
-before scheduling, of the drives the kernel uses -- an operator whose unused drives would overlap is no concern of a
-kernel that never issues them -- together with one drive per operator and immediate values, even across firings no
-fusion ever compares; and the LIR cross-checks the order. An operator with several timings and overlapping transactions
-is outside the model and would bring its own rule. Whatever timings a block offers, each primitive has one, its drive's:
-the compiler schedules, checks and models a firing by that timing alone and never reads a block's timing per immediate
-value.
+one transaction in flight at each of them (initiation interval at least the latency). Only the drives a kernel uses are
+held to this: an operator whose unused drives would overlap is no concern of a kernel that never issues them. An
+operator with several timings and overlapping transactions is outside the model and would bring its own rule. Whatever
+timings a block offers, each primitive has one, its drive's: the compiler schedules, checks and models a firing by that
+timing alone and never reads a block's timing per immediate value.
 
 One CORDIC thus serves sin, cos, atan2 and a fused magnitude, one digit-recurrence pipeline a quotient and a square
 root, one integer adder sums, differences and comparisons, and one float comparator relations, minima and maxima; a
@@ -289,26 +287,24 @@ kernel whose operations contend for one operator asks for more instances.
 
 Hardware that no bound primitive needs is pruned structurally. Which primitives an instance runs is settled only once
 register allocation has bound them, so each instance's block is chosen then from the set of primitives bound to it: the
-operator's block with every immediate they agree on frozen. An operator with immediates chooses it itself, reading only
-what the primitives declare -- their kind, immediates and output port, never their drive, which is derived from this
-very choice -- and for every pattern of agreement holds inside exactly the immediates they agree on, every port it keeps
-having its unspecialized shape. The LIR checks each instance's block for exactly that and for every error port, since
-the microcode encodes a kept immediate by that shape and the emitter wires every error port. A CORDIC that only rotates
-sheds the vectoring datapath, a divider that only divides sheds the square root's, and a rounder running one rounding,
-an adder that only adds or only subtracts and a shifter that shifts one way hold that immediate inside the module. The
-CORDIC alone decides one thing more, which no immediate expresses: it builds the magnitude's product only where a bound
-primitive answers the magnitude. An immediate the instance's primitives set to different values stays on its block,
-driven from a microcode field per firing. ZKF guarantees that a drive keeps its timing and its arithmetic in every build
-containing it, so the schedule never depends on the specialization; the numerical model evaluates each firing on the
-block its instance renders, so a specialization computing otherwise departs from the MIR interpreter.
+operator's block with every immediate they agree on frozen. An operator with immediates chooses it itself from what the
+primitives declare, never from their drive, which is derived from this very choice; every port it keeps, each error port
+among them, has its unspecialized shape, since the microcode encodes a kept immediate by that shape and the emitter
+wires every error port. A CORDIC that only rotates sheds the vectoring datapath, a divider that only divides sheds the
+square root's, and a rounder running one rounding, an adder that only adds or only subtracts and a shifter that shifts
+one way hold that immediate inside the module. The CORDIC alone decides one thing more, which no immediate expresses: it
+builds the magnitude's product only where a bound primitive answers the magnitude. An immediate the instance's
+primitives set to different values stays on its block, driven from a microcode field per firing. ZKF guarantees that a
+drive keeps its timing and its arithmetic in every build containing it, so the schedule never depends on the
+specialization; the numerical model evaluates each firing on the block its instance renders, so a specialization
+computing otherwise departs from the MIR interpreter.
 
 Primitives split structurally into POOLED -- running on operators the scheduler contends for -- and INLINE -- pure
 expressions folded into a register write; the split is load-bearing for scheduling and emission. Hardware is never
 materialized where a shared firing or a sideband suffices: the relations, the min and the max over one operand pair
-share one comparator firing (a flag tapped under both inversions taking a firing for each, since a firing writes each
-output port once), the relations over a subtracted pair ride the subtraction, a rounding and the integer conversion of
-the same rounding share a rounder firing, the quotient and the remainder a divider firing, and negation/inversion
-chains fold into consumer sidebands.
+share one comparator firing, the relations over a subtracted pair ride the subtraction, a rounding and the integer
+conversion of the same rounding share a rounder firing, the quotient and the remainder a divider firing, and
+negation/inversion chains fold into consumer sidebands.
 
 Every kind of operator, float or integer, is named by exactly one field of the public options and carries its own knobs
 there; the catalogue builds each from the machine's formats on first use, so a configured operator the kernel never
@@ -335,9 +331,9 @@ source shapes; dead code enjoys no exemption, and the body of an `assert` is the
 wholesale, as under `-O`. Name resolution reproduces CPython's static classification of every name, because the kernel
 must mean what it means when the host runs it. A function is the code object it holds: its source is the text that code
 object was compiled from, wherever the function's name or a decorator's `__wrapped__` link points, so a wrapper compiles
-as the wrapper, and text whose definition no longer matches the code object (its name or its parameters) is refused, an
-edit confined to the body being invisible to it. The code object also says which private names CPython mangled, which it
-does only inside a class body; those are refused, the rest mean what they spell.
+as the wrapper. The workflow is import, then synthesize: the text is read at synthesis and taken as it stands, so an
+edit made in between is neither detected nor worked around. The code object also says which private names CPython
+mangled, which it does only inside a class body; those are refused, the rest mean what they spell.
 
 Partial evaluation is the sole semantic owner -- binding time, types, shapes, reachability, unrolling, inlining, and
 state: a specializing interpreter producing residual Eel, a pure function over an immutable tree re-run from its inputs
@@ -385,18 +381,16 @@ nothing. Only an attribute of an instance dictionary can be state; one held in a
 reads like any frozen attribute and never writes, and a component's slot the kernel reads, holding a stateful component
 reachable through the tree, is a second path to it.
 
-Interpretation carries state in the frame environment beside locals and temps, under a key family nothing else
-mints, forked and joined at every control meet (branch arms, exit lanes, the inline boundary, residual-frame rows,
-loop passes) by the one join rule, so divergent helper-return state joins like any value; a callee inherits the
-caller's state entries and its return fold hands them back. Two provenance guards keep stale reads out where calls
-can now mutate state mid-statement, both conservative refusals: an augmented store into persistent state rejects
-when its right-hand side wrote state (the old-value read would postdate a write CPython reads before), and an
-aggregate state handle taken before a call that element-mutates its root rejects at consumption (a pure rebind
-keeps old handles valid, exactly as in Python).
-A residual loop carries the state roots its region syntactically writes plus whatever reached stores reveal through a
-driver-level restart -- lean-first, since carrying an untouched leaf would destroy static folds. A local aggregate of
-scalars the loop stores into or rebinds is carried the same way, leaf by leaf, and must meet the back edge as the
-same object with the same structure: its elements change, its identity does not.
+Interpretation carries state beside the locals, forked and joined at every control meet by the one join rule, so
+divergent helper-return state joins like any value, and a callee works on its caller's state and hands it back. Two
+provenance guards keep stale reads out where calls can now mutate state mid-statement, both conservative refusals: an
+augmented store into persistent state rejects when its right-hand side wrote state (the old-value read would postdate a
+write CPython reads before), and an aggregate state handle taken before a call that element-mutates its root rejects at
+consumption (a pure rebind keeps old handles valid, exactly as in Python). A residual loop carries the state roots its
+region syntactically writes plus whatever reached stores reveal through a driver-level restart -- lean-first, since
+carrying an untouched leaf would destroy static folds. A local aggregate of scalars the loop stores into or rebinds is
+carried the same way, leaf by leaf, and must meet the back edge as the same object with the same structure: its elements
+change, its identity does not.
 
 Calls dispatch on the object identity the callee resolves to (a subclass of `int` resolving to `int`), not its spelled
 name. The registry is a table of MEANINGS, each owning the lowerings that implement it, and of the SPELLINGS bound to
@@ -448,7 +442,8 @@ faithful meaning the hardware cannot express -- a data-dependent exception, for 
 unconditionally folds into a compile-time diagnostic instead, which is how library stubs self-validate with plain
 `raise`. The module boundary is explicitly typed: parameters and the return value require annotations, decomposed to
 scalar ports and checked against the inferred result. A record annotation there, or on a record's field, demands its
-exact class, which decides the fields; an inlined function's admits a subclass, as Python does.
+exact class, which decides the fields; an inlined function's admits a subclass, as Python does. The deprecated aliases
+of `typing` (`typing.Tuple` and its kin) are no annotations of the subset.
 
 ## HIR
 
@@ -524,10 +519,9 @@ conversion to an integer converts in the mode of a rounding it reads, and conver
 test conjoined with a sign test of the same value is the directional classifier it amounts to (`isinf(x) and x > 0` is
 `x == inf`), taken where it retires a test nothing else reads.
 
-A constant scaling over a value has one HIR shape, decided in one place and read back by one reader: the value itself,
-an exponent scaling, or a multiplication by a positive constant with the sign peeled into a negation over it, so
-`x*3.0` and `x*-3.0` share one multiply. The reader composes a stack of such layers until it meets one whose
-composition with those above it no host float names, or that another consumer still wants, and that layer is the base.
+A constant scaling over a value has one HIR shape: the value itself, an exponent scaling, or a multiplication by a
+positive constant with the sign peeled into a negation over it, so `x*3.0` and `x*-3.0` share one multiply. Stacked
+scalings compose into one, short of a coefficient no host float names and of a layer another consumer still wants.
 
 A sum whose terms cancel is answered by what is left: a scaling of the single remaining term, or the number the sum
 denotes, so `x - 0.999*x` is one multiply and `(x+y)-y` is `x`. Every such answer is taken, since it replaces an
@@ -590,18 +584,23 @@ observe would otherwise buy a second firing for one answer. Multiply-by-power-of
 its exponent an ordinary integer operand; and every rounding is one drive of a shared operator, the float-to-integer
 conversion being the integer result of that same drive. Which operators a build demands therefore follows the
 optimized graph rather than the source's spelling, so a kernel can be refused for want of an operator it never wrote.
-The integer lowerer answers a constant shift count from the count itself: a right shift past the word is the sign fill
-(a negative count being the refusal gate's), and a count no other use reads is never lowered; a runtime count takes the
-shifter, its direction selected per firing. Addition, subtraction, a negation as the subtraction from zero, and every
-relation take the adder, the addition as its own primitive and the rest as the subtraction or its order flags. A
-power-of-two scaling is an ordinary multiplication by that power, railing where a shift would drop what leaves the word,
-and one whose factor the word cannot hold is refused.
+The integer lowerer settles a constant shift count itself, a right shift past the word being the sign fill, while a
+runtime count takes the shifter, its direction selected per firing.
 
 Some lowerings are context-sensitive, depending on the nearby operations -- min/max in one comparator transaction,
 sin and cos of one angle computed by one CORDIC rotation, a rounding and its integer conversion in one rounder
 transaction, a comparison on the flags of an operation that already orders the same two operands (an integer
-subtraction, a float min or max) -- matched at MIR because this is the first layer aware of hardware semantics;
-operations selected onto distinct outputs of one transaction become a single firing when the LIR is built.
+subtraction, a float min or max, or an earlier comparison of the pair, `b < a` riding `a < b` as its mirror) -- matched
+at MIR because this is the first layer aware of hardware semantics;
+operations selected onto one transaction become a single firing when the LIR is built.
+A boolean value's polarity is settled once selection has seen all of its readers, since inverting is free on either
+side of a register except on a merge arm, where a read through an inversion is a copy into the merged register. A
+relation and its complement over the same operands in one block (`a < b` beside `a >= b`) are one flag of one firing,
+so they become one value held in one register, the complement read through an inversion; then a value every reader
+would invert lands inverted at its producer instead, each reader reading it plain, while a value read both ways, or
+by a branch (which reads its condition plain, taking the other target for a NOT), keeps the polarity the kernel
+spelled. A merge arm such a value cannot coalesce into may still take it at its producer, as a second landing (see
+Control flow).
 Some semantic operators lower into combinations of primitives depending on availability and context
 (e.g. a two-legged magnitude via the CORDIC's vectoring).
 
@@ -614,9 +613,8 @@ float family, and a float and an integer share it with neither privileged.
 LIR is the scheduled, bound, register-allocated microprogram. Its resources are the bound operator instances, the float
 format, the storage banks (a wide data register file and a separate 1-bit boolean bank), a wide constant pool shared by
 both families, and the typed input loads and output wires. The pool interns constants by their typed encoded machine
-value -- a float by its encoded magnitude, the sign riding the consumer's free sideband (erased again where that
-consumer's operand declines its conditioner, the pool folding below the layer that normalized it), an integer by its
-whole word -- so encoding-equal float literals share one word and the two families cannot collide. Each wide carrier
+value -- a float by its encoded magnitude, the sign riding the consumer's free sideband, an integer by its whole word
+-- so encoding-equal float literals share one word and the two families cannot collide. Each wide carrier
 names its own scalar family (a state slot's reset snapshot is an encoded value of the slot's family), so the port
 metadata the RTL and the numerical model share never assumes one. LIR names its carriers after the bank that holds them,
 being the physical binding layer, and types a carrier's folded conditioner by what the bank may hold: a float port folds
@@ -624,9 +622,9 @@ a sign into the free `fsgnop` sideband and a boolean port an inversion, but an i
 two's-complement negation is not free in fabric. A primitive that reads no sign bit on any output -- the exponent
 extractor, the finiteness and zero tests -- declares the operand UNCONDITIONED and then admits only the identity
 conditioner; whether a port has the sideband is decided by its type alone, so every float operand port has one, driven
-with the identity by such a firing. A result is never conditioned at its producer: its sign folds into whatever reads
-it, so only a boolean result carries an inversion, folded into its register write. LIR exposes a minimal API plus shared
-analysis helpers (per-cycle grouping, liveness, read/writer sets) so backends do not each re-derive them.
+with the identity by such a firing. A wide result is never conditioned at its producer: its sign folds into whatever
+reads it. A boolean result may carry an inversion, folded into its register write. LIR exposes a minimal API plus
+shared analysis helpers (per-cycle grouping, liveness, read/writer sets) so backends do not each re-derive them.
 
 Storage is a sparse register file synthesized per kernel: each operand's read mux spans only the sources it reads,
 each register's write mux only the sources it takes (see Backend for the encoding). A CPU-conventional full-reach
@@ -639,8 +637,7 @@ data-independent -- a latency may depend on the firing's immediate, but the imme
 whole schedule is computed at compile time and the backend just replays it with a cycle counter -- no scoreboard. The
 latency model is load-bearing, not advisory: the backend commits each result at `issue + latency` without watching
 `out_valid`, and a primitive's latency is the timing of the block an instance running it alone renders, which the block
-the RTL is rendered from keeps, as ZKF guarantees and the LIR checks wherever that block has a single timing, so the two
-cannot drift. An inaccurate latency is a correctness bug.
+the RTL is rendered from keeps, as ZKF guarantees, so the two cannot drift. An inaccurate latency is a correctness bug.
 
 Each op issues on the earliest cycle its operands are ready and a free instance exists, with no barrier. The
 commit-to-issue spacing a dependence requires is one read-first edge for every producer and consumer, from a single
@@ -710,15 +707,22 @@ since no operator stays busy more than one step past the control word that write
 when the successor frame begins. A multi-predecessor successor (merge, loop header) never receives a spill, so the carry
 converges in one reverse-postorder pass and no overlap crosses a back-edge.
 
-An arm block holding nothing but phi-arm installs costs its path a whole frame, so the build threads it out where that
-costs nothing: its sole predecessor branches straight into the merge and installs the arms at its own tail, on every
-edge out of it. That is sound only on a forward edge -- the merge then does not dominate the predecessor, so no use of
-a merge phi is reachable from it except through the merge -- and a latch arm keeps its block. Whether it pays is judged
-on the converged install fixpoint, cheap next to the coloring: a threading stays only while no block's PC span grows,
-a path being the sum of its blocks' spans, which also catches what it costs elsewhere -- a predecessor that must now
-drain where it overlapped, or a merge phi whose register must now avoid what the predecessor leaves live toward its
-other arms and so no longer takes another arm's value in place. The registers and mux arms it may cost are not weighed
-against the cycles.
+An arm block holding nothing but phi-arm installs costs its path a whole frame, so the build may thread it out: its
+sole predecessor branches straight into the merge and installs the arms at its own tail, on every edge out of it. That
+is sound only on a forward edge -- the merge then does not dominate the predecessor, so no use of a merge phi is
+reachable from it except through the merge -- and a latch arm keeps its block. Threading can cost elsewhere: a
+predecessor that must now drain where it overlapped, or a merge phi whose register must now avoid what the
+predecessor leaves live toward its other arms and so no longer takes another arm's value in place.
+
+An arm that cannot coalesce -- its value outlives the merge, or another value holds the merged register -- installs by
+a copy, and where that copy costs its path a frame the value can instead land in the merged register at its producer, a
+second landing of the same firing's port carrying the arm's inversion. A float arm's sign is never written at a
+producer, so that copy stays; and a landing that leaves the copy in place, which a later rewrite can do to an earlier
+one, is given up, since it would only add a write.
+
+Both rewrites are trialed on the converged install fixpoint, cheap next to the coloring, a path being the sum of its
+blocks' PC spans: a rewrite is kept where it shortens some block and lengthens none. The registers, mux arms and
+operator instances (within each operator's configured count) it may cost are not weighed against the cycles.
 
 ### DEFERRED
 
@@ -759,8 +763,8 @@ expression, and a phi-arm/constant/state move are all just sources one write opc
 boundaries the PC gates no datapath read or write -- that is left to control flow alone. A control field constant
 across the whole program is driven by a constant net and lifted out of the ROM so synthesis prunes what it feeds; the
 Python ROM packer and the module's bit-slice offsets are produced together so they cannot drift. An instance is
-likewise emitted for what its firings use: it connects the ports of its own block (see Operators), and an operand port
-none of its firings reads is tied off.
+likewise emitted for what its firings use: it connects the ports of its own block (see Operators), each of whose
+operand ports some firing reads.
 
 Sparse storage. Each operand's read mux is a `case` over its read codebook (the registers it reads plus each distinct
 constant it reads) and each register's write a `case` over its write codebook, both indexed by the endpoint's dense

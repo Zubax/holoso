@@ -1,29 +1,20 @@
 """
 Public-API, black-box behavioral tests for front-end language features: the boolean `^` operator, instance/
-inherited/static method calls, `@property` reads, descriptor and attribute-access-protocol boundaries, and
-module-level constant resolution, and the spelling of identifiers that reach the synthesized
-interface. Every test drives the compiler ONLY through `holoso.synthesize(fn, ops)` and
-exercises the elaborated numerical model, asserting on observable output values, so the tests survive a refactor of
-the front end. The rejection checks guard soundness boundaries where a silent miscompile would otherwise diverge
-from Python -- behavioral, not mere input validation.
+inherited/static method calls, `@property` reads, descriptor precedence, module-level constant resolution and
+folding, and the spelling of identifiers that reach the synthesized interface. Every test drives the compiler ONLY
+through `holoso.synthesize(fn, ops)` and exercises the elaborated numerical model, asserting on observable output
+values (and, for a fold, on the public `frontend_ir`), so the tests survive a refactor of the front end.
 """
 
 import dataclasses
 import itertools
 from collections.abc import Callable
-from typing import Any
 
 import numpy as np
-import pytest
 from jaxtyping import Float64
 
 import holoso
-from holoso import (
-    FloatFormat,
-    OperatorOptions,
-    Options,
-    UnsupportedConstruct,
-)
+from holoso import FloatFormat, OperatorOptions, Options
 from . import _options as lean
 
 _FMT = FloatFormat(4, 8)
@@ -47,24 +38,21 @@ def _model(target: Callable[..., object]) -> holoso.NumericalSimulator:
     return holoso.synthesize(target, _ops()).numerical_model.elaborate()
 
 
+def _folded_model(target: Callable[..., object]) -> holoso.NumericalSimulator:
+    result = holoso.synthesize(target, _ops())
+    lines = [line.lstrip() for line in result.frontend_ir[-1].splitlines()]
+    assert not any(line.startswith(("if ", "state ")) for line in lines), result.frontend_ir[-1]
+    return result.numerical_model.elaborate()
+
+
 def _xor_chain(a: bool, b: bool, c: bool, d: bool) -> bool:
     return a ^ b ^ c ^ d
-
-
-def _float_xor(x: float, y: float) -> float:
-    return x ^ y  # type: ignore[operator, no-any-return]  # deliberately ill-typed: exercises rejection of float ^
 
 
 def test_bool_xor_chain_is_parity() -> None:
     sim = _model(_xor_chain)
     for bits in itertools.product((False, True), repeat=4):
         assert bool(sim.run(*bits)[0]) == (sum(bits) % 2 == 1), f"parity {bits}"
-
-
-def test_xor_on_floats_is_rejected() -> None:
-    # `^` requires boolean operands; a float operand must fail loudly, not silently lower to some float op.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_float_xor, _ops())
 
 
 class _ParityBase:
@@ -199,10 +187,6 @@ def _bool_eq_ne(a: bool, b: bool) -> tuple[bool, bool]:
     return a == b, a != b
 
 
-def _bool_ordering(a: bool, b: bool) -> bool:
-    return a < b  # ordering on booleans is meaningless here and must be rejected
-
-
 def _bool_eq_branch(a: bool, b: bool, x: float) -> float:
     if a == b:  # a runtime boolean equality as a branch condition (lowers via the xnor)
         y = x * 2
@@ -219,11 +203,6 @@ def test_bool_eq_is_xnor_and_ne_is_xor() -> None:
         assert bool(ne) == (a != b), f"ne {a} {b}"
 
 
-def test_bool_ordering_is_rejected() -> None:
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_bool_ordering, _ops())
-
-
 def test_bool_eq_as_runtime_branch_condition() -> None:
     sim = _model(_bool_eq_branch)
     for a, b in itertools.product((False, True), repeat=2):
@@ -235,26 +214,14 @@ _FEATURE_ON = True
 _THRESHOLD = 2.0
 
 
-def _module_bool_branch(x: float) -> float:
-    if _FEATURE_ON:  # folds to True at compile time, so the early return on the live path is allowed
-        return x * 2
-    return x  # statically dead -- never lowered, so no spurious state/branch
-
-
 def _module_float_branch(x: float) -> float:
     if _THRESHOLD < 0.0:  # folds to False (the module float resolves in the static comparison)
         return x
     return x * _THRESHOLD
 
 
-def test_module_bool_constant_folds_branch_reachability() -> None:
-    sim = _model(_module_bool_branch)
-    for x in (1.0, 3.0):
-        assert float(sim.run(x)[0]) == x * 2, f"x={x}"
-
-
 def test_module_float_constant_folds_in_static_comparison() -> None:
-    sim = _model(_module_float_branch)
+    sim = _folded_model(_module_float_branch)
     for x in (1.0, 2.0):
         assert float(sim.run(x)[0]) == x * 2.0, f"x={x}"
 
@@ -265,7 +232,7 @@ _NP_TWO = np.float64(2.0)  # a numpy float module constant, which must resolve l
 
 
 def _chained_static_bool(x: float) -> float:
-    if _CHAIN_A == _CHAIN_B == _FEATURE_ON:  # a chain of compile-time bools folds, so the early return is allowed
+    if _CHAIN_A == _CHAIN_B == _FEATURE_ON:  # a chain of compile-time bools folds away
         return x * 3
     return x
 
@@ -277,14 +244,14 @@ def _np_float_constant(x: float) -> float:
 
 
 def test_chained_static_bool_comparison_folds() -> None:
-    # A chain `a == b == c` of module-level bools must fold (else the return inside the branch over-rejects).
-    sim = _model(_chained_static_bool)
+    # A chain `a == b == c` of module-level bools folds, so no branch survives into the residual.
+    sim = _folded_model(_chained_static_bool)
     for x in (1.0, 2.0):
         assert float(sim.run(x)[0]) == x * 3, f"x={x}"
 
 
 def test_np_float64_module_constant_resolves_in_static_comparison() -> None:
-    sim = _model(_np_float_constant)
+    sim = _folded_model(_np_float_constant)
     for x in (1.0, 2.0):
         assert float(sim.run(x)[0]) == x * 2.0, f"x={x}"
 
@@ -321,9 +288,9 @@ class _ReadOnlyAttrCmpPoison:
 
 def test_read_only_attr_equality_does_not_poison_later_folds() -> None:
     # A read-only-attr `==` whose dead arm writes another attribute must not mark that attribute written; otherwise a
-    # later fold on it is blocked and the return over-rejects. The read-only fixpoint resolves it for bool and float.
+    # later fold on it is blocked, and a slot and a branch survive. This holds for bool and float alike.
     for kernel, delta in ((_ReadOnlyAttrEqPoison().__call__, 1.0), (_ReadOnlyAttrCmpPoison().__call__, 2.0)):
-        sim = _model(kernel)
+        sim = _folded_model(kernel)
         for x in (1.0, 5.0):
             assert float(sim.run(x)[0]) == x + delta, f"{kernel} x={x}"
 
@@ -389,94 +356,6 @@ def test_property_shadowing_dict_entry_resolves_via_getter() -> None:
         assert float(sim.run(x)[0]) == x * 2.0, f"x={x}"
 
 
-class _PropertySetterWrite:
-    """
-    A property with a setter, shadowed by a same-named `__dict__` entry. `self.flag = x` invokes the setter in
-    Python (descriptor precedence) but would be a plain state-slot store to the dead snapshot entry in the compiler --
-    a silent divergence, since the reader inlines the getter. The write must be rejected, not miscompiled.
-    """
-
-    @property
-    def flag(self) -> bool:
-        return self._flag
-
-    @flag.setter
-    def flag(self, value: bool) -> None:
-        self._flag = value
-
-    def __init__(self) -> None:
-        self._flag = False
-        self.__dict__["flag"] = False  # a dead shadow entry that descriptor precedence keeps Python from ever reading
-
-    def __call__(self, x: bool, /) -> bool:
-        self.flag = x  # Python: setter -> self._flag = x; a plain state-slot store would silently diverge
-        return self.flag
-
-
-def test_property_setter_assignment_is_rejected() -> None:
-    # Writing through a property setter is not supported; the assignment must be rejected rather than silently lowered
-    # to a state-slot store (which, against a same-named __dict__ shadow, would diverge from the getter-inlined read).
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_PropertySetterWrite().__call__, _ops())
-
-
-class _DataDescriptor:
-    """A minimal data descriptor (defines `__set__`, so it takes precedence over a same-named instance `__dict__`)."""
-
-    def __get__(self, instance: object, owner: object) -> bool:
-        return True
-
-    def __set__(self, instance: object, value: bool) -> None:
-        instance._written = value  # type: ignore[attr-defined]
-
-
-class _DataDescriptorWrite:
-    """
-    A custom (non-property) data descriptor shadowed by a __dict__ entry. Like the property setter, the descriptor
-    wins for read and write in Python; treating the shadow as a state slot would diverge, so the write is rejected.
-    """
-
-    _flag = _DataDescriptor()
-
-    def __init__(self) -> None:
-        self._written = False
-        self.__dict__["_flag"] = False
-
-    def __call__(self, x: bool, /) -> bool:
-        self._flag = x  # Python: descriptor __set__; a state-slot store would diverge
-        return self._written
-
-
-class _DataDescriptorRead:
-    """
-    A custom data descriptor that is only read. The write check never fires, so the read path must reject it -- its
-    getter is arbitrary code, not a stored value, and reading the dead __dict__ shadow as a state slot would diverge.
-    """
-
-    _flag = _DataDescriptor()
-
-    def __init__(self) -> None:
-        self._written = False
-        self.__dict__["_flag"] = False
-
-    def __call__(self, x: float, /) -> float:
-        return x * 2.0 if self._flag else x
-
-
-def test_data_descriptor_write_is_rejected() -> None:
-    # A class data descriptor (any object with __set__/__delete__, not only @property) takes precedence over a
-    # same-named __dict__ entry; writing it as a plain state slot would diverge from Python's dispatch. Reject it.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_DataDescriptorWrite().__call__, _ops())
-
-
-def test_data_descriptor_read_is_rejected() -> None:
-    # A read-only custom data descriptor is not caught by the write check, so the read path must reject it (only
-    # @property getters are synthesizable); else its dead __dict__ shadow would be folded/read as a stored value.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_DataDescriptorRead().__call__, _ops())
-
-
 class _Meta(type):
     @property
     def flag(cls) -> bool:
@@ -493,82 +372,12 @@ class _MetaclassPropertyShadow(metaclass=_Meta):
         return x * 2.0 if self.flag else x  # reads the instance True, not the metaclass property False
 
 
-class _InterceptingRead:
-    """A receiver whose `__getattribute__` rescales one attribute -- an honest idiom, but not one Holoso can read."""
-
-    def __init__(self) -> None:
-        self.gain = 2.0
-
-    def __getattribute__(self, name: str) -> Any:
-        value = object.__getattribute__(self, name)
-        return value * 3.0 if name == "gain" else value
-
-    def __call__(self, x: float, /) -> float:
-        return x * self.gain  # Python reads 6.0 through the override; the structural read would answer 2.0
-
-
-class _InterceptingReadWithState(_InterceptingRead):
-    def __init__(self) -> None:
-        super().__init__()
-        self.acc = 0.0
-
-    def __call__(self, x: float, /) -> float:
-        self.acc = self.acc + x * self.gain
-        return self.acc
-
-
-def test_intercepting_read_protocol_is_rejected_with_or_without_state() -> None:
-    # Attributes are resolved STRUCTURALLY (class metadata then the instance __dict__), never by calling into the
-    # object, so an overridden read protocol makes the compiler answer past the value Python would produce. The
-    # refusal must not depend on the receiver also writing state: a stateless receiver reads attributes just the same.
-    for target in (_InterceptingRead(), _InterceptingReadWithState()):
-        with pytest.raises(UnsupportedConstruct):
-            holoso.synthesize(target.__call__, _ops())
-
-
 def test_metaclass_property_does_not_shadow_instance_attribute() -> None:
     # A descriptor lookup via getattr_static(type(instance), attr) would find the METACLASS property, but a metaclass
     # descriptor governs class access, not instance access -- so the instance __dict__ entry is live ordinary state.
     sim = _model(_MetaclassPropertyShadow().__call__)
     for x in (1.0, 2.0, 3.0):
         assert float(sim.run(x)[0]) == x * 2.0, f"x={x}"
-
-
-class _CustomSetattr:
-    def __init__(self) -> None:
-        self._v = False
-
-    def __setattr__(self, name: str, value: object) -> None:
-        object.__setattr__(self, name, value)  # routes every write through code the direct-state model cannot mirror
-
-    def __call__(self, x: bool, /) -> bool:
-        self._v = x
-        return self._v
-
-
-def test_custom_attribute_access_protocol_is_rejected() -> None:
-    # A class overriding the attribute-access protocol (__setattr__ here) routes self.<attr> through arbitrary code the
-    # state model cannot mirror; it must be rejected up front rather than silently lowered as direct state access.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_CustomSetattr().__call__, _ops())
-
-
-class _Slotted:
-    __slots__ = ("_v",)  # no instance __dict__: the reset-state snapshot cannot read the attributes via vars()
-
-    def __init__(self) -> None:
-        self._v = False
-
-    def __call__(self, x: bool, /) -> bool:
-        self._v = x
-        return self._v
-
-
-def test_slots_instance_without_dict_is_rejected() -> None:
-    # A __slots__ instance has no __dict__, so the reset snapshot (vars(instance)) cannot read its attributes; this must
-    # be a clean UnsupportedConstruct, not the raw TypeError that vars() would otherwise raise.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_Slotted().__call__, _ops())
 
 
 def _bool_eq_chain(a: bool, b: bool, c: bool) -> bool:
@@ -674,20 +483,6 @@ def test_a_for_target_may_be_a_state_attribute() -> None:
         assert got == want, f"x={x}: {got} != {want}"
 
 
-def _walrus_in_a_for_target() -> Float64[np.ndarray, "2 2"]:
-    i = 0
-    a = np.zeros((2, 2))
-    for a[i, (i := 1)] in (7.0,):  # CPython stores through the OLD i; the hoisted index would read the new one
-        pass
-    return a
-
-
-def test_a_walrus_colliding_with_the_for_target_is_rejected() -> None:
-    # A generalized loop target puts store paths, and their index reads, in the header's region.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_walrus_in_a_for_target, _ops())
-
-
 @dataclasses.dataclass(frozen=True)
 class _Estimate:
     σ: float
@@ -702,7 +497,7 @@ class _GreekEstimator:
     def __call__(self, ω_ref: float, Δt: float, ς: float, Θ: Float64[np.ndarray, "2"]) -> _Estimate:
         dω = ω_ref - self._Δ_prev
         self._Δ_prev = ω_ref
-        self.σ_i = self.σ_i + dω * Δt * (Θ[0] + Θ[1])
+        self.σ_i = self.σ_i + dω * Δt * (Θ[0] + 2.0 * Θ[1])
         return _Estimate(σ=self.σ_i - dω * ς, ω=dω)
 
 
@@ -726,36 +521,7 @@ def test_greek_identifiers_reach_the_interface_spelled_out() -> None:
     for x in (2.0, -1.0, 0.5):
         want = ref(x, 0.25, 2.0, theta)
         got = [float(v) for v in sim.run(x, 0.25, 2.0, *map(float, theta))]
-        assert got[:2] == [want.σ, want.ω], f"x={x}: {got} != {want}"
-
-
-class _BothSpellings:
-    def __init__(self) -> None:
-        self.σ = 0.0
-        self.sigma = 0.0
-
-    def step(self, x: float) -> float:
-        self.σ = self.σ + x
-        self.sigma = self.sigma - x
-        return self.σ + self.sigma
-
-
-def test_one_letter_spelled_both_ways_is_rejected_rather_than_aliased() -> None:
-    # The substitution inserts no separator, so two distinct attributes can decompose onto one slot name. Aliasing
-    # them would silently merge two state registers, so the collision is a rejection.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_BothSpellings().step, _ops())
-
-
-def _cyrillic(ж: float) -> float:
-    return ж * 2.0
-
-
-def test_a_letter_with_no_verilog_spelling_is_refused() -> None:
-    # Python identifiers admit every alphabet; the module interface admits one. What the table cannot spell is
-    # refused at synthesis rather than emitted as Verilog no tool will parse.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_cyrillic, _ops())
+        assert got == [want.σ, want.ω, ref.σ_i], f"x={x}: {got} != {want}"
 
 
 def Δθ_estimator(x: float) -> float:

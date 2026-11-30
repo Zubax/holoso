@@ -63,7 +63,7 @@ def test_int_popcount_cosim(sim: str) -> None:
     """
     values = [0, 1, -1, 7, -7, _IFMT.min, _IFMT.min + 1, _IFMT.max, _IFMT.max - 1, -12345]
     count_width = (_IFMT.width - 1).bit_length()
-    assert _IFMT.max.bit_count() >= 1 << (count_width - 1), "a rail must set the count port's top bit"
+    assert any(abs(x).bit_count() >= 1 << (count_width - 1) for x in values), "a vector must set the count's top bit"
     result = holoso.synthesize(popcount_of, _OPTIONS, name="popcount_int")
     run_cosim(sim, result, vectors=[{"x": x} for x in values])
 
@@ -110,7 +110,7 @@ def test_a_rounding_answered_as_float_and_integer_cosim(sim: str, wint_min: int)
     """
     options = dataclasses.replace(_crossing_options(), wint_min=wint_min)
     result = holoso.synthesize(every_rounding_both_ways, options, name=f"rounded_both_ways_w{wint_min}")
-    assert (result.int_format.width > options.ffmt.wfull) == (wint_min == 34)
+    assert result.int_format.width == max(wint_min, options.ffmt.wfull)
     run_cosim(sim, result)
 
 
@@ -223,13 +223,13 @@ def test_int_adder_fixed_to_one_drive_cosim(sim: str, target: Callable[..., obje
 
 @pytest.mark.cosim
 @pytest.mark.parametrize(
-    "target,operator,vectors",
-    [(shift_pair, "ishft", _SHIFT_VECTORS), (sum_difference_and_order, "iadds", _ADDER_VECTORS)],
+    "target,operator,drive,vectors",
+    [(shift_pair, "ishft", "right", _SHIFT_VECTORS), (sum_difference_and_order, "iadds", "sub", _ADDER_VECTORS)],
     ids=["shift_both_ways", "add_and_subtract"],
 )
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_int_two_drives_issued_together_take_an_instance_each_cosim(
-    sim: str, target: Callable[..., object], operator: str, vectors: list[dict[str, int]]
+    sim: str, target: Callable[..., object], operator: str, drive: str, vectors: list[dict[str, int]]
 ) -> None:
     """Each instance is built for its own drive alone, under a module name of its own."""
     options = dataclasses.replace(
@@ -238,6 +238,8 @@ def test_int_two_drives_issued_together_take_an_instance_each_cosim(
     result = holoso.synthesize(target, dataclasses.replace(_OPTIONS, operator=options), name=f"two_{operator}_int")
     rendered = [rendered_instance(result, f"{operator}_{index}") for index in range(2)]
     assert len({instance.module for instance in rendered}) == 2, "the premise of this test"
+    assert all(drive not in instance.ports for instance in rendered)
+    assert sorted(instance.knobs[f"_{drive}"] for instance in rendered) == ["False", "True"]
     run_cosim(sim, result, vectors=vectors)
 
 

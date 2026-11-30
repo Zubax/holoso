@@ -265,7 +265,7 @@ def _op_expr(op: PooledScheduledOp) -> str:
     operands = [operand.stable_label for operand in op.operands]
     return " & ".join(
         f"{write.dst.stable_label}={primitive.render_output(write.inversion, *operands)}"
-        for primitive, write in op.taps.items()
+        for primitive, write in op.taps
     )
 
 

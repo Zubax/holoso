@@ -90,7 +90,7 @@ def render_schedule(lir: Lir) -> str:
             operand_labels = [_operand_label(operand) for operand in op.operands]
             firing_tip = _esc(_op_text(op))
             landing_pcs = lir.write_landing_pcs(block, op)
-            for primitive, write in op.taps.items():
+            for primitive, write in op.taps:
                 tip = _esc(f"{_col_label(write.dst)} 🠄 " + primitive.render_output(write.inversion, *operand_labels))
                 dcol: ColKey = write.dst
                 dord = col_ord[dcol]
@@ -318,7 +318,7 @@ def _op_text(op: PooledScheduledOp) -> str:
     operands = [_operand_label(o) for o in op.operands]
     return " & ".join(
         f"{write.dst.stable_label}={primitive.render_output(write.inversion, *operands)}"
-        for primitive, write in op.taps.items()
+        for primitive, write in op.taps
     )
 
 

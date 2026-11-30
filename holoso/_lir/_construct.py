@@ -109,8 +109,8 @@ def build_pooled_op(
 ) -> PooledScheduledOp:
     """
     Build one pooled firing: the members share the drive, operands, and operand conditioners (the fusion key), so the
-    operands are resolved once from the leader; each member contributes one tap, its primitive's output port landing
-    in its own bank's register.
+    operands are resolved once from the leader; each member is one landing of its primitive's output port in its own
+    bank's register, so a port lands once per member that taps it.
     """
     leader = min(members)
     node = mir_operation(mir, leader)
@@ -125,13 +125,11 @@ def build_pooled_op(
         mirrors = flipped(primitives)
         assert mirrors is not None
         primitives = mirrors
-    taps = {primitive: _port_write(mir, alloc, member) for member, primitive in primitives.items()}
-    assert len(taps) == len(primitives), "the members of a firing tap distinct ports"
     return PooledScheduledOp(
         drive=node.primitive.drive,
         instance=alloc.wide.instance[leader],
         operands=operands,
-        taps=taps,
+        taps=[(primitive, _port_write(mir, alloc, member)) for member, primitive in primitives.items()],
         issue_cycle=sched.issue_cycle[leader],
     )
 

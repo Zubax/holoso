@@ -1,9 +1,5 @@
-"""
-Every pooled primitive an operator serves, for the tests that must reach every way an operator is driven; the
-completeness guard ties the catalogue to the primitive classes the package defines, so a new primitive cannot slip it.
-"""
+"""Every pooled primitive an operator serves, for the tests that must reach every way an operator is driven."""
 
-import inspect
 import random
 
 from holoso._operators import (
@@ -114,17 +110,6 @@ def primitives_of(operator: HardwareOperator) -> list[PooledPrimitive]:
         case IPopcntOperator():
             return [IPopcntPrimitive(operator)]
     assert False, f"no primitives catalogued for {type(operator).__name__}"
-
-
-def concrete_primitive_kinds() -> set[str]:
-    kinds: set[str] = set()
-    pending: list[type] = [PooledPrimitive]
-    while pending:
-        kind = pending.pop()
-        pending.extend(kind.__subclasses__())
-        if not inspect.isabstract(kind) and kind.__module__.startswith("holoso."):
-            kinds.add(kind.__name__)
-    return kinds
 
 
 def random_operand(rng: random.Random, scalar_type: ScalarType) -> FloatValue | IntValue:

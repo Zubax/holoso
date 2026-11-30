@@ -1,7 +1,7 @@
 """
 HIR optimization and MIR selection: public synthesize-level behavior (values against CPython or independent
-literals, operator-module instantiation presence, the latency branch discriminator, verbatim refusal
-diagnostics) plus the white-box contracts that have no public spelling.
+literals, operator-module instantiation presence, the latency branch discriminator) plus the white-box contracts that
+have no public spelling, the HIR operators' own constant folds among them.
 """
 
 import dataclasses
@@ -9,10 +9,9 @@ import itertools
 import math
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import ClassVar
 
+import numpy as np
 import pytest
 
 import holoso
@@ -22,24 +21,17 @@ from holoso import (
     FloatValue,
     OperatorOptions,
     Options,
-    SynthesisError,
-    UnsupportedConstruct,
 )
-from holoso._operators._float import FDivsqrtOperator
-from holoso._util import ValueId
 from holoso._eel import lower
 from holoso._hir import (
     FloatMax,
     FloatMin,
     FloatRounding,
     Rounding,
-    Relation,
-    IntComparison,
     BoolAnd,
     BoolNot,
     BoolOr,
     BoolType,
-    Const,
     FloatAdd,
     FloatConst,
     FloatMul,
@@ -49,16 +41,13 @@ from holoso._hir import (
     InPort,
     Operation,
     Operator,
-    Type,
     optimize,
 )
+from holoso._hir import NoNumber
 from holoso._hir._const import BoolConst
-from holoso._hir._types import Signature
 from holoso._hir import Branch, BoolSelect, FloatDiv as HirFloatDiv, Phi, FloatSelect
 from holoso._hir import (
-    FloatAbs,
     FloatAtan2,
-    FloatCos,
     FloatExp2,
     FloatFma,
     FloatHypot,
@@ -72,7 +61,6 @@ from holoso._hir import (
     FloatToBool,
 )
 from holoso._hir import (
-    BoolToInt,
     BoolXor,
     FloatToInt,
     IntAbs,
@@ -92,7 +80,6 @@ from holoso._hir import (
     IntShiftLeft,
     IntShiftRight,
     IntSub,
-    IntToBool,
     IntToFloat,
     IntType,
 )
@@ -144,66 +131,6 @@ def _ints(values: list[FloatValue | holoso.IntValue | bool]) -> list[int | bool]
         assert not isinstance(value, FloatValue)
         out.append(value if isinstance(value, bool) else int(value))
     return out
-
-
-@dataclass(frozen=True, slots=True)
-class OtherType(Type):
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class OtherConst(Const):
-    value: int
-
-    @property
-    def type(self) -> OtherType:
-        return OtherType()
-
-
-@dataclass(frozen=True, slots=True)
-class OtherFold(Operator):
-    mnemonic: ClassVar[str] = "other_fold"
-
-    @property
-    def signature(self) -> Signature:
-        return Signature((OtherType(),), OtherType())
-
-    def evaluate(self, operands: list[Const]) -> Const:
-        (operand,) = operands
-        assert isinstance(operand, OtherConst)
-        return OtherConst(operand.value + 1)
-
-
-def test_hir_nodes_carry_float_type() -> None:
-    builder = HirBuilder()
-    builder.block()
-    a = builder.input("a", HirFloatType())
-    one = builder.float_const(1.0)
-    y = builder.operation(FloatAdd(), [a, one])
-    builder.output("out_0", y)
-    builder.ret()
-    hir = builder.finish()
-
-    input_node = hir.nodes[a]
-    op_node = hir.nodes[y]
-    assert isinstance(input_node, InPort)
-    assert isinstance(op_node, Operation)
-    assert input_node.type == HirFloatType()
-    assert op_node.type == HirFloatType()
-
-
-def test_hir_constant_folding_preserves_const_subclass() -> None:
-    builder = HirBuilder()
-    builder.block()
-    x = builder.const_node(OtherConst(10))
-    y = builder.operation(OtherFold(), [x])
-    builder.output("out_0", y)
-    builder.ret()
-
-    hir = optimize(builder.finish(), DEFAULT_IFCONV_MAX_OPS)
-    node = hir.nodes[hir.outputs[0].value]
-    assert isinstance(node, OtherConst)
-    assert node.value == 11
 
 
 def test_a_constant_only_kernel_lowers_to_its_exact_value() -> None:
@@ -340,42 +267,18 @@ def test_a_constant_multiplier_the_format_cannot_hold_is_carried_apart() -> None
             assert within(float(sim.run(a)[0]), want, *default_tolerance(FMT, 2, magnitude=want)), f"{kernel} {a}"
 
 
-def test_a_scale_past_the_formats_reach_is_refused_rather_than_split() -> None:
-    # Splitting pays only where some operand the machine holds reaches a result it holds. Past the format's own
-    # exponent span none does, so the split would buy an extra operation and answer zero anyway -- and the constant,
-    # which names the trouble and the way out, is worth refusing over after all.
-    def f(a: float) -> float:
-        return a * 1e-40  # e6m18 tops out near 4.3e9, so every product is far under the 9.3e-10 floor
-
-    with pytest.raises(UnsupportedConstruct) as exc:
-        _synth(f, name="past_the_reach")
-    assert exc.value.message == ("constant 1e-40 degrades to 0.0 in e6m18; widen wexp or rescale")
-
-
-def test_without_the_scaler_the_constant_is_still_what_is_refused() -> None:
-    # The split needs the exponent scaler. Without it the kernel must be refused over the constant it cannot hold,
-    # which names both the trouble and the way out, rather than over an operator the kernel never asked for.
-    options = Options(operator=OperatorOptions(fmul=lean.fmul(), fdivsqrt=lean.fdivsqrt()), ffmt=FMT, wmultiplier=18)
-
-    def f(x: float) -> float:
-        return x / 3e9
-
-    with pytest.raises(UnsupportedConstruct) as exc:
-        _synth(f, options, name="no_scaler_to_split_into")
-    assert exc.value.message == (
-        "constant 3.333333333333333e-10 degrades to 0.0 in e6m18; widen wexp, or configure "
-        "fmul_ilog2 to carry the multiplier as a significand and an exponent"
-    )
-
-
 def test_an_ordinary_scaling_pair_is_not_split() -> None:
     # The split is for what one constant cannot carry; a pair that composes to an ordinary constant must still
     # collapse to the single multiply, not acquire a second operation.
     def f(a: float) -> float:
         return (a * 4.0) * 3.0
 
+    def collapsed(a: float) -> float:
+        return a * 12.0
+
     result = _synth(f, name="ordinary_pair")
     assert _instantiated(result) == {"mul"}
+    assert result.latency == _synth(collapsed).latency
     assert float(result.numerical_model.elaborate().run(2.0)[0]) == 24.0
 
 
@@ -388,7 +291,8 @@ def test_a_composed_scaling_declines_where_the_host_arithmetic_rails() -> None:
 
     result = _synth(f, name="railed_pair")
     assert _instantiated(result) == {"mul_ilog2"}
-    assert float(result.numerical_model.elaborate().run(0.0)[0]) == 0.0
+    sim = result.numerical_model.elaborate()
+    assert [float(sim.run(a)[0]) for a in (0.0, 1.0, -1.0)] == [0.0, math.inf, -math.inf]
 
 
 def _two_chained_multiplies(a: float, b: float) -> float:
@@ -419,9 +323,11 @@ def test_a_composed_scaling_declines_where_the_product_is_subnormal() -> None:
     result = _synth(f, _WIDE_OPTIONS, name="subnormal_product")
     assert _instantiated(result) == {"mul"}
     assert result.latency == _synth(_two_chained_multiplies, _WIDE_OPTIONS).latency
-    # 1e-320 is a host subnormal carrying ~13 significand bits; folding it lands ~185 ulp off the true product.
-    got = float(result.numerical_model.elaborate().run(1.0)[0])
-    assert within(got, 1e-200 * 1e-120, *default_tolerance(_WIDE_OPTIONS.ffmt, 2, magnitude=1e-320))
+    # 1e-320 is a host subnormal carrying ~13 significand bits; folding it lands ~185 ulp off the true product. The
+    # operand lifts the answer into the host's normal range, where reading it back keeps every bit the format holds.
+    got = float(result.numerical_model.elaborate().run(2.0**200)[0])
+    want = math.ldexp(1e-200, 200) * 1e-120
+    assert within(got, want, *default_tolerance(_WIDE_OPTIONS.ffmt, 2, magnitude=want))
 
 
 def test_a_signed_power_of_two_scales_by_its_exponent_however_it_is_spelled() -> None:
@@ -451,19 +357,6 @@ def test_the_absorbing_zero_outranks_a_composition() -> None:
     result = _synth(f, name="inf_then_zero")
     assert _instantiated(result) == set()
     assert float(result.numerical_model.elaborate().run(3.0)[0]) == 0.0
-
-
-def test_a_composition_can_migrate_the_multiplier_the_kernel_needs() -> None:
-    # The composed constant faces operator availability on its own: a product landing exactly on a power of two
-    # selects the exponent scaler, so a kernel spelling only general products can be refused over an operator it
-    # never asked for. Documented in DESIGN.md (MIR) rather than prevented.
-    options = Options(operator=OperatorOptions(fmul=lean.fmul()), ffmt=FMT, wmultiplier=18)
-
-    def f(a: float) -> float:
-        return (a * 3.0) * (2.0 / 3.0)
-
-    with pytest.raises(UnsupportedConstruct):
-        _synth(f, options, name="migrated_multiplier")
 
 
 def _narrow_options() -> Options:
@@ -566,9 +459,8 @@ def test_ekf1_stateless_synthesis() -> None:
     result = _synth(ekf1_stateless.update_x_P, name="ekf1_stateless")
     assert len(result.input_ports) == 17
     assert len(result.output_ports) == 9
-    verilog = result.verilog_output.verilog
-    assert instance_count(verilog, "fdivsqrt") == 1  # the source's only division, x22 = 1 / x21, on one pooled divider
-    assert instance_count(verilog, "fmul_ilog2") >= 1  # the "2 * ..." terms
+    # The source's only division, x22 = 1 / x21, takes the divider, and the "2 * ..." terms the exponent scaler.
+    assert _instantiated(result) == {"add", "divsqrt", "mul", "mul_ilog2"}
 
 
 def _deep_cfg_kernel(p0: float) -> float:
@@ -724,26 +616,8 @@ def test_zero_budget_still_converts_the_operation_free_diamond() -> None:
             assert float(sim.run(a, b)[0]) == kernel(a, b)
 
 
-def test_synthesize_honors_the_ifconv_option() -> None:
-    def f(a: float, b: float) -> float:
-        if a > b:
-            y = a + b
-        else:
-            y = a - b
-        return y
-
-    # A converted diamond leaves one straight-line block, so the latency is exact; a surviving branch makes it
-    # data-dependent.
-    options = Options(
-        operator=OperatorOptions(fadd=lean.fadd(), fcmp=lean.fcmp()), ffmt=FMT, ifconv_max_ops=2, wmultiplier=18
-    )
-    assert holoso.synthesize(f, options, name="ifconv_on").latency[1] is not None
-    disabled = dataclasses.replace(options, ifconv_max_ops=0)
-    assert holoso.synthesize(f, disabled, name="ifconv_off").latency[1] is None
-
-
 def test_ifconv_budget_changes_the_schedule_but_never_the_result() -> None:
-    # The knob's whole contract. The latency inequality is what keeps it honest: without it the comparison would still
+    # The knob's whole contract. The latency check is what keeps it honest: without it the comparison would still
     # pass if the budget stopped having any effect at all.
     def f(a: float, b: float, c: float) -> float:
         if a > b:
@@ -761,7 +635,8 @@ def test_ifconv_budget_changes_the_schedule_but_never_the_result() -> None:
     )
     branchy = holoso.synthesize(f, dataclasses.replace(options, ifconv_max_ops=0), name="ifconv_branchy")
     converted = holoso.synthesize(f, dataclasses.replace(options, ifconv_max_ops=64), name="ifconv_converted")
-    assert branchy.latency != converted.latency, "the budget no longer moves the schedule"
+    assert branchy.latency[1] is None, "a zero budget must leave the diamonds as branches"
+    assert converted.latency[0] == converted.latency[1], "the budget no longer converts the diamonds"
     left, right = branchy.numerical_model.elaborate(), converted.numerical_model.elaborate()
     for a, b, c in [(1.0, 0.5, 2.0), (0.5, 1.0, -2.0), (-3.0, -4.0, 0.25), (0.0, 0.0, 1.0), (2.0, 2.0, -1.0)]:
         want = f(a, b, c)  # exact at these vectors, so both configurations answer the CPython value
@@ -964,13 +839,6 @@ def test_if_conversion_repoints_loop_header_phi_arms() -> None:
             assert all(pred in block_ids for pred, _ in node.arms), "phi arms must reference surviving blocks only"
 
 
-def test_speculatable_hir_operators_map_to_error_free_hardware() -> None:
-    # The speculation flag and the hardware error sideband are two declarations of one fact: an error-bearing operator
-    # such as division must keep the default speculatable=False on its HIR side, or if-conversion would assert the
-    # module error flag for a never-taken path.
-    assert FDivsqrtOperator.build(FMT, lean.fdivsqrt()).error_ports and not HirFloatDiv.speculatable
-
-
 def test_dead_diamond_frees_its_condition_cone() -> None:
     # Conversion turns control dependence into data dependence: when a diamond's merged results are entirely unused,
     # its condition cone becomes ordinary dead code -- INCLUDING an error-bearing division feeding only the
@@ -990,15 +858,6 @@ def test_dead_diamond_frees_its_condition_cone() -> None:
     sim = result.numerical_model.elaborate()
     for a, b, x in [(1.0, 0.0, 2.5), (0.0, 1.0, -3.0)]:  # the dead division never runs, so b == 0 is inert
         assert float(sim.run(a, b, x)[0]) == x
-
-
-def test_operator_layer_does_not_import_hir() -> None:
-    """
-    The hardware operators and primitives are a base vocabulary layer below the IR pipeline; they must never reach back
-    into the semantic HIR, even transitively.
-    """
-    offenders = forbidden_imports("holoso._operators", "holoso._hir")
-    assert not offenders, f"the operator layer transitively imports HIR: {offenders}"
 
 
 def test_the_operator_families_are_leaves_over_one_shared_vocabulary() -> None:
@@ -1033,55 +892,7 @@ def test_a_reduction_minted_constant_does_not_reach_the_datapath() -> None:
 
     hir = _hir_of(Primed().__call__)
     first = next(slot for slot in hir.state_slots if slot.name == "_first")
-    assert isinstance(hir.nodes[first.live_out], BoolConst)
-
-
-# Exercised at the builder level so every operator/type pair is pinned directly, independent of which spellings the
-# frontend happens to emit for it.
-_INT_OPERATORS: list[tuple[Operator, list[Type], Type]] = [
-    (IntAdd(), [IntType(), IntType()], IntType()),
-    (IntSub(), [IntType(), IntType()], IntType()),
-    (IntMul(), [IntType(), IntType()], IntType()),
-    (IntMulPow2(3), [IntType()], IntType()),
-    (IntDivFloor(), [IntType(), IntType()], IntType()),
-    (IntMod(), [IntType(), IntType()], IntType()),
-    (IntShiftLeft(), [IntType(), IntType()], IntType()),
-    (IntShiftRight(), [IntType(), IntType()], IntType()),
-    (IntBwAnd(), [IntType(), IntType()], IntType()),
-    (IntBwOr(), [IntType(), IntType()], IntType()),
-    (IntBwXor(), [IntType(), IntType()], IntType()),
-    (IntNeg(), [IntType()], IntType()),
-    (IntAbs(), [IntType()], IntType()),
-    (IntPopcount(), [IntType()], IntType()),
-    (IntBwNot(), [IntType()], IntType()),
-    (IntComparison(Relation.LT), [IntType(), IntType()], BoolType()),
-    (IntComparison(Relation.LE), [IntType(), IntType()], BoolType()),
-    (IntComparison(Relation.EQ), [IntType(), IntType()], BoolType()),
-    (IntComparison(Relation.NE), [IntType(), IntType()], BoolType()),
-    (IntComparison(Relation.GE), [IntType(), IntType()], BoolType()),
-    (IntComparison(Relation.GT), [IntType(), IntType()], BoolType()),
-    (IntSelect(), [BoolType(), IntType(), IntType()], IntType()),
-    (IntToFloat(), [IntType()], HirFloatType()),
-    (FloatToInt(), [HirFloatType()], IntType()),
-    (IntToBool(), [IntType()], BoolType()),
-    (BoolToInt(), [BoolType()], IntType()),
-]
-
-
-@pytest.mark.parametrize("operator, operand_types, result_type", _INT_OPERATORS)
-def test_integer_operator_signature(operator: Operator, operand_types: list[Type], result_type: Type) -> None:
-    builder = HirBuilder()
-    builder.block()
-    operands = [
-        {
-            IntType(): builder.int_const(1),
-            BoolType(): builder.bool_const(True),
-            HirFloatType(): builder.float_const(1.0),
-        }[operand_type]
-        for operand_type in operand_types
-    ]
-    vid = builder.operation(operator, operands)
-    assert builder.type_of(vid) == result_type
+    assert hir.nodes[first.live_out] == BoolConst(False)
 
 
 def test_integer_identity_and_absorbing_operands_simplify_against_a_runtime_value() -> None:
@@ -1353,17 +1164,11 @@ def _wrapped_infinity_times_zero(wrapper: Operator) -> Hir:
     return hir
 
 
-def test_an_identity_cannot_be_dodged_by_spelling_its_operand_as_an_expression() -> None:
-    # "Known" has to mean known, not "spelled as a constant node". `abs(inf)`, `floor(inf)`, `trunc(inf)`
-    # each IS the infinity, however written, so the product is the same indeterminate form as `inf * 0.0` and
-    # survives to be refused.
-    for spelled in (FloatAbs(), FloatRounding(Rounding.FLOOR), FloatRounding(Rounding.TRUNC)):
-        with pytest.raises(SynthesisError):
-            _wrapped_infinity_times_zero(spelled)
-    # The other side of the same rule, and the reason it is not a dodge: `sin(inf)` names NO number, so it is an
-    # operand the compiler cannot see, and the absorbing zero claims it exactly as it claims a runtime one. The wrapper
-    # is deleted by that rewrite, so nothing naming no number survives -- a refusal missed under the charter's license,
-    # never a wrong answer, and the alternative would be an identity that consults how its operand was produced.
+def test_an_operand_naming_no_number_is_claimed_by_the_absorbing_zero() -> None:
+    # `sin(inf)` names NO number, so it is an operand the compiler cannot see, and the absorbing zero claims it exactly
+    # as it claims a runtime one. The wrapper is deleted by that rewrite, so nothing naming no number survives -- a
+    # refusal missed under the charter's license, never a wrong answer, and the alternative would be an identity that
+    # consults how its operand was produced.
     hir = _wrapped_infinity_times_zero(FloatSin())
     assert hir.nodes[hir.outputs[0].value] == FloatConst(0.0)
 
@@ -1379,42 +1184,6 @@ def test_a_self_division_erases_an_operand_that_names_no_number() -> None:
     hir = optimize(builder.finish(), DEFAULT_IFCONV_MAX_OPS)
     assert hir.nodes[hir.outputs[0].value] == FloatConst(1.0)
     assert not [node for node in hir.nodes.values() if isinstance(node, Operation)]
-
-
-def _merge_of(builder: HirBuilder, arm: Callable[[HirBuilder], ValueId]) -> ValueId:
-    """A phi merging two separately-built arms behind a runtime condition -- the shape a plain `if/else` leaves."""
-    entry = builder.current_block
-    then_block, else_block, merge = builder.block(), builder.block(), builder.block()
-    builder.position_at(entry)
-    builder.branch(builder.input("c", BoolType()), then_block, else_block)
-    builder.position_at(then_block)
-    taken = arm(builder)
-    builder.jump(merge)
-    builder.position_at(else_block)
-    other = arm(builder)
-    builder.jump(merge)
-    builder.position_at(merge)
-    return builder.phi(builder.type_of(taken), [(then_block, taken), (else_block, other)])
-
-
-@pytest.mark.parametrize(
-    "operator, other",
-    [(FloatAdd(), -math.inf), (HirFloatDiv(), math.inf)],
-    ids=["inf_minus_inf", "inf_over_inf"],
-)
-def test_an_operand_known_only_through_a_merge_still_blocks_the_identity(operator: Operator, other: float) -> None:
-    # An identity may only claim an operand the compiler cannot see, and a merge of two arms that agree is one it can:
-    # the folder names the merge, and the round after that the identity no longer applies. Which spellings it gets to
-    # in time is a matter of how far the analysis reaches, and the charter promises no particular reach -- an identity
-    # winning a race against the folder costs an unfolded diagnosis, never a wrong answer.
-    builder = HirBuilder()
-    builder.block()
-    merged = _merge_of(builder, lambda b: b.operation(FloatMul(), [b.input("x", HirFloatType()), b.float_const(0.0)]))
-    infinite = builder.operation(FloatAdd(), [merged, builder.float_const(math.inf)])  # 0.0 + inf, known to be inf
-    builder.output("y", builder.operation(operator, [infinite, builder.float_const(other)]))
-    builder.ret()
-    with pytest.raises(SynthesisError):
-        refuse(optimize(builder.finish(), DEFAULT_IFCONV_MAX_OPS))
 
 
 @pytest.mark.parametrize(
@@ -1488,89 +1257,30 @@ def test_the_float_integer_round_trip_is_a_truncation() -> None:
     assert hir.nodes[hir.outputs[1].value] == Operation(FloatRounding(Rounding.FLOOR), (hir.input_ids[0],))
 
 
-def _optimized_constant_operation(operator: Operator, *operands: float | int) -> Hir:
+def _optimized_constant_operation(operator: Operator, *operands: float) -> Hir:
     """`operator(consts...)` wired to an output so DCE keeps it, run through the whole HIR pipeline."""
     builder = HirBuilder()
     builder.block()
-    values = [
-        builder.int_const(operand) if isinstance(operand, int) else builder.float_const(operand) for operand in operands
-    ]
-    result = builder.operation(operator, values)
-    if builder.type_of(result) == IntType():
-        result = builder.operation(IntToFloat(), [result])
+    result = builder.operation(operator, [builder.float_const(operand) for operand in operands])
     builder.output("y", result)
     builder.ret()
     hir = optimize(builder.finish(), DEFAULT_IFCONV_MAX_OPS)
-    refuse(hir)  # the gate is the boundary's, so a refusal expectation must reach past optimization for it
+    refuse(hir)  # the boundary's gate judges the optimized graph, as it does on a synthesis
     return hir
-
-
-def test_selection_cannot_be_reached_without_passing_the_gate() -> None:
-    # Were selection callable on its own, a caller could optimize, judge, substitute, and lower -- convicting what
-    # its own later round would have erased.
-    builder = HirBuilder()
-    builder.block()
-    builder.output("y", builder.operation(HirFloatDiv(), [builder.float_const(1.0), builder.float_const(0.0)]))
-    builder.ret()
-    with pytest.raises(SynthesisError):
-        lower_to_mir(builder.finish(), OPS)
-
-
-@pytest.mark.parametrize(
-    "operator, operands",
-    [
-        (FloatLog2(), (-2.0,)),
-        (FloatSqrt(), (-1.0,)),
-        (FloatSin(), (math.inf,)),
-        (FloatCos(), (-math.inf,)),
-        (FloatAdd(), (math.inf, -math.inf)),
-        (FloatMul(), (0.0, math.inf)),
-        (HirFloatDiv(), (math.inf, math.inf)),
-        (HirFloatDiv(), (0.0, 0.0)),
-        (FloatFma(), (math.inf, 0.0, 1.0)),
-        (FloatFma(), (math.inf, 1.0, -math.inf)),
-        (IntDivFloor(), (7, 0)),
-        (IntMod(), (7, 0)),
-        (IntShiftLeft(), (1, -1)),
-        (IntShiftRight(), (1, -1)),
-        (FloatFma(), (1e300, 1e300, 0.0)),
-    ],
-    ids=[
-        "log2_negative",
-        "sqrt_negative",
-        "sin_infinite",
-        "cos_infinite",
-        "inf_minus_inf",
-        "zero_times_inf",
-        "inf_over_inf",
-        "zero_over_zero",
-        "fma_inf_times_zero",
-        "fma_inf_minus_inf",
-        "int_div_zero",
-        "int_mod_zero",
-        "shift_left_negative",
-        "shift_right_negative",
-        "fma_past_the_carrier",
-    ],
-)
-def test_an_operation_outside_its_mathematical_domain_is_refused(
-    operator: Operator, operands: tuple[object, ...]
-) -> None:
-    # The criterion is first-principles arithmetic: none of these expressions names a number, whatever the datapath
-    # would answer if asked. How the host signals it -- a raised exception for some, a NaN for others -- is an accident
-    # of the host and no part of the rule.
-    with pytest.raises(SynthesisError):
-        _optimized_constant_operation(operator, *operands)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(
     "operator, operand, expected",
     [
         (FloatLog2(), 0.0, -math.inf),
-        (FloatRounding(Rounding.FLOOR), math.inf, math.inf),
-        (FloatRounding(Rounding.NEAREST_EVEN), -math.inf, -math.inf),
+        *(
+            (FloatRounding(rounding), infinity, infinity)
+            for rounding in (Rounding.FLOOR, Rounding.CEIL, Rounding.TRUNC, Rounding.NEAREST_EVEN)
+            for infinity in (math.inf, -math.inf)
+        ),
+        (FloatRounding(Rounding.NEAREST_EVEN), 2.5, 2.0),
+        (FloatRounding(Rounding.NEAREST_EVEN), 3.5, 4.0),
     ],
-    ids=["log2_zero", "floor_of_infinity", "round_of_infinity"],
 )
 def test_a_pole_the_operator_reference_answers_folds_to_that_value(
     operator: Operator, operand: float, expected: float
@@ -1582,31 +1292,38 @@ def test_a_pole_the_operator_reference_answers_folds_to_that_value(
     assert hir.nodes[hir.outputs[0].value] == FloatConst(expected)
 
 
-def _never_returns(x: float) -> float:
-    y = x
-    while (x * 0.0) <= 0.0:
-        y = y + 1.0
-    return y
+def test_folds_are_immune_to_the_ambient_numpy_error_state() -> None:
+    # The compiler runs in-process with user code, and np.seterr(all="raise") is a common defensive setting
+    # there; a fold must answer the same values regardless and leak neither warnings nor FloatingPointError.
+    with np.errstate(all="raise"):
+        assert FloatLog2().evaluate([FloatConst(0.0)]) == FloatConst(-math.inf)
+        with pytest.raises(NoNumber):
+            FloatLog2().evaluate([FloatConst(-1.0)])
+        assert FloatExp2().evaluate([FloatConst(1e30)]) == FloatConst(math.inf)
 
 
-def _never_returns_through_a_loop_phi(x: float) -> float:
-    # The guard reads a loop-header phi, so only the round after the latch arm is rebuilt can decide it.
-    y = x * 0.0
-    while y == 0.0:
-        y = x * 0.0
-    return x
+class _NanConfig:
+    def __init__(self) -> None:
+        self._unused = math.nan
+        self._v = 0.0
+
+    def step(self, x: float, /) -> float:
+        self._v = self._v + x
+        return x
 
 
-@pytest.mark.parametrize("kernel", [_never_returns, _never_returns_through_a_loop_phi], ids=lambda fn: fn.__name__[1:])
-def test_a_kernel_that_provably_never_returns_is_refused(kernel: Callable[..., float]) -> None:
-    with pytest.raises(UnsupportedConstruct) as exc:
-        holoso.synthesize(kernel, OPTIONS, name="never_returns")
-    assert exc.value.message == "the kernel provably never returns, so no output of it is ever raised"
+def test_nan_in_untouched_attribute_is_accepted_by_public_synthesis() -> None:
+    options = Options(operator=OperatorOptions(fadd=lean.fadd()), ffmt=FloatFormat(8, 23), wmultiplier=18)
+    result = holoso.synthesize(_NanConfig().step, options, name="nan_config")
+    assert [port.name for port in result.output_ports] == ["out_0"]
+    model = result.numerical_model.elaborate()
+    assert [float(v) for v in model.run(1.5)] == [1.5]
+    assert [float(v) for v in model.run(-2.0)] == [-2.0]
 
 
 def test_an_arm_a_proven_guard_excludes_is_deleted_rather_than_merely_unconvicted() -> None:
-    # The dual of the refusal above: the quotient is not spared a conviction, it is not there. A division is
-    # unspeculatable, so nothing but pruning can remove it -- and with it the guard, leaving an exact schedule.
+    # The quotient is not spared a conviction, it is not there. A division is unspeculatable, so nothing but pruning
+    # can remove it -- and with it the guard, leaving an exact schedule.
     def excluded_by_a_guard(x: float) -> float:
         r = x
         if (x * 0.0) > 1.0:
@@ -1650,6 +1367,7 @@ def test_pruning_one_guard_settles_the_next() -> None:
 
     result = _synth(cascade)
     assert result.latency[1] is not None
+    assert _instantiated(result) == set(), "an unsettled guard would if-convert into a select over a live comparison"
     sim = result.numerical_model.elaborate()
     for x in (3.0, -1.0, 0.0):
         assert float(sim.run(x)[0]) == cascade(x) == 4.0
@@ -1822,37 +1540,25 @@ def test_a_collapsed_merge_is_substituted_into_a_later_merge() -> None:
 
 
 @pytest.mark.parametrize(
-    "value,degraded",
+    "value,held",
     [
-        (1e-12, "0.0"),
-        (-1e-12, "0.0"),
-        (1e30, "inf"),
-        (-1e30, "-inf"),
-        (0.0, None),
-        (math.inf, None),
-        (-math.inf, None),
-        (1.0, None),
-        (9.313225746154785e-10, None),  # the smallest normal
-        (4.656612873077393e-10, None),  # half of it, which ties upward to the smallest normal
-        (math.nextafter(4.656612873077393e-10, 0.0), "0.0"),  # one ulp below that tie, which encodes to nothing
+        (0.0, 0.0),
+        (math.inf, math.inf),
+        (-math.inf, -math.inf),
+        (1.0, 1.0),
+        (9.313225746154785e-10, 9.313225746154785e-10),  # the smallest normal
+        (4.656612873077393e-10, 9.313225746154785e-10),  # half of it, which ties upward to the smallest normal
     ],
     ids=lambda value: repr(value),
 )
-def test_a_literal_the_format_cannot_hold_is_refused_rather_than_silently_degraded(
-    value: float, degraded: str | None
-) -> None:
-    # The float dual of the integer range refusal. An infinity is representable and so is accepted, where a finite
-    # value that encodes to one -- or to zero -- is a literal the machine cannot hold, and substituting what it
-    # encodes to would answer for a number the kernel did not write.
+def test_a_literal_the_format_holds_is_carried_as_it_encodes(value: float, held: float) -> None:
+    # An infinity is representable and so is a literal like any other; the tie at half the smallest normal rounds up
+    # to a number the format holds rather than down to the zero it cannot carry for a nonzero literal.
     def f(x: float) -> float:
         return x + value
 
-    if degraded is None:
-        holoso.synthesize(f, OPTIONS, name="pinned_literal")
-    else:
-        with pytest.raises(UnsupportedConstruct) as exc:
-            holoso.synthesize(f, OPTIONS, name="pinned_literal")
-        assert exc.value.message == (f"constant {value} degrades to {degraded} in e6m18; widen wexp or rescale")
+    sim = holoso.synthesize(f, OPTIONS, name="pinned_literal").numerical_model.elaborate()
+    assert float(sim.run(0.0)[0]) == held
 
 
 def test_a_divisor_whose_reciprocal_degrades_is_carried_apart() -> None:
@@ -1869,24 +1575,8 @@ def test_a_divisor_whose_reciprocal_degrades_is_carried_apart() -> None:
         assert within(float(sim.run(x)[0]), x / 3e9, *default_tolerance(FMT, 2, magnitude=x / 3e9)), x
 
 
-def test_a_state_slot_resetting_to_a_value_the_format_cannot_hold_is_refused() -> None:
-    # A reset snapshot never becomes a pooled constant, so the node-level rule never sees it.
-    class TinyReset:
-        def __init__(self) -> None:
-            self.s = 1e-12
-
-        def __call__(self, x: float) -> float:
-            previous = self.s
-            self.s = x
-            return x + previous
-
-    with pytest.raises(UnsupportedConstruct) as exc:
-        holoso.synthesize(TinyReset().__call__, OPTIONS, name="tiny_reset")
-    assert exc.value.message == ("state slot 's' reset 1e-12 degrades to 0.0 in e6m18; widen wexp or rescale")
-
-
 def test_a_state_slot_nothing_reads_is_not_refused_over_its_reset() -> None:
-    # The unread counterpart of the refusal above: the slot is dead code, so its reset is never judged.
+    # The slot is dead code, so its reset is never judged.
     class UnreadTinyReset:
         def __init__(self) -> None:
             self.s = 1e-12

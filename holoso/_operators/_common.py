@@ -325,8 +325,9 @@ class PooledPrimitive[B: zkf.Block = Any](Primitive, ABC):
     """
     One result of one drive of an operator: the primitive is the semantics, the operator the hardware, and everything
     physical -- ports and timing -- is read off the drive, never redeclared; its reference arithmetic calls the block's.
-    Its operands are the drive's operand ports in order. Primitives of one drive tapping distinct output ports over the
-    same operands are one firing. The scheduler pools and contends firings over the operator's instances.
+    Its operands are the drive's operand ports in order. Primitives of one drive over the same operands are one firing,
+    and two uses of one primitive in it land its port in two registers. The scheduler pools and contends firings over
+    the operator's instances.
     """
 
     operator: HardwareOperator[B]
@@ -465,8 +466,7 @@ _ORDERING_OF_RELATION: dict[Relation, tuple[TotalOrdering, BoolInversion]] = {
 }
 """
 Every family Holoso compares is totally ordered, so each relation is one ordering's flag or its complement, and the
-relations over one operand pair tap one firing, but for a flag tapped under both inversions, which a firing can carry
-only once.
+relations over one operand pair tap one firing.
 """
 
 _RELATION_OF_ORDERING: dict[tuple[TotalOrdering, BoolInversion], Relation] = {

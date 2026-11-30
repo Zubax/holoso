@@ -76,10 +76,22 @@ def spell_state(path: SlotPath) -> str:
 _PLAIN_DATA = (bool, int, float, complex, str, bytes, list, tuple, dict, set, frozenset, np.ndarray, np.generic)
 
 
+def own_dict(obj: object) -> dict[str, object] | None:
+    """
+    The instance attribute dict, None for a `__slots__` instance; one whose class delegates missing attributes through
+    `__getattr__` would answer a plain `getattr` with the delegate's.
+    """
+    try:
+        found = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
 def attribute_dict(obj: object) -> dict[str, object]:
     """The instance attribute dict, empty for a `__slots__` instance -- never the raw `vars()` TypeError."""
-    found = getattr(obj, "__dict__", None)
-    return found if isinstance(found, dict) else {}
+    found = own_dict(obj)
+    return {} if found is None else found
 
 
 def _is_component(raw: object) -> bool:
@@ -90,7 +102,7 @@ def _is_component(raw: object) -> bool:
         return False
     if is_wrapper(raw):
         return False
-    return isinstance(getattr(raw, "__dict__", None), dict)
+    return own_dict(raw) is not None
 
 
 def _second_path(component: StateKey, key: StateKey, other: str) -> str:
@@ -207,10 +219,11 @@ def resolve_chain(tree: ComponentTree, prefix: StateKey, chain: tuple[str, ...])
     return (*prefix, chain[-1])
 
 
-_WRITE_PROTOCOLS = ("__setattr__", "__delattr__")
-
-READ_PROTOCOLS = ("__getattribute__", "__getattr__")
-"""Overriding one of these hides the value from the structural resolution, so a read through it cannot be lowered."""
+READ_PROTOCOLS = ("__getattribute__",)
+"""
+Overriding one of these hides the value from the structural resolution, so a read through it cannot be lowered.
+`__getattr__` is not one: CPython calls it only for an attribute the lookup misses, which the compiler refuses anyway.
+"""
 
 
 def overridden_protocol(klass: type, protocols: tuple[str, ...]) -> str | None:
@@ -306,15 +319,17 @@ class StateModel:
             return f"the holder of {spell_state(key)} is not part of the receiver's component tree"
         if isinstance(holder, type):
             return f"the class {holder.__name__} is itself the receiver, and a class attribute cannot hold state"
-        if not isinstance(getattr(holder, "__dict__", None), dict):
+        if own_dict(holder) is None:
             return f"the class {type(holder).__name__} keeps its attributes in __slots__, and a slot cannot hold state"
-        # EVERY component along the path, root included: a store chain descends structurally, so an overridden
-        # protocol or a shadowing descriptor anywhere on it would diverge from the host's routing.
+        # EVERY component along the path, root included: a store chain descends structurally, so an overridden read
+        # protocol or a shadowing descriptor anywhere on it would diverge from the host's routing. Only the holder is
+        # stored into.
         for step in range(len(key)):
             component = self.tree.objects.get(key[:step])
             if component is None:
                 continue
-            protocol = overridden_protocol(type(component), _WRITE_PROTOCOLS + READ_PROTOCOLS)
+            protocols = READ_PROTOCOLS if step < len(key) - 1 else ("__setattr__", *READ_PROTOCOLS)
+            protocol = overridden_protocol(type(component), protocols)
             if protocol is not None:
                 return (
                     f"the class {type(component).__name__} overrides {protocol}, so attribute access runs host "

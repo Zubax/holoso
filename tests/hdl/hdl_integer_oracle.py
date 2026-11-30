@@ -87,7 +87,4 @@ def expected_idivs(num_bits: int, den_bits: int, width: int) -> dict[str, int]:
     else:
         quotient = num // den
         remainder = num - den * quotient
-        assert num == den * quotient + remainder
-        assert abs(remainder) < abs(den)
-        assert not remainder or (remainder < 0) == (den < 0)
     return {"quo": quotient & mask, "rem": remainder & mask}

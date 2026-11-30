@@ -10,12 +10,12 @@ from typing import Any
 import numpy as np
 from jaxtyping import Float64
 import pytest
-import zkf
 
 import holoso
 from holoso import FAddOptions, FCordicOptions, FloatFormat, OperatorOptions, Options
 from holoso._backend.verilog import generate as generate_verilog
 from holoso._eel import lower
+from holoso._lir import Branch
 from holoso._lir._ir import OperatorInstance, exits, successor_blocks
 from holoso._mir import lower as lower_to_mir
 
@@ -23,6 +23,7 @@ from holoso._value import ScalarLike
 from ._cosim import generated_dir, rendered_instance, run_bench, run_cosim
 from ._public import instance_count
 from ._modelref import (
+    block_makespan,
     branch_boundary_kernel,
     build_lir,
     mir_options,
@@ -50,6 +51,15 @@ from ._modelref import (
     staged_options,
 )
 from .hdl.hdl_float_oracle import SIMULATORS
+from .test_sharing import (
+    _cast_read_past_the_merge,
+    _complement_returned_early_twice,
+    _flag_and_complement_carried,
+    _flag_read_past_the_merge,
+    _gate_read_past_the_merge,
+    _options as sharing_options,
+    _product_read_past_the_merge,
+)
 from . import _options as lean
 
 pytestmark = pytest.mark.cosim
@@ -82,6 +92,15 @@ def _lean_options(**operators: Any) -> Options:
 
 
 @pytest.mark.parametrize("sim", SIMULATORS)
+def test_cosim_both_polarities_of_one_flag(sim: str) -> None:
+    # Each relation is one comparator flag, its complement the same flag read through an inversion.
+    def kernel(a: float, b: float) -> tuple[bool, bool, bool, bool, bool, bool]:
+        return a < b, a >= b, a > b, a <= b, a == b, a != b
+
+    run_cosim(sim, holoso.synthesize(kernel, _lean_options(), name="polarities"))
+
+
+@pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_small_kernel(sim: str) -> None:
     def kernel(a: float, b: float) -> float:
         return (a - b) * 0.25 + a * b
@@ -103,10 +122,16 @@ def test_cosim_greek_identifiers(sim: str) -> None:
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_comparison_at_branch_boundary(sim: str, config: OptionsCase) -> None:
     # The boundary-slack corner kernel (see _modelref.branch_boundary_kernel), exercised at both comparator-only and
-    # full-pipeline latency points. The white-box twin in test_schedule.py
-    # (test_branch_comparison_commits_at_block_makespan) pins that this kernel actually hits the corner.
+    # full-pipeline latency points.
     fmt = FloatFormat(6, 18)
-    result = holoso.synthesize(branch_boundary_kernel, config.make_options(fmt), name=f"cmp_branch_{config.label}")
+    options = config.make_options(fmt)
+    lir = build_lir(
+        lower_to_mir(lower(branch_boundary_kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "k"
+    )
+    (block,) = [block for block in lir.blocks if isinstance(block.terminator, Branch)]
+    (comparison,) = [op for op in block.ops if op.inst.operator.name == "fcmp"]
+    assert comparison.commit_cycle == block_makespan(block), "the premise: the comparison is the block's last commit"
+    result = holoso.synthesize(branch_boundary_kernel, options, name=f"cmp_branch_{config.label}")
     run_cosim(sim, result)
 
 
@@ -117,9 +142,9 @@ def test_cosim_overlap_spill(sim: str, config: OptionsCase) -> None:
     # that result spills past the terminator into BOTH single-predecessor arms, which read it. If the arm read did not
     # wait for the in-flight landing in the successor frame -- or the spill mis-aligned by even one frame -- the RTL
     # would diverge from the cycle-accurate model here. The white-box twin
-    # (test_schedule.py test_overlap_spilled_result_lands_in_successor_frame) pins that the spill actually triggers.
-    # See _modelref.overlap_spill_kernel. The staged cases move the early condition's landing relative to the spilling
-    # chain, and the full staged case also moves the wide chain itself.
+    # (test_schedule.py test_spill_carry_reads_at_the_model_landing_pc_not_one_cycle_late) pins that the spill
+    # actually triggers. See _modelref.overlap_spill_kernel. The staged cases move the early condition's landing
+    # relative to the spilling chain, and the full staged case also moves the wide chain itself.
     fmt = FloatFormat(6, 18)
     result = holoso.synthesize(overlap_spill_kernel, config.make_options(fmt), name=f"overlap_spill_{config.label}")
     run_cosim(sim, result)
@@ -211,24 +236,17 @@ def _difference_beside_a_flag_twice(a: int, b: int) -> tuple[int, bool, bool, bo
     return a - b, a < b, b < a, a >= b
 
 
-@pytest.mark.parametrize("instances", [1, 2])
 @pytest.mark.parametrize(
     "kernel", [_min_beside_a_flag_twice, _max_beside_two_flags_twice, _difference_beside_a_flag_twice]
 )
 @pytest.mark.parametrize("sim", SIMULATORS)
-def test_cosim_a_second_tap_of_a_flag_beside_a_sort_or_a_difference(
-    sim: str, kernel: Callable[..., object], instances: int
+def test_cosim_a_flag_under_both_inversions_beside_a_sort_or_a_difference(
+    sim: str, kernel: Callable[..., object]
 ) -> None:
-    # A flag tapped twice under opposite inversions takes a firing of its own beside the one that sorts or subtracts;
-    # tapping flags alone, that firing may exchange its operands, which moves its taps to their mirrors.
-    options = default_options(FloatFormat(8, 24))
-    operator = dataclasses.replace(
-        options.operator,
-        fcmp=lean.fcmp(instances=instances),
-        iadds=holoso.IAddsOptions(instances=instances),
-    )
-    options = dataclasses.replace(options, operator=operator, wint_min=16)
-    result = holoso.synthesize(kernel, options, name=f"second_tap_{kernel.__name__.strip('_')}_x{instances}")
+    # A flag and its complement ride the firing that sorts or subtracts, beside its result; `b < a` reads the same pair
+    # the other way round, which takes the mirrored flag.
+    options = dataclasses.replace(default_options(FloatFormat(8, 24)), wint_min=16)
+    result = holoso.synthesize(kernel, options, name=f"both_inversions_{kernel.__name__.strip('_')}")
     if kernel is _difference_beside_a_flag_twice:
         values: tuple[float | int, ...] = (0, 1, -1, 7, -7, 32767, -32768)
     else:
@@ -272,15 +290,14 @@ class _BoolShiftRegister2:
 
 
 @pytest.mark.parametrize("bank", ["wide", "bool"])
-@pytest.mark.parametrize("config", PIPELINE_OPTIONS_CASES, ids=lambda config: config.label)
 @pytest.mark.parametrize("sim", SIMULATORS)
-def test_cosim_shift_register_backpressure(sim: str, config: OptionsCase, bank: str) -> None:
+def test_cosim_shift_register_backpressure(sim: str, bank: str) -> None:
     # The returned value taps a copy-slot register and the chain advances every accept, so together with the testbench's
     # random back-pressure this pins down that the boundary copy fires exactly once per accepted transaction -- no
-    # mid-handshake output mutation and no state over-advance while out_ready is held low.
-    fmt = FloatFormat(6, 18)
+    # mid-handshake output mutation and no state over-advance while out_ready is held low. A delay line builds no
+    # operator, so every operator configuration renders this same machine.
     kernel = _ShiftRegister2().__call__ if bank == "wide" else _BoolShiftRegister2().__call__
-    result = holoso.synthesize(kernel, config.make_options(fmt), name=f"shift2_{bank}_{config.label}")
+    result = holoso.synthesize(kernel, default_options(FloatFormat(6, 18)), name=f"shift2_{bank}")
     run_cosim(sim, result)
 
 
@@ -342,21 +359,22 @@ def test_cosim_new_operator_stages(sim: str) -> None:
 # The generated bench only checks err_pc == 0 over a bounded input range, so it never exercises the zero-divisor ->
 # err_pc path. This custom bench drives an exact zero divisor and asserts the diagnostic is set, then cleared on the
 # next accepted transaction. It cannot reuse the generated bench because the numerical model does not predict errors.
+# `@@ENCODE@@` defines `_encode`, the port bits of an operand.
 _ERR_BENCH = """
 import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import FallingEdge, RisingEdge, Timer
 import holoso
 
-_FMT = holoso.FloatFormat(@@WEXP@@, @@WMAN@@)
+@@ENCODE@@
 
 
 async def _transact(dut, a, b):
     while int(dut.in_ready.value) != 1:
         await RisingEdge(dut.clk)
         await Timer(1, unit="ns")
-    dut.in_a.value = _FMT.encode(a).bits
-    dut.in_b.value = _FMT.encode(b).bits
+    dut.in_a.value = _encode(a)
+    dut.in_b.value = _encode(b)
     dut.in_valid.value = 1
     await RisingEdge(dut.clk)
     await Timer(1, unit="ns")
@@ -382,9 +400,9 @@ async def div0_errpc(dut):
     await FallingEdge(dut.clk)
     dut.out_ready.value = 1
 
-    assert await _transact(dut, 6.0, 2.0) == 0, "clean divide spuriously flagged err_pc"
-    assert await _transact(dut, 1.0, 0.0) != 0, "divide-by-zero did not set err_pc"
-    assert await _transact(dut, 6.0, 2.0) == 0, "err_pc was not cleared on the next transaction"
+    assert await _transact(dut, 6, 2) == 0, "clean divide spuriously flagged err_pc"
+    assert await _transact(dut, 1, 0) != 0, "divide-by-zero did not set err_pc"
+    assert await _transact(dut, 6, 2) == 0, "err_pc was not cleared on the next transaction"
 """
 
 
@@ -404,8 +422,20 @@ def test_cosim_div0_error(sim: str) -> None:
     fmt = FloatFormat(6, 18)
     name = "kdiv_staged"
     verilog = holoso.synthesize(kdiv, staged_options(fmt), name=name).verilog_output.verilog
-    bench = _ERR_BENCH.replace("@@WEXP@@", str(fmt.wexp)).replace("@@WMAN@@", str(fmt.wman))
-    _run_err_bench(sim, name, fmt, verilog, bench)
+    encode = f"def _encode(value):\n    return holoso.FloatFormat({fmt.wexp}, {fmt.wman}).encode(float(value)).bits"
+    _run_err_bench(sim, name, fmt, verilog, _ERR_BENCH.replace("@@ENCODE@@", encode))
+
+
+@pytest.mark.parametrize("sim", SIMULATORS)
+def test_cosim_integer_div0_error(sim: str) -> None:
+    # A zero integer divisor sets err_pc as a float one does, and the next transaction clears it.
+    def kidiv(a: int, b: int) -> int:
+        return a // b
+
+    fmt = FloatFormat(6, 18)
+    name = "kidiv_staged"
+    verilog = holoso.synthesize(kidiv, staged_options(fmt), name=name).verilog_output.verilog
+    _run_err_bench(sim, name, fmt, verilog, _ERR_BENCH.replace("@@ENCODE@@", "def _encode(value):\n    return value"))
 
 
 # log2 has two error ports (domain_error for x<0, pole for x==0), both ORed into the single err_pc. As with a zero
@@ -458,7 +488,12 @@ async def log2_errpc(dut):
 """
 
 
-@pytest.mark.parametrize("config", PIPELINE_OPTIONS_CASES, ids=lambda config: config.label)
+@pytest.mark.parametrize(
+    "config",
+    # The combinational configuration builds log2 as the default one does, so it would render the same machine.
+    [config for config in PIPELINE_OPTIONS_CASES if config.label != "combinational"],
+    ids=lambda config: config.label,
+)
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_log2_error(sim: str, config: OptionsCase) -> None:
     def klog2(x: float) -> float:
@@ -580,6 +615,66 @@ def test_cosim_threaded_arm_div0_errpc(sim: str, config: OptionsCase) -> None:
     _run_err_bench(sim, name, fmt, generate_verilog(lir, {}).verilog, bench, suffix="errpc")
 
 
+_LANDED_TWICE = [
+    pytest.param("flag", _flag_read_past_the_merge, {}, id="flag"),
+    pytest.param(
+        "flag_comb", _flag_read_past_the_merge, {"stage_input": 0, "stage_output": 0}, id="flag-combinational"
+    ),
+    pytest.param("flag_staged", _flag_read_past_the_merge, {"stage_input": 1, "stage_output": 1}, id="flag-staged"),
+    pytest.param("product", _product_read_past_the_merge, {}, id="product"),
+    pytest.param("gate", _gate_read_past_the_merge, {}, id="inline-gate"),
+    pytest.param("cast", _cast_read_past_the_merge, {}, id="inline-cast"),
+]
+
+
+@pytest.mark.parametrize("label, kernel, comparator", _LANDED_TWICE)
+@pytest.mark.parametrize("sim", SIMULATORS)
+def test_cosim_a_result_landing_in_two_registers(
+    sim: str, label: str, kernel: Callable[..., object], comparator: dict[str, int]
+) -> None:
+    # The merge arm's value lands at its producer a second time, in the merged register, beside the landing the read
+    # past the merge keeps; both paths run, so the landing the untaken path discards is exercised too.
+    options = sharing_options(fma=False)
+    options = dataclasses.replace(
+        options, operator=dataclasses.replace(options.operator, fcmp=lean.fcmp(**comparator)), ifconv_max_ops=0
+    )
+    result = holoso.synthesize(kernel, options, name=f"landed_twice_{label}")
+    values = (-1.5, 0.0, 2.0)
+    vectors = [
+        {"c": c, "a": a, "b": b, "x": x, "y": y}
+        for c in (True, False)
+        for a in values
+        for b in values
+        for x in (0.5, -2.0)
+        for y in (1.0, 3.0)
+    ]
+    run_cosim(sim, result, vectors=vectors)
+
+
+@pytest.mark.parametrize("sim", SIMULATORS)
+def test_cosim_one_landing_serving_two_arms(sim: str) -> None:
+    options = sharing_options(fma=False)
+    options = dataclasses.replace(
+        options, operator=dataclasses.replace(options.operator, fcmp=lean.fcmp(instances=2)), ifconv_max_ops=0
+    )
+    result = holoso.synthesize(_complement_returned_early_twice, options, name="landed_for_two_arms")
+    vectors = [
+        {"c": c, "d": d, "a": a, "b": 1.0, "x": x, "y": 2.0}
+        for c in (True, False)
+        for d in (True, False)
+        for a in (0.5, 1.0, 1.5)
+        for x in (1.0, 3.0)
+    ]
+    run_cosim(sim, result, vectors=vectors)
+
+
+@pytest.mark.parametrize("sim", SIMULATORS)
+def test_cosim_a_flag_landing_in_both_carried_registers(sim: str) -> None:
+    options = dataclasses.replace(sharing_options(fma=False), ifconv_max_ops=0)
+    result = holoso.synthesize(_flag_and_complement_carried, options, name="landed_carried")
+    run_cosim(sim, result, vectors=[{"n": n, "a": a, "b": 2.5} for n in (0, 1, 3) for a in (1.0, 2.0, 4.0)])
+
+
 @pytest.mark.parametrize(
     "config",
     [config for config in COMPARATOR_OPTIONS_CASES if config.label != "staged"],
@@ -588,13 +683,15 @@ def test_cosim_threaded_arm_div0_errpc(sim: str, config: OptionsCase) -> None:
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_mirrored_comparisons_swap_orientation(sim: str, config: OptionsCase) -> None:
     # RTL twin of test_schedule.test_commutative_comparator_swap_permutes_output_taps: mirrored comparisons over one
-    # operand pair make the port assignment orient one comparator firing swapped (its lt tap moving to gt), so the
-    # emitted module must still produce both relations bit-exactly through the permuted lane. The default row checks
-    # the port permutation and fcmp_s1 the delayed comparator taps; full staging adds no new mapping here.
-    def kernel(a: float, b: float) -> tuple[float, ...]:
-        below = a < b
-        above = b < a
-        return float(below), float(above)
+    # operand pair in two blocks make the port assignment orient one comparator firing swapped (its lt tap moving to
+    # gt), so the emitted module must still produce both relations bit-exactly through the permuted lane. The default
+    # row checks the port permutation and fcmp_s1 the delayed comparator taps; full staging adds no new mapping here.
+    def kernel(a: float, b: float, c: float) -> float:
+        if a < b:
+            y = a / c
+        else:
+            y = c
+        return y + float(b < a)
 
     fmt = FloatFormat(6, 18)
     run_cosim(sim, holoso.synthesize(kernel, config.make_options(fmt), name=f"mirrored_cmp_{config.label}"))
@@ -603,9 +700,10 @@ def test_cosim_mirrored_comparisons_swap_orientation(sim: str, config: OptionsCa
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_two_multiplier_instances_co_issue(sim: str) -> None:
     # Two co-issued products realize the second multiplier; two firings driven into one instance would leave one of
-    # them with the other's product, which the lockstep comparison against the model catches.
-    def kernel(a: float, b: float, c: float, d: float) -> float:
-        return a * b + c * d
+    # them with the other's product, which the lockstep comparison against the model catches. The products leave on
+    # ports of their own, so results swapped between the instances diverge too.
+    def kernel(a: float, b: float, c: float, d: float) -> tuple[float, float]:
+        return a * b, c * d
 
     fmt = FloatFormat(6, 18)
     options = default_options(fmt)
@@ -700,11 +798,22 @@ def test_cosim_two_cordic_instances_with_contending_windows(sim: str) -> None:
 
     fmt = FloatFormat(6, 18)
     options = default_options(fmt)
-    assert options.operator.fcordic is not None
     operators = dataclasses.replace(options.operator, fcordic=lean.fcordic(instances=2), fmul=lean.fmul(instances=2))
     options = dataclasses.replace(options, operator=operators)
     lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "sincos_pair")
-    assert {inst.name for inst in lir.instances} >= {"fcordic_0", "fcordic_1"}
+    busy = {
+        (op.inst.name, op.issue_cycle, op.issue_cycle + op.initiation_interval)
+        for block in lir.blocks
+        for op in block.ops
+        if op.inst.operator.name == "fcordic"
+    }
+    assert any(
+        begin < other_end and other_begin < end
+        for name, begin, end in busy
+        if name == "fcordic_0"
+        for other, other_begin, other_end in busy
+        if other == "fcordic_1"
+    ), "the premise: both instances are busy at once"
     run_cosim(sim, holoso.synthesize(kernel, options, name="sincos_pair"))
 
 
@@ -815,12 +924,11 @@ def test_cosim_select_reads_state_live_in_before_early_install(sim: str, config:
     run_cosim(sim, holoso.synthesize(SelectHold().step, config.make_options(fmt), name=f"select_hold_{config.label}"))
 
 
-@pytest.mark.parametrize("config", PIPELINE_OPTIONS_CASES, ids=lambda config: config.label)
 @pytest.mark.parametrize("sim", SIMULATORS)
-def test_cosim_input_latch_installs_on_the_ret_blocks_first_cycle(sim: str, config: OptionsCase) -> None:
-    fmt = FloatFormat(6, 18)
+def test_cosim_input_latch_installs_on_the_ret_blocks_first_cycle(sim: str) -> None:
+    # The kernel's one select is inline, so every operator configuration renders this same machine.
     kernel = InputLatchSelect().__call__
-    run_cosim(sim, holoso.synthesize(kernel, config.make_options(fmt), name=f"input_latch_select_{config.label}"))
+    run_cosim(sim, holoso.synthesize(kernel, default_options(FloatFormat(6, 18)), name="input_latch_select"))
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OPTIONS_CASES, ids=lambda config: config.label)
@@ -929,15 +1037,6 @@ def test_cosim_two_atan2_share_ii_instance(sim: str) -> None:
 
 
 @pytest.mark.parametrize("sim", SIMULATORS)
-def test_cosim_atan2_hypot_fused(sim: str) -> None:
-    # hypot and atan2 over one operand pair fuse into a single CORDIC firing (theta + magnitude).
-    def kernel(y: float, x: float) -> tuple[float, float]:
-        return math.hypot(y, x), math.atan2(y, x)
-
-    run_cosim(sim, holoso.synthesize(kernel, default_options(FloatFormat(8, 24)), name="cs_atan2_hypot"))
-
-
-@pytest.mark.parametrize("sim", SIMULATORS)
 def test_cosim_root_and_lone_hypot(sim: str) -> None:
     # The native root inside a real design, and the lone hypot's expansion around it -- two exponent extractions,
     # an integer max, three exact scalings and a sum of squares. ZKF's own suite proves the blocks; this proves
@@ -1020,7 +1119,10 @@ def test_cosim_tan_pole_latches_no_error(sim: str) -> None:
         {"x": -pole},
         {"x": 0.5},
     ]
-    run_cosim(sim, holoso.synthesize(kernel, default_options(fmt), name="cs_tan_pole"), vectors=vectors)
+    result = holoso.synthesize(kernel, default_options(fmt), name="cs_tan_pole")
+    model = result.numerical_model.elaborate()
+    assert [float(model.run(x)[0]) for x in (pole, -pole)] == [math.inf, -math.inf], "the premise: the guard is taken"
+    run_cosim(sim, result, vectors=vectors)
 
 
 @pytest.mark.parametrize("sim", SIMULATORS)
@@ -1127,6 +1229,7 @@ def test_cosim_primitives_issued_together_take_an_instance_each_specialized_to_i
     rendered = [rendered_instance(result, f"{operator}_{index}") for index in range(2)]
     assert len({instance.module for instance in rendered}) == 2
     assert all(any(spec.holds(instance.ports) for instance in rendered) for spec in specializations)
+    assert all(any(spec.holds(instance.ports) for spec in specializations) for instance in rendered)
     run_cosim(sim, result)
 
 
@@ -1243,14 +1346,6 @@ def test_cosim_a_kernel_renders_no_operator_it_does_not_instantiate(sim: str) ->
     run_cosim(sim, result)
 
 
-@pytest.mark.parametrize("sim", SIMULATORS)
-def test_cosim_the_microcode_rom_attributes_reach_its_read_register(sim: str) -> None:
-    options = dataclasses.replace(_lean_options(), ucode_rom_attrs={"rom_style": "block"})
-    result = holoso.synthesize(_twin, options, name="ucode_rom_attrs")
-    assert re.search(r'^\(\* rom_style = "block" \*\)\nreg \[UCW-1:0\] ucode_q;', result.verilog_output.verilog, re.M)
-    run_cosim(sim, result)
-
-
 def _exp2(x: float) -> float:
     return math.exp2(x)
 
@@ -1259,9 +1354,8 @@ def _exp2(x: float) -> float:
 def test_cosim_an_exp2_carries_its_table_attributes_on_its_block(sim: str) -> None:
     attributes = {"rom_style": "distributed"}
     options = _lean_options(fexp2=lean.fexp2(rom_attrs=attributes))
-    name = "exp2_rom_attrs"
-    lir = build_lir(lower_to_mir(lower(_exp2, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), name)
-    (instance,) = [instance for instance in lir.instances if instance.operator.name == "fexp2"]
-    block = lir.instances[instance]
-    assert isinstance(block, zkf.Exp2) and block.rom_attrs == attributes
-    run_cosim(sim, holoso.synthesize(_exp2, options, name=name))
+    result = holoso.synthesize(_exp2, options, name="exp2_rom_attrs")
+    plain = holoso.synthesize(_exp2, _lean_options(), name="exp2_plain")
+    assert '(* rom_style = "distributed" *)' in result.verilog_output.verilog
+    assert "rom_style" not in plain.verilog_output.verilog
+    run_cosim(sim, result)

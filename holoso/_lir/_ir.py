@@ -352,11 +352,11 @@ class PooledScheduledOp:
     drive: Drive
     instance: int
     operands: list[WideOperand | BoolOperand]
-    taps: dict[PooledPrimitive, PortWrite]
+    taps: list[tuple[PooledPrimitive, PortWrite]]
     """
-    Each primitive the firing answers and the write its result lands by. Untapped output ports have none -- the module
-    output is left unconnected. The ports and the destinations are pairwise distinct: members of one firing land
-    simultaneously, so the allocator always gives them distinct registers.
+    Each landing of the firing: the primitive it answers and the write its result lands by. An untapped output port has
+    none -- the module output is left unconnected. The destinations are pairwise distinct: every landing of one firing
+    is simultaneous, so the allocator always gives them distinct registers.
     """
     issue_cycle: int
 
@@ -374,19 +374,18 @@ class PooledScheduledOp:
 
     @property
     def writes(self) -> list[PortWrite]:
-        return list(self.taps.values())
+        return [write for _, write in self.taps]
 
     def __post_init__(self) -> None:
         assert self.taps, "a firing with no tapped output cannot exist (an unused operation has no MIR node)"
-        assert all(primitive.drive == self.drive for primitive in self.taps)
+        primitives = {primitive for primitive, _ in self.taps}
+        assert all(primitive.drive == self.drive for primitive in primitives)
         # The firing resolves its operands once, a pooled constant's sign by the declaration, so its primitives agree.
-        assert len({primitive.unconditioned_operands for primitive in self.taps}) == 1
-        for primitive, write in self.taps.items():
+        assert len({primitive.unconditioned_operands for primitive in primitives}) == 1
+        for primitive, write in self.taps:
             _check_ports(primitive, self.operands, write)
-        assert len({primitive.output_name for primitive in self.taps}) == len(
-            self.taps
-        ), "output ports must be distinct"
-        assert len({write.dst for write in self.writes}) == len(self.taps), "write destinations must be distinct"
+        assert len({primitive.output_name for primitive in primitives}) == len(primitives)
+        assert len({write.dst for write in self.writes}) == len(self.writes), "write destinations must be distinct"
 
     @property
     def commit_cycle(self) -> int:
@@ -638,26 +637,27 @@ class Lir:
         """
         Whoever chose the instance's block, the firing must run on it as scheduled: at its drive's timing wherever the
         block has a single one (a block that kept an immediate its timing depends on answers one per value of it, which
-        the compiler never consults), reading operand ports and writing output ports the block has.
+        the compiler never consults), writing output ports the block has.
         """
         drive, block = op.drive, self.instances[op.inst]
         members = block.signature.members
         if isinstance(block.timing, zkf.Timing):
             assert block.timing == drive.timing, op.inst.name
-        assert all(name in members for name in drive.operand_ports), op.inst.name
-        assert all(primitive.output_name in members for primitive in op.taps), op.inst.name
+        assert all(primitive.output_name in members for primitive, _ in op.taps), op.inst.name
 
     @staticmethod
-    def _check_instance_block(inst: OperatorInstance, block: zkf.Block, switched: set[str]) -> None:
+    def _check_instance_block(inst: OperatorInstance, block: zkf.Block, switched: set[str], read: set[str]) -> None:
         """
         An instance's block keeps exactly the immediates its firings drive to different values (`switched`): one kept
-        beside firings that agree on it is fabric nothing switches. Every port it keeps, each error port among them, is
-        as the unspecialized block has it, since the microcode encodes a kept immediate by that shape and the emitter
-        wires every error port. That a block which dropped an immediate was built for the value its firings agree on is
-        the numerical model's to see.
+        beside firings that agree on it is fabric nothing switches. It keeps exactly the operand ports its firings read
+        (`read`), so no operand is tied off. Every port it keeps, each error port among them, is as the unspecialized
+        block has it, since the microcode encodes a kept immediate by that shape and the emitter wires every error port.
+        That a block which dropped an immediate was built for the value its firings agree on is the numerical model's to
+        see.
         """
         members, unspecialized = block.signature.members, inst.operator.block.signature.members
         assert {name for name in inst.operator.immediate_ports if name in members} == switched, inst.name
+        assert {name for name in inst.operator.operand_ports if name in members} == read, inst.name
         assert all(port in members for port in inst.operator.error_ports), inst.name
         for name, member in members.items():
             assert name in unspecialized, inst.name
@@ -676,15 +676,17 @@ class Lir:
         base = self.block_base
         ops = [op for block in self.blocks for op in block.ops]
         driven: dict[OperatorInstance, dict[str, set[int]]] = {}
+        read: dict[OperatorInstance, set[str]] = {}
         for op in ops:
             for port, value in op.drive.immediates:
                 driven.setdefault(op.inst, {}).setdefault(port, set()).add(value)
+            read.setdefault(op.inst, set()).update(op.drive.operand_ports)
         assert {op.inst for op in ops} == set(self.instances), "every instance runs some firing, and only instances do"
         for op in ops:
             self._check_runs_on_its_block(op)
         for inst, rendered in self.instances.items():
             switched = {port for port, values in driven.get(inst, {}).items() if len(values) > 1}
-            self._check_instance_block(inst, rendered, switched)
+            self._check_instance_block(inst, rendered, switched, read[inst])
         assert all(arm in base for block in self.blocks for arm in successor_blocks(block.terminator))
         assert self.exit_pcs and min(self.exit_pcs) >= 1, "PC 0 is the accept dwell"
         assert all(base[arm] >= 1 for block in self.blocks for arm in successor_blocks(block.terminator))

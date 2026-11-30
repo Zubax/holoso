@@ -8,8 +8,8 @@ All events that create a second handle move the state forward:
 - binding the same allocation to another name (aliasing, multi-target assignment, caller-argument to
   callee-parameter at inlining, unpacking targets receiving aggregates);
 - aggregate-valued reads: an index, slice, iteration item, or unpacked element that IS an aggregate marks
-  parent and extracted allocation shared -- except the syntactic prefix of a store-target path (`C[i][j] = s`
-  does not share by reading `C[i]` on the way to the store);
+  parent and extracted allocation shared -- except the syntactic prefix of a store-target or read path
+  (`C[i][j] = s` and `C[i][j]` do not share by reading `C[i]` on the way, which no handle ever holds);
 - embedding: an aggregate flowing into a literal shares its descendants with the result; sequence slices
   COPY the top level (a fresh allocation) and share extracted aggregate descendants;
 - derivation: a tensor derived from an existing one (a tensor slice, `.T`, `ravel`, `reshape`, a

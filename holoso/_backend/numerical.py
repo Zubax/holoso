@@ -259,7 +259,7 @@ class NumericalSimulator(_Kernel):
                 # On the block the instance renders, so a specialization that departs from the operator's block in what
                 # it computes departs from the MIR interpreter, which evaluates the operator's.
                 block = self._lir.instances[op.inst]
-                results = [(write, primitive.evaluate(*operands, block=block)) for primitive, write in op.taps.items()]
+                results = [(write, primitive.evaluate(*operands, block=block)) for primitive, write in op.taps]
             else:
                 results = [(op.write, op.primitive.evaluate(*operands))]
             # every result of this firing lands at the one bank-independent cycle

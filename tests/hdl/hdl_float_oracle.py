@@ -41,17 +41,6 @@ SGNOP_OPS: tuple[int, ...] = (0, 1, 2, 3)
 """The sign-conditioning codes of `holoso_fsgnop`: bit 0 negates, bit 1 takes the magnitude first."""
 
 
-def apply_sgnop(bits: int, op: int, wfull: int = 32) -> int:
-    """Mirror of holoso_fsgnop: s_out = (s_in & ~op[1]) ^ op[0]; body preserved."""
-    sign_mask = 1 << (wfull - 1)
-    body_mask = sign_mask - 1
-    op_abs = (op >> 1) & 1
-    op_neg = op & 1
-    s_in = (bits >> (wfull - 1)) & 1
-    s_out = (s_in & (1 - op_abs)) ^ op_neg
-    return (s_out << (wfull - 1)) | (bits & body_mask)
-
-
 F32_SIGN_MASK = 0x80000000
 F32_EXP_MASK = 0x7F800000
 F32_FRAC_MASK = 0x007FFFFF

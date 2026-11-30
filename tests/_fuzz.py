@@ -1291,11 +1291,11 @@ def _has_fused_relation_pair(lir: Lir) -> bool:
     """
     Whether the LIR contains one comparator firing with multiple tapped order-flag outputs. The relation-pair directed
     kernel emits `a < b` and `a == b` over the same ordered pair; if scheduler firing fusion regresses to two
-    independent comparator firings, each `fcmp` scheduled op will have only one write and this witness fails.
+    independent comparator firings, each `fcmp` scheduled op will tap only one port and this witness fails.
     """
     for block in lir.blocks:
         for op in block.ops:
-            if op.inst.operator.name == "fcmp" and len(op.writes) > 1:
+            if op.inst.operator.name == "fcmp" and len({primitive for primitive, _ in op.taps}) > 1:
                 return True
     return False
 

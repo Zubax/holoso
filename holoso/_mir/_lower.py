@@ -144,6 +144,7 @@ from .._type import (
 )
 from ._ir import Mir, MirBuilder, MirOperation
 from ._mirrored_comparisons import plan_mirrored_comparisons
+from ._polarity import settle_polarity
 from ._hypot import count as hypot_count, expand_unfused, plan_magnitude_fusions
 from ._options import MirOptions
 from ._fma import expand_fmas
@@ -509,8 +510,8 @@ class _BoolLowerer(_FamilyLowerer):
             case Operation(operator=FloatComparison() | IntComparison() as semantic, operands=operands):
                 # A relation is one order flag with an optional inversion (both orderings are total and the flags
                 # one-hot), so the relations over one operand pair tap the firing that orders it, beside a min, a max
-                # or a difference of the pair. A comparison reading a sort's or a difference's operands the other
-                # way round takes their order and asks for the mirrored relation.
+                # or a difference of the pair, or an earlier comparison of it. A comparison reading its host's
+                # operands the other way round takes their order and asks for the mirrored relation.
                 relation, host = semantic.relation, self._mirrored_comparisons.get(old_id)
                 if host is not None:
                     host_node = self._hir.nodes[host]
@@ -620,4 +621,4 @@ def lower(hir: Hir, options: MirOptions) -> Mir:
         len(hir.blocks),
     )
     refuse(hir)
-    return _LoweringContext(hir, ops).run()
+    return settle_polarity(_LoweringContext(hir, ops).run())

@@ -186,7 +186,7 @@ def _root_only(x: float) -> float:
 
 def _root_only_kernel() -> Callable[..., object]:
     # Off-catalogue: every bundled kernel that takes a root also divides, so nothing else builds the divider for
-    # the root alone -- the build whose digit selection a resource-sharing synthesizer folds unless told to keep it.
+    # the root alone.
     return _root_only
 
 

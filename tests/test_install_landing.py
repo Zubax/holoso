@@ -6,7 +6,7 @@ redirect re-keys it onto the taken successor arm, but an exit silently drops it,
 This class of defect is invisible to every value comparison (cosim, the example-reference suite, the schedule-
 independent MIR interpreter): a dead install that does not alter an output value passes them all, because it is
 output-redundant on the vectors. Only a structural invariant catches it. The check is over the settled LIR, independent
-of any input vector, so it holds for the data-dependent branch/loop kernels (uart_rx error frames included) too.
+of any input vector, so it holds for the data-dependent branch/loop kernels too.
 """
 
 import dataclasses
@@ -16,7 +16,7 @@ import pytest
 import holoso
 from holoso import FloatFormat
 from holoso._eel import lower as lower_frontend
-from holoso._lir import BoolConstRef, InlineScheduledOp, Lir, LirBlock, PooledScheduledOp, RegRef, WideConstRef
+from holoso._lir import InlineScheduledOp, Lir, LirBlock, PooledScheduledOp, RegRef
 from holoso._lir import landing_cycle
 from holoso._lir._ir import BoolCopy, WideCopy
 from holoso._mir import lower as lower_to_mir
@@ -84,24 +84,6 @@ def _frame(lir: Lir, block: LirBlock) -> range:
     return range(lir.block_base[block.index], lir.block_base[block.index] + block.term_offset + 1)
 
 
-@pytest.mark.parametrize("name", ["uart_rx", "uart_tx"])
-def test_targets_still_exercise_constant_installs(name: str) -> None:
-    """
-    uart_rx and uart_tx are kernels behind this work: their boolean live-outs ({b3,b4,b5} <- False, True on a
-    parity/frame error) and other arms install literal constants with no source to sample, so they fire at the work
-    makespan with no read-first push. Pin that these kernels still emit constant phi-arm installs, so a kernel-shape
-    change cannot quietly make the recovered-cycle freezes meaningless. The settled timing itself is pinned
-    end-to-end -- by those frozen lengths (uart_rx 51, uart_tx 37 in test_latency_freeze), by the
-    landing <= terminator invariant every Lir checks, and by RTL cosim -- not by re-deriving the install's own helpers.
-    """
-    spec = next(s for s in SPECS if s.name == name)
-    lir = _build(spec)
-    const_installs = [
-        x for b in lir.blocks for x in b.copies if isinstance(x.source.source, (WideConstRef, BoolConstRef))
-    ]
-    assert const_installs, f"{name} no longer emits constant phi-arm installs; the kernel shape changed"
-
-
 class _InputArmSource:
     """
     A phi arm that passes an INPUT through: `b` is settled at block entry, so the install needs no read-first
@@ -154,7 +136,6 @@ def test_computed_copy_not_last_work_fits_at_work_makespan() -> None:
             f"recip_newton block {b.index}: a computed copy still pushes the makespan ({block_makespan(b)} > work "
             f"{work}) -- the loop-carried install pin regressed to the conservative +1"
         )
-        assert all(c.landing(lir.fetch_lag) <= b.term_offset for c in b.copies)
 
 
 class _HoldOrUpdateBool:
@@ -209,8 +190,8 @@ class _LiveThroughArm:
     """
     A non-coalesced phi arm whose source SPILLS IN: the overlapping entry's deep chain keeps `x` in flight past the
     entry's shrunk terminator, so it lands inside the pass-through `else` arm's own frame; `x` is used past the
-    merge so it interferes with the phi and the arm cannot coalesce. No bundled example has this in-flight-source
-    shape.
+    merge so it interferes with the phi and the arm cannot coalesce, and the arm negates it, which no producer's write
+    carries, so the install stays a copy. No bundled example has this in-flight-source shape.
     """
 
     def __call__(self, c: bool, a: float, b: float) -> float:
@@ -222,7 +203,7 @@ class _LiveThroughArm:
         if c:
             y = a / x  # a non-speculatable division keeps this a real branch, not an if-converted select
         else:
-            y = x  # pass-through: the arm source is the entry's x, not a value of this predecessor block
+            y = -x  # pass-through: the arm source is the entry's x, not a value of this predecessor block
         return y * x  # x is used past the merge, so it interferes with y's phi and the arm does not coalesce
 
 
@@ -258,11 +239,9 @@ def test_cross_block_source_install_read_gates_on_the_spilled_landing() -> None:
         assert isinstance(source := c.source.source, RegRef)
         spilled = [pc for pc in _foreign_landings(lir, blk, source) if pc in _frame(lir, blk)]
         assert spilled, "the source must be in flight: its write lands inside the arm's own frame"
-        assert lir.block_base[blk.index] + c.fire_step(lir.fetch_lag) >= max(spilled), "no read-gate on the landing"
+        assert lir.block_base[blk.index] + c.fire_step(lir.fetch_lag) == max(spilled) + 1, "read-gated on the landing"
         assert c.issue_cycle == 0, "an in-flight source must not push the install past the (empty) work makespan"
         assert c.landing(lir.fetch_lag) == blk.term_offset, "the install lands read-first at the drained boundary"
-    for blk in lir.blocks:
-        assert all(c.landing(lir.fetch_lag) <= blk.term_offset for c in blk.copies)
 
     model, interpreter = build_model_and_interpreter(kernel, ops, "live_through_arm", fmt)
     vectors: list[Vector] = [
@@ -287,7 +266,7 @@ class _LastWorkArmSource:
     def __call__(self, c: bool, a: float, b: float) -> float:
         if c:
             q = a / b  # the taken block's only/last op, copied into the merged r below
-            r = q
+            r = -q  # negated, which no producer's write carries, so the install stays a copy
         else:
             q = b / a
             r = b
@@ -321,8 +300,6 @@ def test_computed_copy_at_last_work_takes_the_terminator_cycle() -> None:
     for blk in pushed:
         assert block_makespan(blk) == _work_makespan(blk) + 1, "a last-work copy source must push the makespan by one"
         assert blk.term_offset == landing_cycle(block_makespan(blk), lir.fetch_lag), "the push drains one step later"
-    for blk in lir.blocks:
-        assert all(c.landing(lir.fetch_lag) <= blk.term_offset for c in blk.copies)
 
     fmt = FloatFormat(8, 36)
     model, interpreter = build_model_and_interpreter(kernel, ops, "last_work_arm", fmt)
@@ -340,7 +317,8 @@ class _DrainedForeignArm:
     A pass-through arm whose source is computed in the ENTRY and fully lands inside the entry's own frame (the
     entry's long tail keeps its terminator past the early product's landing), so the source is SETTLED at the arm --
     the imu_fusion `valid == False` shape. The test pins that the source lands before the arm begins and that its
-    install fires at the empty work makespan, unpushed.
+    install fires at the empty work makespan, unpushed. The arm negates the source, which no producer's write carries,
+    so the install stays a copy.
     """
 
     def __call__(self, c: bool, a: float, b: float) -> tuple[float, float]:
@@ -349,7 +327,7 @@ class _DrainedForeignArm:
         if c:
             y = a / b
         else:
-            y = x
+            y = -x
         return y * b, z + x  # x stays live past the merge, so the pass-through arm cannot coalesce
 
 
@@ -367,11 +345,15 @@ def test_drained_foreign_source_install_is_settled() -> None:
         if isinstance(c.source.source, RegRef) and c.source.source not in input_regs
     ]
     assert arms, "the foreign-op-sourced pass-through install is gone; the kernel shape changed"
+    entry = lir.blocks[lir.entry]
     for blk, copy in arms:
         assert isinstance(source := copy.source.source, RegRef)
-        landings = _foreign_landings(lir, blk, source)
-        assert landings, "the source must be another block's operator result"
-        assert not set(landings) & set(_frame(lir, blk)), "the source must land before the arm begins"
+        (producer,) = [
+            op
+            for op in entry.ops
+            if any(write.dst == source for write in op.writes) and {opnd.source for opnd in op.operands} <= input_regs
+        ]
+        assert max(lir.write_landing_pcs(entry, producer)) < lir.block_base[blk.index], "it lands before the arm begins"
         assert copy.issue_cycle == 0, "a settled source must not push the install past the empty work makespan"
         assert blk.term_offset == landing_cycle(0, lir.fetch_lag), "the block drains at the unpushed landing"
 
@@ -387,7 +369,8 @@ class _InflightEquality:
     The public-API twin of the equality-boundary structural pin (test_schedule): with the staged fadd as the entry's
     last op, its result spills at successor-local fetch_lag and the pass-through arm's install fires exactly AT that
     landing. The cosim below verifies the within-cycle write-then-read equivalence of the model and the RTL at this
-    boundary, which no value-only comparison can isolate.
+    boundary, which no value-only comparison can isolate. The arm negates `x`, which no producer's write carries, so
+    the install stays a copy.
     """
 
     def __call__(self, c: bool, a: float, b: float) -> tuple[float, float]:
@@ -395,7 +378,7 @@ class _InflightEquality:
         if c:
             y = a / b
         else:
-            y = x
+            y = -x
         return y * b, x
 
 

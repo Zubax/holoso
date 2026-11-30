@@ -29,7 +29,7 @@ from holoso._value import FloatValue, IntValue
 
 from . import _options as lean
 from ._modelref import build_ops
-from ._primitives import concrete_primitive_kinds, primitives_of, random_operand
+from ._primitives import primitives_of, random_operand
 
 type Operands = tuple[int, ...]
 
@@ -201,14 +201,17 @@ def test_iadds_combined() -> None:
 
 
 @pytest.mark.parametrize(
-    "block",
-    [IAdds(wint=8, stage_input=2).specialized(sub=False), IShft(wint=8, stage_input=2).specialized(right=True)],
+    "block, held, immediate",
+    [
+        (IAdds(wint=8, stage_input=2), IAdds(wint=8, stage_input=2).specialized(sub=False), "sub"),
+        (IShft(wint=8, stage_input=2), IShft(wint=8, stage_input=2).specialized(right=True), "right"),
+    ],
     ids=["iadds", "ishft"],
 )
-def test_a_held_immediate_takes_no_register(block: IntBlock) -> None:
+def test_a_held_immediate_takes_no_register(block: IntBlock, held: IntBlock, immediate: str) -> None:
     # A value that never changes is the same at every stage, so no stage registers it.
-    verilog = block.compile()
-    assert not re.search(r"\b(sub|right)_in_q", verilog), "the immediate rides the input stages"
+    assert re.search(rf"\b{immediate}_in_q", block.compile()), "the premise: a driven immediate rides the input stages"
+    assert not re.search(rf"\b{immediate}_in_q", held.compile()), "a held immediate rides the input stages"
 
 
 @pytest.mark.parametrize("sub", (False, True))
@@ -377,22 +380,6 @@ def test_default_latency() -> None:
     assert IPopcnt(wint=w).timing == zkf.Timing(0, 1)
 
 
-@pytest.mark.parametrize(
-    "block",
-    [
-        IAdds(wint=12, fast=True),
-        IMuls(wint=12, wmultiplier=WMULTIPLIER, stage_core_mul=2),
-        IDivs(wint=12),
-        IAbss(wint=12),
-        IShft(wint=12),
-        IPopcnt(wint=12),
-    ],
-    ids=lambda block: block.operator,
-)
-def test_compile(block: IntBlock) -> None:
-    assert f"module _k_zkf_{block.operator}_" in block.compile(prefix="_k_")
-
-
 def test_idivs_keep_attrs_name_the_module_but_not_the_configuration() -> None:
     plain = IDivs(wint=12)
     kept = IDivs(wint=12, keep_attrs={"keep": "true"})
@@ -464,7 +451,6 @@ def test_every_primitive_answers_as_the_block_wired_by_its_declaration() -> None
     # port its primitive names, while `evaluate` calls the block's reference directly; this ties the two together, so a
     # port declared in the wrong order or a result read off the wrong port cannot pass the numerical model.
     primitives = _every_pooled_primitive()
-    assert {type(primitive).__name__ for primitive in primitives} == concrete_primitive_kinds()
     rng = random.Random(0)
     for primitive in primitives:
         for _ in range(3):

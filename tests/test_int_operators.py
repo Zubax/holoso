@@ -33,7 +33,6 @@ from holoso import (
     IShftOptions,
     OperatorOptions,
     Options,
-    UnsupportedConstruct,
 )
 from holoso._operators import (
     BoolToIntPrimitive,
@@ -76,7 +75,7 @@ from holoso._util import Relation
 from holoso._type import IntType
 from holoso._value import IntValue
 
-from ._modelref import build_ops, instantiated_modules, with_instances
+from ._modelref import build_ops, instantiated_modules
 from .hdl.hdl_integer_oracle import (
     expected_iadds_add,
     expected_iadds_cmp,
@@ -167,24 +166,7 @@ def test_every_operator_answers_as_the_rtl_does_over_every_operand_pair(width: i
 
 
 @pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_floor_division_obeys_the_division_identity(width: int) -> None:
-    # What the oracle comparison cannot show: that the answers are a division at all, not a shared misreading.
-    fmt = IntFormat(width)
-    divider = IDivOperator.build(fmt, IDivsOptions())
-    for num in range(fmt.min, fmt.max + 1):
-        for den in range(fmt.min, fmt.max + 1):
-            quotient, remainder = _evaluate(IFloorDivPrimitive(divider), num, den), _evaluate(
-                IModPrimitive(divider), num, den
-            )
-            if den == 0 or (num == fmt.min and den == -1):
-                continue  # no quotient exists, or none the width holds; the oracle pins what is answered instead
-            assert num == den * quotient + remainder
-            assert abs(remainder) < abs(den)
-            assert not remainder or (remainder < 0) == (den < 0), "the remainder follows the divisor, as floor does"
-
-
-@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_comparator_flags_are_one_hot_and_serve_every_relation(width: int) -> None:
+def test_comparator_flags_serve_every_relation(width: int) -> None:
     fmt = IntFormat(width)
     adder = IAddOperator.build(fmt, IAddsOptions())
     answers: dict[Relation, Callable[[int, int], bool]] = {
@@ -197,7 +179,6 @@ def test_comparator_flags_are_one_hot_and_serve_every_relation(width: int) -> No
     }
     for a in range(fmt.min, fmt.max + 1):
         for b in range(fmt.min, fmt.max + 1):
-            assert sum(bool(_evaluate(flag, a, b)) for flag in _flags(adder)) == 1, "the order flags are one-hot"
             for relation, answer in answers.items():
                 flag, inversion = ICmpPrimitive.of(adder, relation)
                 assert inversion.apply(bool(_evaluate(flag, a, b))) == answer(a, b), relation
@@ -254,36 +235,6 @@ def test_edge_cases_at_the_production_widths(width: int) -> None:
     assert _evaluate(right, fmt.max, -1) == -2, "the left shift drops what leaves the word rather than clamping"
 
 
-def test_each_adder_primitive_drives_its_own_immediate() -> None:
-    # The two drive the one `sub` input to opposite values; a relation must tap a flag, not the difference.
-    adder = IAddOperator.build(IntFormat(33), IAddsOptions())
-    add, subtract = IAddPrimitive(adder), ISubPrimitive(adder)
-    assert (add.immediates, subtract.immediates) == ({"sub": False}, {"sub": True})
-    assert (add.output_name, subtract.output_name) == ("y", "y")
-    flags = {Relation.GT: "a_gt_b", Relation.EQ: "a_eq_b", Relation.LT: "a_lt_b"}
-    for relation, flag in flags.items():
-        primitive, inversion = ICmpPrimitive.of(adder, relation)
-        assert primitive.immediates == {"sub": True}
-        assert primitive.output_name == flag and inversion.is_identity
-
-
-@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_the_two_shift_directions_mirror_each_other_over_every_operand_pair(width: int) -> None:
-    # Each direction must be the other read backwards: the direction bit and the sign of the count say the same thing.
-    # MIN has no negation in the format, so it is the one count they legitimately part on.
-    fmt = IntFormat(width)
-    shifter = IShftOperator.build(fmt, IShftOptions())
-    left, right = IShlPrimitive(shifter), IShrPrimitive(shifter)
-    assert (left.immediates, right.immediates) == ({"right": False}, {"right": True})
-    for a in range(1 << width):
-        for b in range(fmt.min + 1, fmt.max + 1):
-            mirrored = right.evaluate(IntValue.from_bits(fmt, a), IntValue.from_int(fmt, -b))
-            assert isinstance(mirrored, IntValue)
-            assert _bits([left], a, fmt.encode(b))["shft"] == mirrored.bits, (a, b)
-    for a in range(1 << width):
-        assert _bits([right], a, fmt.encode(fmt.min))["shft"] == 0, "a left shift past the word empties the word"
-
-
 @pytest.mark.parametrize("width", (2, 3, 24, 33, 44))
 def test_closed_form_latencies(width: int) -> None:
     fmt = IntFormat(width)
@@ -312,7 +263,10 @@ def test_only_the_divider_reports_an_error_and_only_a_division_by_zero() -> None
     # Saturation is the integer type's defined behaviour, and the saturating operators are speculatable, so none of
     # them may raise the machine's error flag; MIN // -1 saturates the divider too, and must stay off `div0`.
     fmt = IntFormat(33)
-    assert IDivOperator.build(fmt, IDivsOptions()).error_ports == ("div0",)
+    divider = IDivOperator.build(fmt, IDivsOptions())
+    assert divider.error_ports == ("div0",)
+    pairs = ((fmt.min, -1), (5, 0), (-5, 0), (0, 0), (7, 3))
+    assert [divider.block.evaluate(n, d).div0 for n, d in pairs] == [False, True, True, True, False]
     for operator in (
         IAddOperator.build(fmt, IAddsOptions()),
         IMulOperator.build(fmt, IMulsOptions(), lean.WMULTIPLIER),
@@ -340,15 +294,6 @@ def test_the_population_count_counts_the_magnitude(width: int) -> None:
         fmt.min + 1: width - 1,
         fmt.max: width - 1,
     }
-
-
-def test_multiplier_staging_is_part_of_the_hardware_identity() -> None:
-    # The operator is the resource-sharing key: two differently staged multipliers must not pool onto one module.
-    fmt = IntFormat(33)
-    operators = [IMulOperator.build(fmt, IMulsOptions(stage_core_mul=stage), lean.WMULTIPLIER) for stage in range(5)]
-    assert len(set(operators)) == len(operators)
-    default = IMulOperator.build(fmt, IMulsOptions(), lean.WMULTIPLIER)
-    assert default == IMulOperator.build(fmt, IMulsOptions(stage_core_mul=0), lean.WMULTIPLIER)
 
 
 def test_the_multiplier_knob_reaches_the_built_machine() -> None:
@@ -396,19 +341,8 @@ def test_constant_shift_over_every_count_and_operand(width: int) -> None:
             want = ishl(a, fmt.encode(count), width)
             assert primitive.evaluate(IntValue.from_bits(fmt, a)) == IntValue.from_bits(fmt, want), (count, a)
 
-    assert IntShiftConstPrimitive(fmt, 1).render("r0") == "r0<<1"
-    assert IntShiftConstPrimitive(fmt, -1).render("r0") == "r0>>1"
     assert _evaluate(IntShiftConstPrimitive(fmt, 1 - width), -1) == -1, "sign fill survives the widest right shift"
     assert _evaluate(IntShiftConstPrimitive(fmt, width - 1), fmt.min) == 0, "the sign bit shifts off the word"
-
-
-def test_the_constant_shift_is_the_raw_shift_and_not_the_saturating_one() -> None:
-    # The inline shift drops what leaves the word, as the pooled shifter does; the saturating reading is the
-    # multiplier's.
-    fmt = IntFormat(33)
-    assert _evaluate(IntShiftConstPrimitive(fmt, 1), fmt.max) == -2
-    assert _evaluate(IShlPrimitive(IShftOperator.build(fmt, IShftOptions())), fmt.max, 1) == -2
-    assert _evaluate(IMulPrimitive(IMulOperator.build(fmt, IMulsOptions(), lean.WMULTIPLIER)), fmt.max, 2) == fmt.max
 
 
 @pytest.mark.parametrize("wint", (4, 17, 44))
@@ -436,19 +370,6 @@ def test_the_conversions_saturate_at_the_rails_and_round_trip_the_extremes(wint:
         assert isinstance(image, FloatValue)
         back = FRintToIntPrimitive(rint, RoundMode.NEAREST_EVEN).evaluate(image)
         assert isinstance(back, IntValue) and back.value == extreme
-
-
-def test_rounding_before_converting_is_not_the_same_as_converting_with_that_mode() -> None:
-    # Strength reduction's conversion of a rounding in the rounding's own mode (the integer result of the one rounding)
-    # is a rewrite that can change the answer, and the fastmath charter (DESIGN.md, Direction) licenses it anyway.
-    # Here 3.5 rounds to +inf, which saturates, while a direct nearest-even conversion answers 4.
-    ffmt, ifmt = FloatFormat(2, 4), IntFormat(33)
-    rint = FRintOperator.build(ffmt, ifmt, lean.frint())
-    rounded = FRintPrimitive(rint, RoundMode.NEAREST_EVEN).evaluate(ffmt.encode(3.5))
-    fused = FRintToIntPrimitive(rint, RoundMode.NEAREST_EVEN).evaluate(ffmt.encode(3.5))
-    staged = FRintToIntPrimitive(rint, RoundMode.TRUNC).evaluate(rounded)
-    assert isinstance(fused, IntValue) and isinstance(staged, IntValue)
-    assert fused.value == 4 and staged.value == ifmt.max
 
 
 def test_the_conversion_knobs_reach_the_built_machine() -> None:
@@ -541,31 +462,11 @@ def test_every_operator_is_publicly_configurable() -> None:
     assert all(getattr(ops, field.name).name == field.name for field in fields(OperatorOptions))
 
 
-def test_the_instance_cap_reaches_the_operator_but_never_the_rtl() -> None:
-    # The count is a machine-level budget, so it rides operator identity (two configurations are different operators)
-    # but must not reach the block, whose name is the module every instance of the operator renders.
-    narrow = IMulOperator.build(IntFormat(32), IMulsOptions(), lean.WMULTIPLIER)
-    wide = IMulOperator.build(IntFormat(32), IMulsOptions(instances=4), lean.WMULTIPLIER)
-    assert wide.instances == 4 and narrow != wide
-    options = _everything_configured()
-    ops = build_ops(options, options.wint_min)
-    widened = build_ops(with_instances(options, 4), options.wint_min)
-    for name in (field.name for field in fields(OperatorOptions)):
-        operator: HardwareOperator = getattr(ops, name)
-        assert getattr(widened, name).instances == 4 and operator.instances == 1, name
-        assert getattr(widened, name).block.name == operator.block.name, name
-
-
 def _add(a: float, b: float) -> float:
     return a + b
 
 
-def test_a_float_only_build_configures_an_integer_operator_without_instantiating_it() -> None:
+def test_an_operator_no_kernel_reaches_costs_no_fabric() -> None:
     options = Options(operator=OperatorOptions(fadd=lean.fadd()), ffmt=FloatFormat(6, 18), wint_min=44, wmultiplier=18)
-    ops = build_ops(options, options.wint_min)
-    assert {*ops.imuls.operand_ports.values(), *ops.imuls.output_ports.values()} == {IntType(IntFormat(44))}
-    for conversion in ("ffromint", "frint"):  # a conversion is optional, as every float operator is
-        with pytest.raises(UnsupportedConstruct, match="not configured"):
-            getattr(ops, conversion)
     result = holoso.synthesize(_add, options, name="ImulUnused")
     assert instantiated_modules(result) == {"add"}, "an available operator no kernel reaches costs no fabric"

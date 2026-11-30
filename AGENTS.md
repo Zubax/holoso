@@ -246,12 +246,21 @@ White-box tests remain valuable only where pure black-box tests are impractical.
 
 Whenever a defect is found (whether by a review agent or reported by a user), you MUST add a regression test that
 is verified to crash with the defect in place, and pass once the fix is implemented.
+This requirement does not apply whenever it contradicts other rules.
 
 Use your best judgement as to which features do not need test coverage. For example, the following should be avoided:
 - parameter validation in developer-only features;
 - HTML layout correctness;
 - white-box tests of implementation details rather than behaviors;
 - rejection of invalid inputs where an exception is raised.
+
+The following tests must not exist, and if one is found it must be removed on the spot:
+- tests of development-only features;
+- tests of tests;
+- tests of refusals;
+- feature-removal tests;
+- duplicate tests;
+- tests that always succeed.
 
 Never write tests for tests or test fixtures.
 

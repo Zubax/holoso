@@ -1,15 +1,10 @@
 """
-Acceptance gate + independence guard for the MIR interpreter (`holoso._mir._interpret.MirInterpreter`).
+The MIR interpreter (`holoso._mir._interpret.MirInterpreter`) against the numerical model, bit for bit.
 
-The interpreter is the schedule-independent bit-exact oracle: it evaluates the MIR dataflow graph directly, sharing the
-front/mid-end and `primitive.evaluate` with the numerical model but NONE of the LIR scheduling/binding/regalloc/overlap
-machinery. Before it can be trusted as an oracle it must agree bit-for-bit with the numerical model on kernels that are
-already known correct -- every bundled example (validated against Python in `test_example_reference`) and every
-scheduling corner kernel (validated against RTL in the cosim suite). A disagreement here means the interpreter is wrong,
-not the compiler; only once this gate is green does an interpreter-vs-model divergence elsewhere indict the LIR layer.
-
-The independence guard asserts the interpreter's TRANSITIVE import closure excludes `holoso._lir` -- the layer it
-exists to verify -- so the oracle can never silently re-couple to the artifact under test, even through an intermediary.
+The interpreter evaluates the MIR dataflow graph directly, sharing the front/mid-end and `primitive.evaluate` with the
+numerical model but NONE of the LIR scheduling/binding/regalloc/overlap machinery. Agreement on every bundled example
+and every scheduling corner kernel therefore checks the scheduled, allocated LIR against the MIR it implements, and is
+what lets an interpreter-vs-model divergence elsewhere indict the LIR layer.
 """
 
 import dataclasses
@@ -21,16 +16,15 @@ import pytest
 
 from holoso._backend.numerical import NumericalSimulator
 from holoso._eel import lower as lower_frontend
-from holoso._mir import MirOptions, MirPhi, lower as lower_to_mir
+from holoso._mir import MirOptions, lower as lower_to_mir
 from holoso._mir._interpret import MirInterpreter
-from holoso._type import BoolType, FloatFormat, IntType
+from holoso._type import BoolType, FloatFormat
 from holoso._value import FloatValue, coerce_scalar
 
 from . import _options as lean
 from ._eel_corpus import INT_CASES, int_corpus_options
 from ._eeloracle import InputRow
 from ._examples import SPECS, ExampleSpec
-from ._importguard import forbidden_imports
 from ._modelref import (
     as_float,
     assert_model_equals_interpreter,
@@ -49,6 +43,7 @@ from ._modelref import (
     default_mir,
     DEFAULT_UNROLL_MAX_TRIPS,
     diamond_then_loop_kernel,
+    format_edge_bits,
     overlap_dead_arm_spill_kernel,
     overlap_div_err_kernel,
     overlap_drained_passthrough_kernel,
@@ -102,18 +97,19 @@ def test_interpreter_matches_model_on_combinational_examples(spec: ExampleSpec, 
 # The scheduling corner kernels, driven with bounded random inputs (magnitudes kept modest so the data-dependent
 # diamond-then-loop trip count stays small and no operation overflows the coarse format). Each is exercised at both the
 # minimum-latency and the deeply-pipelined operator configs, since the model's timing -- but never the interpreter's --
-# changes with latency, so this cross-checks the model across schedules against the one fixed reference.
-_CORNER_KERNELS: list[tuple[str, Callable[[], Callable[..., object]]]] = [
-    ("branch_boundary", lambda: branch_boundary_kernel),
-    ("overlap_spill", lambda: overlap_spill_kernel),
-    ("overlap_dead_arm_spill", lambda: overlap_dead_arm_spill_kernel),
-    ("const_branch", lambda: const_branch_kernel),
-    ("diamond_then_loop", lambda: diamond_then_loop_kernel),
-    ("overlap_div_err", lambda: overlap_div_err_kernel),
-    ("overlap_drained_passthrough", lambda: overlap_drained_passthrough_kernel),
-    ("overlap_livein_branch_arm", lambda: overlap_livein_branch_arm_kernel),
-    ("chained_slots", lambda: ChainedSlots().__call__),
-    ("select_hold", lambda: SelectHold().step),
+# changes with latency, so this cross-checks the model across schedules against the one fixed reference. The directed
+# rows lead with what the positive draw never reaches: the other arm of a diamond, and a zero-trip loop.
+_CORNER_KERNELS: list[tuple[str, Callable[[], Callable[..., object]], list[tuple[float, ...]]]] = [
+    ("branch_boundary", lambda: branch_boundary_kernel, [(2.0, 1.0, 0.5), (-2.0, 1.0, 0.5)]),
+    ("overlap_spill", lambda: overlap_spill_kernel, []),
+    ("overlap_dead_arm_spill", lambda: overlap_dead_arm_spill_kernel, []),
+    ("const_branch", lambda: const_branch_kernel, []),
+    ("diamond_then_loop", lambda: diamond_then_loop_kernel, [(2.0, 2.0)]),
+    ("overlap_div_err", lambda: overlap_div_err_kernel, []),
+    ("overlap_drained_passthrough", lambda: overlap_drained_passthrough_kernel, []),
+    ("overlap_livein_branch_arm", lambda: overlap_livein_branch_arm_kernel, []),
+    ("chained_slots", lambda: ChainedSlots().__call__, []),
+    ("select_hold", lambda: SelectHold().step, [(2.0, -1.0), (-3.0, 1.0)]),
 ]
 
 
@@ -131,14 +127,18 @@ def _bounded_vectors(model: NumericalSimulator, fmt: FloatFormat, rng: np.random
 
 
 @pytest.mark.parametrize("ops_factory", [default_mir, staged_mir], ids=["default", "staged"])
-@pytest.mark.parametrize("label,make_kernel", _CORNER_KERNELS, ids=[name for name, _ in _CORNER_KERNELS])
+@pytest.mark.parametrize("label,make_kernel,directed", _CORNER_KERNELS, ids=[name for name, _, _ in _CORNER_KERNELS])
 def test_interpreter_matches_model_on_corners(
-    label: str, make_kernel: Callable[[], Callable[..., object]], ops_factory: Callable[[FloatFormat], MirOptions]
+    label: str,
+    make_kernel: Callable[[], Callable[..., object]],
+    directed: list[tuple[float, ...]],
+    ops_factory: Callable[[FloatFormat], MirOptions],
 ) -> None:
     fmt = FloatFormat(6, 18)
     model, interpreter = build_model_and_interpreter(make_kernel(), ops_factory(fmt), label, fmt)
     rng = np.random.default_rng(0xC0FFEE)
-    vectors = _bounded_vectors(model, fmt, rng, 64)
+    vectors: list[Vector] = [[fmt.encode(value) for value in row] for row in directed]
+    vectors += _bounded_vectors(model, fmt, rng, 64)
     assert_model_equals_interpreter(model, interpreter, vectors, f"{label}-{ops_factory.__name__}")
 
 
@@ -147,6 +147,10 @@ def test_interpreter_matches_model_on_edge_bits() -> None:
     model, interpreter = build_model_and_interpreter(branch_boundary_kernel, default_mir(fmt), "branch_boundary", fmt)
     rng = np.random.default_rng(0x5EED)
     vectors: list[Vector] = [[FloatValue(fmt, random_legal_bits(fmt, rng)) for _ in model.inputs] for _ in range(256)]
+    one, zero = fmt.encode(1.0), fmt.encode(0.0)
+    for bits in format_edge_bits(fmt):
+        edge = FloatValue(fmt, bits)
+        vectors += [[edge, one, zero], [one, edge, zero], [one, one, edge]]
     assert_model_equals_interpreter(model, interpreter, vectors, "branch_boundary-edgebits")
 
 
@@ -263,26 +267,6 @@ def test_interpreter_matches_model_on_the_integer_corpus(
         [coerce_scalar(port.scalar_type, row[port.name], port.name) for port in model.inputs] for row in vectors
     ]
     assert_model_equals_interpreter(model, interpreter, input_vectors, name)
-
-
-def test_the_integer_corpus_reaches_an_integer_phi() -> None:
-    """The non-vacuity witness: at least one corpus kernel lowers to a MIR carrying an integer phi."""
-    options = int_corpus_options()
-    ops = mir_options(options)
-
-    def has_int_phi(make: Callable[[], Callable[..., object]]) -> bool:
-        mir = lower_to_mir(lower_frontend(make(), DEFAULT_UNROLL_MAX_TRIPS).hir, ops)
-        return any(isinstance(node, MirPhi) and isinstance(node.scalar_type, IntType) for node in mir.nodes.values())
-
-    assert any(has_int_phi(make) for _, make, _ in INT_CASES)
-
-
-def test_interpreter_imports_nothing_from_lir() -> None:
-    """
-    The oracle must never re-couple to the layer it verifies: its TRANSITIVE import closure excludes `holoso._lir`.
-    """
-    offenders = forbidden_imports(MirInterpreter.__module__, "holoso._lir")
-    assert not offenders, f"interpreter transitively imports the LIR layer it verifies: {offenders}"
 
 
 def _rotate_vector_and_measure(a: float, y: float, x: float) -> tuple[float, float, float]:

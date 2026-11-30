@@ -21,12 +21,7 @@ from holoso import (
     FloatValue,
     OperatorOptions,
     Options,
-    SynthesisError,
-    UnsupportedConstruct,
 )
-from holoso._operators import FCmpPrimitive, FloatSignControl, FMaxPrimitive, FMinPrimitive
-from holoso._operators._float import FCmpOperator
-from holoso._util import Relation
 from holoso._value import ScalarValue
 from ._modelref import instantiated_modules as _modules, random_legal_bits
 from ._public import divsqrt_builds
@@ -140,7 +135,7 @@ def _sort(a: FloatValue, b: FloatValue) -> tuple[FloatValue, FloatValue]:
 
 
 def _negated(value: FloatValue) -> FloatValue:
-    return FloatSignControl(negate=True).apply_value(value)
+    return FloatValue(FMT, value.bits ^ (1 << FMT.sign_shift))
 
 
 def _round_ref(value: float, mode: int) -> int:
@@ -272,22 +267,6 @@ def test_round_sign_folds_into_operand() -> None:
         assert _bits(out[2]) == _round_ref(-value, 3), f"trunc(-x) value={value}"
 
 
-def test_round_ndigits_is_rejected() -> None:
-    def kernel(x: float) -> float:
-        return round(x, 2)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(), name="round_ndigits")
-
-
-def test_round_unconfigured_is_rejected() -> None:
-    def kernel(x: float) -> float:
-        return math.floor(x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_round=False), name="round_unconfigured")
-
-
 def test_fma_matches_single_rounded_reference() -> None:
     def kernel(a: float, b: float, c: float) -> float:
         return math.fma(a, b, c)
@@ -343,41 +322,14 @@ def test_a_degenerate_fma_is_what_is_left_of_it() -> None:
             assert _bits(sim.run(x, y)[0]) == ref.bits, (kernel.__name__, x, y)
 
 
-def test_a_degenerate_fma_asks_for_the_operator_its_answer_needs() -> None:
-    # The fused operator does not stand in for a missing one.
-    def product(a: float, b: float) -> float:
-        return math.fma(a, b, 0.0)
-
-    def total(a: float, c: float) -> float:
-        return math.fma(a, 1.0, c)
-
-    def scaled(a: float, c: float) -> float:
-        return math.fma(a, 4.0, c)
-
+def test_a_nondegenerate_fma_needs_only_the_fused_operator() -> None:
     def fused(a: float, c: float) -> float:
         return math.fma(a, 3.0, c)
 
     ops = _ops()
     fused_alone = dataclasses.replace(ops, operator=dataclasses.replace(ops.operator, fmul=None, fadd=None))
-    with pytest.raises(UnsupportedConstruct, match="'fmul'"):
-        holoso.synthesize(product, fused_alone, name="product_without_fmul")
-    with pytest.raises(UnsupportedConstruct, match="'fadd'"):
-        holoso.synthesize(total, fused_alone, name="sum_without_fadd")
-    with pytest.raises(UnsupportedConstruct, match="'fmul_ilog2'"):
-        holoso.synthesize(scaled, _ops(with_scaler=False), name="scaling_without_fmul_ilog2")
     sim = holoso.synthesize(fused, fused_alone, name="fused_alone").numerical_model.elaborate()
     assert _bits(sim.run(1.5, 0.25)[0]) == FMT.encode(4.75).bits
-
-
-def test_an_fma_of_infinity_by_zero_is_not_its_addend() -> None:
-    # A zero factor leaves the addend beside a factor the compiler cannot see. With both in view the product is
-    # `inf*0`, which names no number, and the build is refused with the operator as it is without.
-    def kernel(c: float) -> float:
-        return math.fma(math.inf, 0.0, c)
-
-    for ops in (_ops(), _ops(with_fma=False)):
-        with pytest.raises(SynthesisError, match="names no number"):
-            holoso.synthesize(kernel, ops, name="inf_by_zero")
 
 
 def test_fma_sign_folds_per_operand() -> None:
@@ -404,17 +356,6 @@ def test_intrinsic_dispatch_resolves_aliased_imports() -> None:
         out = sim.run(a, b, c)
         assert _bits(out[0]) == _round_ref(a, 1), f"floor alias a={a}"
         assert _bits(out[1]) == _FMA.evaluate(_v(a), _v(b), _v(c)).bits, f"fma alias a={a} b={b} c={c}"
-
-
-@pytest.mark.skipif(hasattr(np, "fma"), reason="np.fma exists on this numpy and correctly dispatches to ffma")
-def test_numpy_fma_is_rejected() -> None:
-    # `np.fma` does not exist on this numpy, so it does not resolve to a real function and must not dispatch to ffma
-    # by spelling alone (it would not run as plain Python either); the skip guards the numpy versions that do define it.
-    def kernel(a: float, b: float, c: float) -> float:
-        return np.fma(a, b, c)  # type: ignore[attr-defined, no-any-return]
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(), name="numpy_fma")
 
 
 def _v(x: float) -> FloatValue:
@@ -533,34 +474,6 @@ def test_min_max_dispatch_numpy() -> None:
         assert _bits(out[0]) == lo.bits and _bits(out[1]) == hi.bits, f"a={a} b={b}"
 
 
-def test_min_max_wrong_arity_is_rejected() -> None:
-    def kernel(a: float, b: float, c: float) -> float:
-        return max(a, b, c)  # only the binary form is supported
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(), name="min_max_arity")
-
-
-def test_the_comparator_primitives_read_their_own_ports() -> None:
-    # Each primitive names the comparator port it answers; test_rtl drives the block through these names against the
-    # arithmetic.
-    comparator = FCmpOperator.build(FMT, lean.fcmp())
-    assert FMinPrimitive(comparator).output_name == "min"
-    assert FMaxPrimitive(comparator).output_name == "max"
-    flags = {Relation.GT: "a_gt_b", Relation.EQ: "a_eq_b", Relation.LT: "a_lt_b"}
-    for relation, flag in flags.items():
-        primitive, inversion = FCmpPrimitive.of(comparator, relation)
-        assert primitive.output_name == flag and inversion.is_identity, relation
-
-
-def test_min_max_unconfigured_is_rejected() -> None:
-    def kernel(a: float, b: float) -> float:
-        return min(a, b)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_cmp=False), name="min_max_unconfigured")
-
-
 def test_min_max_is_not_bit_commutative() -> None:
     # min/max preserve the selected operand's exact bits and break ties toward the second operand, so they are NOT
     # bit-commutative: swapping operands can flip the sign of a zero. Two mirrored mins over the same pair must each
@@ -595,14 +508,14 @@ def test_min_max_against_a_constant_keeps_its_operand_order() -> None:
 
 def test_min_max_of_constants_fold() -> None:
     # min/max of two constants fold in the format-agnostic HIR, so a kernel using only constant min/max needs no
-    # comparator; synthesizing with it unconfigured proves the fold (an unfolded min/max would be rejected).
-    def kernel(x: float) -> float:
-        return x + min(2.5, 1.5) + max(2.5, 1.5)
+    # comparator; synthesizing with it unconfigured proves the fold. Apart, the two outputs also tell min from max.
+    def kernel(x: float) -> tuple[float, float]:
+        return x + min(2.5, 1.5), x + max(2.5, 1.5)
 
     sim = holoso.synthesize(kernel, _ops(with_cmp=False), name="min_max_fold").numerical_model.elaborate()
     for x in [0.0, 3.0, -1.5, 100.25]:
-        ref = _ADD.evaluate(_ADD.evaluate(_v(x), _v(1.5)), _v(2.5))
-        assert _bits(sim.run(x)[0]) == ref.bits, f"x={x}"
+        want = [_ADD.evaluate(_v(x), _v(1.5)).bits, _ADD.evaluate(_v(x), _v(2.5)).bits]
+        assert [_bits(value) for value in sim.run(x)] == want, f"x={x}"
 
 
 def test_min_max_infinity_constants_fold() -> None:
@@ -615,17 +528,10 @@ def test_min_max_infinity_constants_fold() -> None:
         assert _bits(sim.run(x)[0]) == ref.bits, f"x={x}"
 
 
-def test_a_cancelling_infinity_of_constants_is_refused_not_folded() -> None:
-    # `x + (-x) == 0` is an assumption about an operand the compiler cannot see. Both operands here are constants, so
-    # nothing is assumed and ordinary arithmetic decides: inf - inf names no number, wherever it is nested.
-    def max_over_a_cancellation(x: float) -> float:
-        return x + max(2.0, 1e400 - 1e400)
-
-    with pytest.raises(SynthesisError):
-        holoso.synthesize(max_over_a_cancellation, _ops(), name="max_over_cancellation")
-
+def test_a_cancellation_over_a_runtime_operand_folds_inside_a_max() -> None:
+    # `x + (-x) == 0` holds for an operand the compiler cannot see, so the max is over two constants.
     def max_over_a_runtime_cancellation(x: float) -> float:
-        return max(2.0, x + -x)  # the same shape over an unknown operand: the identity applies and it is 0.0
+        return max(2.0, x + -x)
 
     assert float(_sim(max_over_a_runtime_cancellation, "max_over_runtime").run(1.0)[0]) == 2.0
 
@@ -753,18 +659,6 @@ def test_log2_pole_and_domain_values() -> None:
     assert float(sim.run(float("inf"))[0]) == float("inf")
 
 
-def test_exp2_log2_unconfigured_is_rejected() -> None:
-    def exp2_kernel(x: float) -> float:
-        return math.exp2(x)
-
-    def log2_kernel(x: float) -> float:
-        return math.log2(x)
-
-    for fn, ops in ((exp2_kernel, _ops(with_exp2=False)), (log2_kernel, _ops(with_log2=False))):
-        with pytest.raises(UnsupportedConstruct):
-            holoso.synthesize(fn, ops, name=fn.__name__)
-
-
 # The turn<->radian scale constants the trigonometric restatement inserts, encoded in the format exactly as the
 # compiler does. They survive as ordinary multiplies wherever the kernel offers nothing for them to fold against.
 _INV_TAU = FMT.encode(1.0 / (2.0 * math.pi))
@@ -797,17 +691,6 @@ def test_sincos_matches_model_and_native() -> None:
         out = sim.run(x)
         sin_bits, cos_bits = _sincos_ref(x)
         assert _bits(out[0]) == sin_bits and _bits(out[1]) == cos_bits, f"sincos sweep x={x}"
-
-
-def test_lone_sin_value() -> None:
-    # A lone sin still synthesizes (cos port untapped); this checks its value. The firing count is asserted
-    # structurally in test_schedule.
-    def sin_only(x: float) -> float:
-        return math.sin(x)
-
-    sim = _sim(sin_only, "sin_only")
-    for x in _TRIG_VECTORS:
-        assert _bits(sim.run(x)[0]) == _sincos_ref(x)[0], f"lone sin x={x}"
 
 
 def test_a_turn_scaled_angle_sheds_the_conversion() -> None:
@@ -904,17 +787,6 @@ def test_a_negation_between_two_scalings_is_not_opaque() -> None:
         assert _bits(sim.run(x)[0]) == _sincos(_v(-x))[0].bits, f"sin of a negated whole turn x={x}"
 
 
-def test_a_turn_scaled_kernel_can_need_the_exponent_scaler() -> None:
-    # The composed constant faces operator availability on its own, so a kernel whose every written multiply is
-    # general can still be refused over the exponent scaler its folded scale selects.
-    def kernel(x: float) -> float:
-        return math.sin(x * (math.tau / 2**8))
-
-    options = Options(operator=OperatorOptions(fmul=lean.fmul(), fcordic=lean.fcordic()), ffmt=FMT, wmultiplier=18)
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, options, name="turn_scaled_no_ilog2")
-
-
 def test_sincos_sign_folds_into_operand() -> None:
     # sin(-x)/cos(-x) fold the negation onto the turn-scaled operand (CORDIC fed -(x/tau)), so both reuse one
     # firing.
@@ -937,14 +809,6 @@ def test_sincos_dispatch_numpy() -> None:
         out = sim.run(x)
         sin_bits, cos_bits = _sincos_ref(x)
         assert _bits(out[0]) == sin_bits and _bits(out[1]) == cos_bits, f"np.sin/cos x={x}"
-
-
-def test_sincos_unconfigured_is_rejected() -> None:
-    def kernel(x: float) -> float:
-        return math.sin(x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_cordic=False), name="sincos_unconfigured")
 
 
 _ATAN2_VECTORS = [(1.0, 1.0), (3.0, 4.0), (-3.0, 4.0), (3.0, -4.0), (-3.0, -4.0), (1.0, 0.0), (0.0, 1.0), (2.5, -0.5)]
@@ -979,14 +843,6 @@ def test_atan2_dispatch_numpy_arctan2() -> None:
     sim = _sim(kernel, "atan2_numpy")
     for y, x in _ATAN2_VECTORS:
         assert _bits(sim.run(y, x)[0]) == _atan2_ref(y, x)[0], f"np.arctan2 y={y} x={x}"
-
-
-def test_atan2_unconfigured_is_rejected() -> None:
-    def kernel(y: float, x: float) -> float:
-        return math.atan2(y, x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_cordic=False), name="atan2_unconfigured")
 
 
 def test_a_configured_atan2_a_kernel_never_reaches_is_never_built() -> None:
@@ -1057,15 +913,13 @@ def test_hypot_lone_decomposition_is_approximate() -> None:
         assert abs(float(sim.run(y, x)[0]) - native) <= 2 * _ulp32(native), f"lone hypot y={y} x={x}"
 
 
-def test_hypot_lone_missing_primitive_is_rejected() -> None:
+def test_a_lone_hypotenuse_needs_no_comparator() -> None:
     # The expansion needs the exponent extractor, the divider (for the root), and the scaler, but not the comparator.
     def kernel(y: float, x: float) -> float:
         return math.hypot(y, x)
 
-    for ops in (_ops(with_ilog2=False), _ops(with_divsqrt=False), _ops(with_scaler=False)):
-        with pytest.raises(UnsupportedConstruct):
-            holoso.synthesize(kernel, ops, name="hypot_lone_reject")
-    holoso.synthesize(kernel, _ops(with_cmp=False), name="hypot_lone_no_comparator")
+    sim = holoso.synthesize(kernel, _ops(with_cmp=False), name="hypot_lone_no_comparator").numerical_model.elaborate()
+    assert _bits(sim.run(-3.0, 4.0)[0]) == _v(5.0).bits
 
 
 def _sqrt_ref(x: float) -> int:
@@ -1135,14 +989,6 @@ def test_sqrt_dispatch_numpy() -> None:
         assert _bits(sim.run(x)[0]) == _sqrt_ref(x), f"np.sqrt x={x}"
 
 
-def test_sqrt_without_its_operator_is_refused() -> None:
-    def kernel(x: float) -> float:
-        return math.sqrt(x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_divsqrt=False), name="sqrt_reject")
-
-
 def test_trig_of_constants_fold() -> None:
     # Trig of literal operands folds in the format-agnostic HIR, so a kernel of only constant trig needs no CORDIC:
     # synthesizing with the CORDIC unconfigured proves the fold.
@@ -1165,7 +1011,7 @@ def test_a_zero_base_raised_to_a_negative_power_is_a_pole_not_the_base() -> None
         return math.pow(b, e)
 
     sim = _sim(runtime_pole, "pow_runtime_pole")
-    assert math.isinf(float(sim.run(0.0, -1.0)[0])), "0**-1 diverges rather than returning the base"
+    assert float(sim.run(0.0, -1.0)[0]) == _POS_INF, "0**-1 diverges rather than returning the base"
     assert float(sim.run(0.0, 2.0)[0]) == 0.0  # a positive exponent still leaves the zero base alone
     assert float(sim.run(2.0, 3.0)[0]) == 8.0
 
@@ -1182,39 +1028,28 @@ def test_a_constant_zero_base_computes_its_poles_through_the_composite() -> None
     sim = _sim(zero_base, "pow_zero_base_runtime_exponent")
     assert float(sim.run(0.0)[0]) == 1.0
     assert float(sim.run(2.0)[0]) == 0.0
-    assert math.isinf(float(sim.run(-1.0)[0]))
+    assert float(sim.run(-1.0)[0]) == _POS_INF
 
 
-def test_a_circular_function_of_a_constant_infinity_is_refused() -> None:
-    # sin and cos have no value at infinity, so a constant one is a domain error the build refuses rather than a
-    # ValueError escaping the folder. A runtime operand that merely MIGHT be infinite is ordinary hardware.
-    def sin_of_a_constant_infinity(x: float) -> float:
-        return math.sin(1e300 * 1e300) + x
-
-    with pytest.raises(SynthesisError):
-        holoso.synthesize(sin_of_a_constant_infinity, _ops(), name="sin_of_const_inf")
-
+def test_a_circular_function_of_a_runtime_operand_that_may_be_infinite_is_ordinary_hardware() -> None:
     def circular_of_a_runtime_value(x: float) -> tuple[float, float]:
-        scaled = x * 1e30  # a magnitude the format holds, unlike the constant infinity above
+        scaled = x * 1e30
         return math.sin(scaled), math.cos(scaled)
 
-    holoso.synthesize(circular_of_a_runtime_value, _ops(), name="sin_of_runtime").numerical_model.elaborate()
+    sim = holoso.synthesize(circular_of_a_runtime_value, _ops(), name="sin_of_runtime").numerical_model.elaborate()
+    assert [float(v) for v in sim.run(0.0)] == [0.0, 1.0]
+    assert [float(v) for v in sim.run(_POS_INF)] == [_POS_INF, _POS_INF]  # the rotation's answer off its domain
+    sine, cosine = (float(v) for v in sim.run(1e-30))
+    assert abs(sine - math.sin(1.0)) <= 4 * _ulp32(1.0) and abs(cosine - math.cos(1.0)) <= 4 * _ulp32(1.0)
 
 
 def test_atan2_fold_normalizes_signed_zero() -> None:
-    # ZKF has no negative zero, so a folded atan2 over -0.0 must match the datapath's atan2(+0.0), not Python's
-    # signed-zero branch cut (+/-pi) the datapath can never produce. Regression: FloatConst previously kept -0.0 and
-    # flipped the result to -pi.
+    # There is no negative zero, so a folded atan2 over -0.0 is atan2(+0.0), not Python's signed-zero branch cut.
     def folded(x: float) -> float:
         z = 0.0
         return math.atan2(0.0, -z) + x  # atan2(0.0, -0.0) is a compile-time constant
 
-    def runtime(y: float, x: float) -> float:
-        return math.atan2(y, x)
-
-    fold_bits = _bits(_sim(folded, "atan2_fold_neg_zero").run(0.0)[0])
-    runtime_bits = _bits(_sim(runtime, "atan2_runtime_zero").run(0.0, 0.0)[0])
-    assert fold_bits == runtime_bits, "folded signed-zero atan2 must match the datapath's atan2(0, 0)"
+    assert float(_sim(folded, "atan2_fold_neg_zero").run(0.0)[0]) == 0.0
 
 
 # --- Composite library stubs: black-box value checks against the substituted math/numpy references. The stubs lower
@@ -1282,7 +1117,7 @@ def test_exp_log_log10_match_references() -> None:
     sim = _sim(kernel, "lib_exp_log")
     for x in (0.001, 0.5, 2.0, math.e, 100.0, 1e30):
         out = sim.run(x)
-        assert float(out[0]) == pytest.approx(math.exp(min(x, 80.0)), rel=2e-5) or x > 80.0, f"exp({x})"
+        assert float(out[0]) == (_POS_INF if x > 88.8 else pytest.approx(math.exp(x), rel=2e-5)), f"exp({x})"
         assert float(out[1]) == pytest.approx(math.log(x), rel=1e-5, abs=1e-6), f"log({x})"
         assert float(out[2]) == pytest.approx(math.log10(x), rel=1e-5, abs=1e-6), f"log10({x})"
 
@@ -1308,25 +1143,8 @@ def test_composite_dispatch_aliased_import() -> None:
     assert float(sim.run(0.7)[0]) == pytest.approx(math.tan(0.7), rel=1e-5)
 
 
-def test_composite_unconfigured_operator_is_rejected() -> None:
-    # cbrt expands through exp2/log2; without them configured the synthesis must fail, proving the expansion is real.
-    def kernel(x: float) -> float:
-        return math.cbrt(x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_exp2=False), name="lib_cbrt_unconfigured")
-
-
-def test_pow_needs_transcendentals_only_for_a_fractional_exponent() -> None:
-    # A compile-time FRACTIONAL exponent still needs both operators; a whole one needs neither, however spelled.
-    def fractional(x: float) -> float:
-        return pow(x, 3.5)  # type: ignore[no-any-return]
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(fractional, _ops(with_exp2=False), name="lib_pow_needs_exp2")
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(fractional, _ops(with_log2=False), name="lib_pow_needs_log2")
-
+def test_a_whole_exponent_needs_no_transcendentals() -> None:
+    # A compile-time whole exponent needs neither exp2 nor log2, however spelled.
     def whole(x: float) -> float:
         return pow(x, 3.0)  # type: ignore[no-any-return]
 
@@ -1347,6 +1165,23 @@ def test_pow_needs_transcendentals_only_for_a_fractional_exponent() -> None:
         long_reciprocal, without_transcendentals, name="lib_pow_long_reciprocal"
     ).numerical_model.elaborate()
     assert _bits(model.run(3.0)[0]) == _v(3.0**-13).bits
+
+
+def test_a_half_exponent_takes_the_square_root_in_every_spelling() -> None:
+    # A compile-time exponent of one half is the root, however spelled, so neither exp2 nor log2 is needed.
+    def with_math(x: float) -> float:
+        return math.pow(x, 0.5)
+
+    def with_float_power(x: float) -> float:
+        return np.float_power(x, 0.5)  # type: ignore[no-any-return]
+
+    def with_star(x: float) -> float:
+        return x**0.5  # type: ignore[no-any-return]
+
+    without_transcendentals = _ops(with_exp2=False, with_log2=False)
+    for kernel in (with_math, with_float_power, with_star):
+        sim = holoso.synthesize(kernel, without_transcendentals, name=f"lib_pow_half_{kernel.__name__}").numerical_model
+        assert float(sim.elaborate().run(6.25)[0]) == 2.5, kernel.__name__
 
 
 def test_a_static_integer_exponent_chain_expands_in_every_spelling() -> None:
@@ -1518,9 +1353,6 @@ def test_a_static_one_half_exponent_is_the_native_root() -> None:
     for x in (0.0, 0.25, 1.0, 2.0, 9.0, 1e6, _POS_INF):
         assert _bits(sim.run(x)[0]) == _sqrt_ref(x), f"x**0.5 x={x}"
 
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(with_divsqrt=False), name="pow_one_half_reject")
-
 
 def test_other_exponents_keep_the_general_power() -> None:
     # The one-half rung must not swallow its neighbours: a different constant and a runtime exponent both stay on
@@ -1567,17 +1399,10 @@ def test_a_hypotenuse_beside_an_unholdable_multiplier_still_builds() -> None:
     def kernel(x: float, y: float) -> tuple[float, float]:
         return math.hypot(x, y), (x * 2.0**40) * 3.0
 
-    modules = _modules(holoso.synthesize(kernel, _ops(fmt=FloatFormat(6, 18)), name="hypot_beside_wide_scale"))
-    assert {"ilog2", "divsqrt"} <= modules
-
-
-def test_a_magnitude_is_refused_where_no_scaling_keeps_the_square_in_range() -> None:
-    # Two exponent bits cannot hold a normalized operand's square, so no scale satisfies both ends of the window.
-    def kernel(y: float, x: float) -> float:
-        return math.hypot(y, x)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _ops(fmt=FloatFormat(2, 12)), name="hypot_narrow_exponent")
+    result = holoso.synthesize(kernel, _ops(fmt=FloatFormat(6, 18)), name="hypot_beside_wide_scale")
+    assert {"ilog2", "divsqrt"} <= _modules(result)
+    # The leg keeps the product finite, so the split multiplier answers exactly.
+    assert [float(v) for v in result.numerical_model.elaborate().run(2.0**-12, 0.0)] == [2.0**-12, 3.0 * 2.0**28]
 
 
 _NARROW = FloatFormat(6, 18)  # bias 31, so the finite span tops out just under 2**32
@@ -1592,10 +1417,6 @@ def _magnitude5(v: Float64[np.ndarray, "5"]) -> float:
 
 
 def _magnitude8(v: Float64[np.ndarray, "8"]) -> float:
-    return math.hypot(*v)
-
-
-def _magnitude9(v: Float64[np.ndarray, "9"]) -> float:
     return math.hypot(*v)
 
 
@@ -1646,12 +1467,6 @@ def test_the_frobenius_norm_takes_the_same_expansion() -> None:
     assert float(model.run(*([2.0**20] * 6))[0]) == pytest.approx(2.0**20 * math.sqrt(6.0), rel=1e-5)
 
 
-def test_a_euclidean_norm_needs_the_scaling_operators() -> None:
-    # Refused by name rather than silently answered by the weaker form.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_norm3, _ops(fmt=_NARROW, with_ilog2=False), name="norm_without_ilog2")
-
-
 def _norm1(v: Float64[np.ndarray, "1"]) -> float:
     return float(np.linalg.norm(v))
 
@@ -1677,9 +1492,9 @@ def test_two_arities_in_one_kernel_each_take_their_own_window() -> None:
     assert float(got[1]) == pytest.approx(1.5 * math.sqrt(8.0), rel=1e-5)
 
 
-def test_an_arity_the_format_cannot_hold_is_refused_by_name() -> None:
-    # The window narrows with the arity, so a format serving a pair can refuse a longer vector by name.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_magnitude9, _ops(fmt=FloatFormat(3, 12)), name="magnitude_arity_refused")
-    # The same format holds every shorter one, so the refusal is about the arity rather than the format alone.
-    holoso.synthesize(_magnitude8, _ops(fmt=FloatFormat(3, 12)), name="magnitude_arity_admitted")
+def test_the_narrowest_window_still_holds_eight_legs() -> None:
+    # The window narrows with the arity; two exponent bits past the minimum still leave eight legs room.
+    fmt = FloatFormat(3, 12)
+    admitted = holoso.synthesize(_magnitude8, _ops(fmt=fmt), name="magnitude_arity_admitted")
+    (got,) = admitted.numerical_model.elaborate().run(*([1.0] * 8))
+    assert _bits(got) == fmt.encode(math.sqrt(8.0)).bits

@@ -144,9 +144,9 @@ def _expr(expr: Expr) -> str:
         case AttrRead(base=base, attr=attr):
             return f"{_atom(base)}.{attr}"
         case IndexRead(base=base, index=index):
-            return f"{_atom(base)}[{_axis(index)}]"
+            return f"{_subscripted(base)}[{_axis(index)}]"
         case MultiIndexRead(base=base, axes=axes):
-            return _atom(base) + _tuple_subscript([_axis(a) for a in axes])
+            return _subscripted(base) + _tuple_subscript([_axis(a) for a in axes])
         case TupleExpr(items=items):
             if len(items) == 1:
                 return f"({_item(items[0])},)"
@@ -180,6 +180,10 @@ def _item(item: Atom | StarArg) -> str:
     if isinstance(item, StarArg):
         return f"*{_atom(item.value)}"
     return _atom(item)
+
+
+def _subscripted(base: Atom | IndexRead | MultiIndexRead) -> str:
+    return _expr(base) if isinstance(base, (IndexRead, MultiIndexRead)) else _atom(base)
 
 
 def _axis(axis: Atom | SliceSel) -> str:
