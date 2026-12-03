@@ -32,17 +32,7 @@ def main() -> None:
         (
             holoso.Options(
                 operator=holoso.OperatorOptions(
-                    fadd=holoso.FAddOptions(
-                        stage_input=0, stage_core=holoso.FAddOptions.CoreStages.NONE, stage_output=0
-                    ),
                     fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=1, stage_output=1),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                     fcordic=holoso.FCordicOptions(
                         stage_input=0,
                         stage_core_mul=3,
@@ -60,17 +50,7 @@ def main() -> None:
             ),
             holoso.Options(
                 operator=holoso.OperatorOptions(
-                    fadd=holoso.FAddOptions(
-                        stage_input=0, stage_core=holoso.FAddOptions.CoreStages.NONE, stage_output=0
-                    ),
                     fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=1, stage_output=0),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                     fcordic=holoso.FCordicOptions(
                         stage_input=0,
                         stage_core_mul=3,
@@ -89,19 +69,9 @@ def main() -> None:
         (
             holoso.Options(
                 operator=holoso.OperatorOptions(
-                    fadd=holoso.FAddOptions(
-                        stage_input=0, stage_core=holoso.FAddOptions.CoreStages.NONE, stage_output=0
-                    ),
                     fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                     fcordic=holoso.FCordicOptions(
-                        stage_input=0,
+                        stage_input=1,
                         stage_core_mul=3,
                         stage_core=holoso.FCordicOptions.CoreStages.TAKEN
                         | holoso.FCordicOptions.CoreStages.ORDERED
@@ -117,17 +87,7 @@ def main() -> None:
             ),
             holoso.Options(
                 operator=holoso.OperatorOptions(
-                    fadd=holoso.FAddOptions(
-                        stage_input=0, stage_core=holoso.FAddOptions.CoreStages.NONE, stage_output=0
-                    ),
                     fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                     fcordic=holoso.FCordicOptions(
                         stage_input=0,
                         stage_core_mul=3,

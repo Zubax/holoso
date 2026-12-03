@@ -10,6 +10,7 @@ a compact MIR population sentinel for the exact operation count that module pool
 import dataclasses
 import math
 import operator
+import re
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
@@ -28,7 +29,7 @@ from holoso._operators import FMaxPrimitive, FMinPrimitive
 from ._examples import _FUSION_ACCEL_CAL, _FUSION_GYRO_CAL, ImuFusion
 from ._modelref import default_mir, default_options, mir_options, hardware_name, unit_roundoff, DEFAULT_UNROLL_MAX_TRIPS
 from ._modelref import instantiated_modules
-from ._public import knob_table, strip_inline_prelude, strip_locations
+from ._public import knob_table, landings, strip_locations
 from . import _options as lean
 
 # Wide enough that the model's arithmetic coincides with float64 up to the final rounding, so kernels can be compared
@@ -309,10 +310,14 @@ def test_transpose_structure() -> None:
 
     result = _synth(t)
     assert [p.name for p in result.output_ports] == ["out_0_0", "out_0_1", "out_1_0", "out_1_1", "out_2_0", "out_2_1"]
-    # A pure reindexing: no hardware at all -- no operator instantiations and no inline call sites remain after
-    # stripping the unconditional support prelude -- at the combinational latency.
+    # A pure reindexing: no hardware at all -- no operator instance, nothing landing, every output a register as it is
+    # -- at the combinational latency.
     assert result.latency == (1, 1)
-    assert "holoso_" not in strip_inline_prelude(result.verilog_output.verilog)
+    verilog = result.verilog_output.verilog
+    assert not instantiated_modules(result)
+    assert landings(verilog) == []
+    taps = dict(re.findall(r"^assign (out_\w+) = (.*);$", verilog, re.MULTILINE))
+    assert all(re.fullmatch(r"regs\[\d+\]", taps[port.name]) for port in result.output_ports), taps
     m = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     assert np.array_equal(_run(result.numerical_model.elaborate(), m), m.T.flatten())
 

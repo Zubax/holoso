@@ -35,7 +35,7 @@ from holoso import FloatFormat
 from ._cosim import run_cosim
 from ._examples import SPECS, ExampleSpec
 from ._modelref import PIPELINE_OPTIONS_CASES, OptionsCase
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 
 pytestmark = pytest.mark.cosim
 

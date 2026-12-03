@@ -178,8 +178,7 @@ def main() -> None:
                     stage_input=1,
                     stage_core=holoso.FAddOptions.CoreStages.OPERANDS
                     | holoso.FAddOptions.CoreStages.ALIGNED
-                    | holoso.FAddOptions.CoreStages.NORMALIZE
-                    | holoso.FAddOptions.CoreStages.NORMALIZED,
+                    | holoso.FAddOptions.CoreStages.NORMALIZE,
                     stage_output=1,
                 ),
                 fmul=holoso.FMulOptions(stage_input=1, stage_core_mul=1, stage_output=1),
@@ -190,8 +189,8 @@ def main() -> None:
                     stage_input=1, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
                 ),
                 filog2=holoso.FILog2Options(stage_input=1, stage_output=0),
-                fcmp=holoso.FCmpOptions(stage_input=0, stage_output=1),
-                iadds=holoso.IAddsOptions(stage_input=1),
+                fcmp=holoso.FCmpOptions(stage_input=1, stage_output=1),
+                iadds=holoso.IAddsOptions(stage_input=1, fast=True),
             ),
             ffmt=narrow,
             wmultiplier=18,
@@ -202,9 +201,8 @@ def main() -> None:
                     stage_input=1,
                     stage_core=holoso.FAddOptions.CoreStages.OPERANDS
                     | holoso.FAddOptions.CoreStages.SUM
-                    | holoso.FAddOptions.CoreStages.NORMALIZE
                     | holoso.FAddOptions.CoreStages.NORMALIZED,
-                    stage_output=0,
+                    stage_output=1,
                 ),
                 fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
                 fdivsqrt=holoso.FDivsqrtOptions(

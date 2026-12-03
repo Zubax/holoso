@@ -1,7 +1,7 @@
 """
 Directional-infinity composite recognition (`isinf(x) and x > 0` -> one classifier), asserted on public
-artifacts: classifier call sites in the emitted Verilog with the support-function prelude stripped, pooled
-`fcmp` presence/absence, and model values against CPython.
+artifacts: the classifier landings the emitted microcode ROM's comments list, pooled `fcmp` presence/absence, and model
+values against CPython.
 """
 
 import math
@@ -11,7 +11,7 @@ import holoso
 from holoso import FloatFormat, OperatorOptions, Options
 
 from ._modelref import instantiated_modules
-from ._public import strip_inline_prelude
+from ._public import landings
 from . import _options as lean
 
 _OPTIONS = Options(operator=OperatorOptions(fcmp=lean.fcmp()), ffmt=FloatFormat(6, 18), wmultiplier=18)
@@ -39,8 +39,10 @@ def _shared(x: float) -> tuple[bool, ...]:
 
 def _classified(kernel: Callable[..., tuple[bool, ...]], name: str) -> tuple[holoso.SynthesisResult, dict[str, int]]:
     result = holoso.synthesize(kernel, _OPTIONS, name=name)
-    body = strip_inline_prelude(result.verilog_output.verilog)
-    return result, {n: body.count(f"holoso_{n}(") for n in ("fisposinf", "fisneginf", "fisfinite")}
+    landed = landings(result.verilog_output.verilog)
+    return result, {
+        kind: sum(f"={kind}(" in landing for landing in landed) for kind in ("isposinf", "isneginf", "isfinite")
+    }
 
 
 def _sweep(result: holoso.SynthesisResult, kernel: Callable[..., tuple[bool, ...]], values: tuple[float, ...]) -> None:
@@ -53,7 +55,7 @@ def _sweep(result: holoso.SynthesisResult, kernel: Callable[..., tuple[bool, ...
 
 def test_directional_inf_composites_lower_to_one_classifier() -> None:
     result, classifiers = _classified(_directional, "directional_inf")
-    assert classifiers == {"fisposinf": 2, "fisneginf": 2, "fisfinite": 0}
+    assert classifiers == {"isposinf": 2, "isneginf": 2, "isfinite": 0}
     assert "cmp" not in instantiated_modules(result)
     _sweep(result, _directional, (math.inf, -math.inf, 1.0, -1.0, 0.0))
     # Each of these makes a different lane true, which the common-operand sweep cannot tell apart.
@@ -65,13 +67,13 @@ def test_directional_inf_composites_lower_to_one_classifier() -> None:
 
 def test_directional_inf_fusion_preserves_reused_predicates() -> None:
     result, classifiers = _classified(_reused, "directional_inf_reused")
-    assert classifiers == {"fisposinf": 0, "fisneginf": 0, "fisfinite": 1}
+    assert classifiers == {"isposinf": 0, "isneginf": 0, "isfinite": 1}
     assert "cmp" in instantiated_modules(result)
     _sweep(result, _reused, (math.inf, -math.inf, 1.0, -1.0))
 
 
 def test_directional_inf_fusion_suppresses_predicate_shared_only_by_fused_ands() -> None:
     result, classifiers = _classified(_shared, "directional_inf_shared")
-    assert classifiers == {"fisposinf": 1, "fisneginf": 1, "fisfinite": 0}
+    assert classifiers == {"isposinf": 1, "isneginf": 1, "isfinite": 0}
     assert "cmp" not in instantiated_modules(result)
     _sweep(result, _shared, (math.inf, -math.inf, 1.0, -1.0))

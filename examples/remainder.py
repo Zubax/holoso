@@ -54,10 +54,6 @@ def main() -> None:
                 | holoso.FAddOptions.CoreStages.NORMALIZED,
                 stage_output=0,
             ),
-            fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=0, stage_output=0),
-            fdivsqrt=holoso.FDivsqrtOptions(
-                stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-            ),
             fmul_ilog2=holoso.FMulILog2Options(
                 stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
             ),

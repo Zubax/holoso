@@ -1,8 +1,8 @@
 """
 The low-level IR (LIR): the scheduled, bound, register-allocated microprogram for the synthesized ZISC machine.
 
-A Lir is controller-agnostic -- it describes which primitives fire on which cycle, reading/writing
-which typed storage resources, with which folded port conditioners.
+A Lir describes which primitives fire on which cycle, reading/writing which typed storage resources, with which folded
+port conditioners.
 """
 
 from bisect import bisect_right

@@ -16,15 +16,15 @@ present the same output bits. The persistent slot registers simply live in `regs
 transactions; NumericalSimulator.reset reloads the reset snapshot.
 
 The timing is read off the shared LIR cycle helpers, which are in the fetch-PC frame: `read_cycle(S)` and
-`landing_cycle(commit)` are the literal `pc` values at which an operand is sampled and a result becomes readable in
-the array. So the simulator needs no separate clock frame and no growing timeline. The only mutable state beyond the
-register files is `_pending`: the in-flight operator results -- the compact stand-in for the RTL operator pipeline. A
-result is computed when its operands are sampled (at its read PC) but only becomes readable at its landing PC; like
-the hardware, the register file is written at the landing, not at read time. Inputs behave like the hardware bus:
-set_inputs only presents the values, and they are parallel-loaded into the input lanes at the accept edge
-(`in_ready && in_valid`), so a change presented while a transaction is in flight cannot disturb it. A loop re-fires
-the same PCs on every revisit, and `_pending` only ever holds the handful of results in flight, so an arbitrarily
-deep loop runs in bounded memory.
+`landing_cycle(commit)` are the literal `pc` values at which an operand is sampled and a result becomes readable in the
+array. So the simulator needs no separate clock frame and no growing timeline. Besides the register files, the fetch PC
+and the presented inputs, the mutable state is `_pending`: the in-flight operator results -- the compact stand-in for
+the RTL operator pipeline. A result is computed when its operands are sampled (at its read PC) but only becomes readable
+at its landing PC; like the hardware, the register file is written at the landing, not at read time. Inputs behave like
+the hardware bus: set_inputs only presents the values, and they are parallel-loaded into the input lanes at the accept
+edge (`in_ready && in_valid`), so a change presented while a transaction is in flight cannot disturb it. A loop re-fires
+the same PCs on every revisit, and `_pending` only ever holds the handful of results in flight, so an arbitrarily deep
+loop runs in bounded memory.
 
 The convenience NumericalSimulator.run drives `tick` over one whole transaction (inputs -> outputs); a caller
 wanting the cycle count counts its own `tick` invocations, and a cosimulator ticks the simulator in lockstep with the

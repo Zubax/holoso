@@ -32,13 +32,6 @@ def main() -> None:
                         stage_output=0,
                     ),
                     fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=1, stage_output=0),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                 ),
                 ffmt=float_format,
                 wmultiplier=18,
@@ -48,23 +41,12 @@ def main() -> None:
             "poly3_fma",
             holoso.Options(
                 operator=holoso.OperatorOptions(
-                    fadd=holoso.FAddOptions(
-                        stage_input=0, stage_core=holoso.FAddOptions.CoreStages.NONE, stage_output=0
-                    ),
-                    fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=0, stage_output=0),
-                    fdivsqrt=holoso.FDivsqrtOptions(
-                        stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-                    ),
-                    fmul_ilog2=holoso.FMulILog2Options(
-                        stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-                    ),
-                    fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
                     ffma=holoso.FFmaOptions(
                         stage_input=0,
                         stage_core_mul=1,
-                        stage_core_add=holoso.FAddOptions.CoreStages.DECODE
-                        | holoso.FAddOptions.CoreStages.OPERANDS
+                        stage_core_add=holoso.FAddOptions.CoreStages.OPERANDS
                         | holoso.FAddOptions.CoreStages.ALIGNED
+                        | holoso.FAddOptions.CoreStages.SUM
                         | holoso.FAddOptions.CoreStages.NORMALIZE
                         | holoso.FAddOptions.CoreStages.PACK,
                         stage_output=0,

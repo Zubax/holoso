@@ -7,9 +7,6 @@ import re
 
 _LOCATION_SUFFIX = re.compile(r"  # (?:\S+:\d+ via [^,\n]+, )*\S+:\d+$", re.MULTILINE)
 
-_PRELUDE_BEGIN = "// BEGIN holoso_support_inline.vh"
-_PRELUDE_END = "// END of holoso_support_inline.vh"
-
 
 def strip_locations(text: str) -> str:
     """
@@ -21,16 +18,17 @@ def strip_locations(text: str) -> str:
     return _LOCATION_SUFFIX.sub("", text)
 
 
-def strip_inline_prelude(verilog: str) -> str:
+def landings(verilog: str) -> list[str]:
     """
-    Remove the spliced support-function prelude from an emitted module, so that every remaining `holoso_<name>(`
-    occurrence is a genuine call site; the prelude nests calls of its own, so raw-text counts over-count.
+    Every landing the microcode ROM's comments list, in step order, as its comment renders it: the destination, then
+    the result with each operand's folded conditioner (`b0=isposinf(-r0)`, `r2=float(~b0)`).
     """
-    lines = verilog.splitlines(keepends=True)
-    begins = [i for i, line in enumerate(lines) if _PRELUDE_BEGIN in line]
-    ends = [i for i, line in enumerate(lines) if _PRELUDE_END in line]
-    assert len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]
-    return "".join(lines[: begins[0]] + lines[ends[0] + 1 :])
+    found: list[str] = []
+    for comment in re.findall(r"ucode_q <= \S+;  // (.*)$", verilog, re.MULTILINE):
+        for clause in comment.split("; "):
+            if clause.startswith("land "):
+                found.extend(clause.removeprefix("land ").split(", "))
+    return found
 
 
 def module_of(verilog: str, instance: str) -> str:

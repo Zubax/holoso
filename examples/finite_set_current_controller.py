@@ -131,9 +131,6 @@ def main() -> None:
                 stage_output=0,
             ),
             fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
-            fdivsqrt=holoso.FDivsqrtOptions(
-                stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-            ),
             fmul_ilog2=holoso.FMulILog2Options(
                 stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
             ),
@@ -144,6 +141,7 @@ def main() -> None:
                 stage_core=holoso.FCordicOptions.CoreStages.SHIFT
                 | holoso.FCordicOptions.CoreStages.REDUCED
                 | holoso.FCordicOptions.CoreStages.FOLDED
+                | holoso.FCordicOptions.CoreStages.NORMALIZE_INPUT
                 | holoso.FCordicOptions.CoreStages.NORMALIZE
                 | holoso.FCordicOptions.CoreStages.PACK,
                 stage_output=0,

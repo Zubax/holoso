@@ -61,7 +61,7 @@ def operand_templates(node: MirOperation, mir: Mir, pool: Mapping[ValueId, Poole
             template = bool_operand_template(mir, vid, conditioner)
         if position in node.primitive.unconditioned_operands:
             assert isinstance(template, WideOperandTemplate)  # the declaration admits float ports alone
-            template = replace(template, conditioner=FloatSignControl())
+            template = replace(template, conditioner=FloatSignControl.IDENTITY)
         templates.append(template)
     return templates
 
@@ -232,7 +232,7 @@ def build_const_pool(mir: Mir) -> ConstPool:
         assert type(value) is float
         magnitude = mir.float_format.encode(abs(value))
         negate = math.copysign(1.0, value) < 0.0
-        pool[vid] = PooledConst(intern(magnitude), FloatSignControl(negate=negate))
+        pool[vid] = PooledConst(intern(magnitude), FloatSignControl.NEGATE if negate else FloatSignControl.IDENTITY)
     return ConstPool(values, pool)
 
 

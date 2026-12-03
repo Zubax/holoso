@@ -65,6 +65,16 @@ A state attribute's shape and type come from the reset snapshot, so a field anno
 (`P: Float64[np.ndarray, "2 2"]` on an instance holding a 3x3) is documentation rather than a checked declaration.
 Parameter and return annotations are checked, so the module boundary is judged while the state boundary is not.
 
+## HIR
+
+### If-conversion can lengthen a transaction
+
+The if-conversion budget (`ifconv_max_ops`) counts the operations in each arm and never compares latencies, so it
+converts a diamond whose arms contend for one operator into straight-line code that runs both arms on that operator.
+With one integer adder, a branch whose two arms each chain six additions takes 10 cycles as a real branch and 15 once
+converted under the default budget of 8. Since speed comes first, conversion should weigh what the converted region
+costs against the branch, which needs the arms' demand on the operators they share, not only their size.
+
 ## LIR
 
 ### The number of fetch stages is still not configurable
@@ -225,8 +235,3 @@ ships predefined per-operation staging). Not a priority; the solution is unclear
 an operator with an error output is asserted to have a register stage under every primitive, which every such operator
 has today. Should one ever be combinational, either `err_pc` takes all ones for no error, which costs an extra bit
 wherever the ROM depth is a power of two, or a separate error flag accompanies it.
-
-### Retire the inline support header
-
-`holoso_support_inline.vh` is spliced into every kernel module. Its helpers are all very simple expressions, and each
-inline primitive could render its own through `verilog_expr()`, as some already do, retiring the header.

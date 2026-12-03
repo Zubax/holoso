@@ -6,7 +6,7 @@ the two primitives that belong to no one family.
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from enum import Enum
+from enum import Enum, Flag
 from functools import cached_property
 from typing import Any, ClassVar, Self, assert_never
 
@@ -19,37 +19,36 @@ from .._type import BoolType, FloatType, IntType, ScalarType
 from .._util import Relation
 
 
-@dataclass(frozen=True, slots=True)
-class FloatSignControl:
+class FloatSignControl(Flag):
     """A hardware-side floating-point sign conditioner: absolute value first, then optional negation."""
 
-    negate: bool = False
-    absolute: bool = False
+    IDENTITY = 0
+    NEGATE = 1
+    ABSOLUTE = 2
+
+    def __hash__(self) -> int:
+        # An enum hashes by its member's name, which varies with PYTHONHASHSEED; hashing by value keeps the iteration
+        # order of every set holding a conditioner, and with it the compiler's output, identical from run to run.
+        return hash(self.value)
 
     def then(self, outer: FloatSignControl) -> FloatSignControl:
-        if outer.absolute:
-            return FloatSignControl(negate=outer.negate, absolute=True)
-        return FloatSignControl(negate=self.negate ^ outer.negate, absolute=self.absolute)
+        return outer if FloatSignControl.ABSOLUTE in outer else self ^ outer
 
     def apply_value(self, value: FloatValue) -> FloatValue:
         """On the sign bit alone, as the kernel conditions an operand: a zero keeps its conditioned sign too."""
-        sign = (value.negative and not self.absolute) != self.negate
+        sign = (value.negative and FloatSignControl.ABSOLUTE not in self) != (FloatSignControl.NEGATE in self)
         return FloatValue(value.fmt, value.bits & ~(1 << value.fmt.sign_shift) | int(sign) << value.fmt.sign_shift)
 
     def decorate(self, text: str) -> str:
-        if self.absolute:
+        if FloatSignControl.ABSOLUTE in self:
             text = f"|{text}|"
-        if self.negate:
+        if FloatSignControl.NEGATE in self:
             text = f"-{text}"
         return text
 
     @property
     def is_identity(self) -> bool:
-        return not self.negate and not self.absolute
-
-    @property
-    def encoded(self) -> int:
-        return (1 if self.negate else 0) | (2 if self.absolute else 0)
+        return self is FloatSignControl.IDENTITY
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +109,7 @@ def apply_conditioner(conditioner: PortConditioner, value: ScalarValue) -> Scala
 
 def identity_conditioner(scalar_type: ScalarType) -> PortConditioner:
     if isinstance(scalar_type, FloatType):
-        return FloatSignControl()
+        return FloatSignControl.IDENTITY
     if isinstance(scalar_type, IntType):
         return IntIdentity()
     assert isinstance(scalar_type, BoolType), scalar_type

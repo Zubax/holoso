@@ -34,18 +34,12 @@ def main() -> None:
                 stage_output=0,
             ),
             fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
-            fdivsqrt=holoso.FDivsqrtOptions(
-                stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
-            ),
-            fmul_ilog2=holoso.FMulILog2Options(
-                stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-            ),
             fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
             fexp2=holoso.FExp2Options(
                 stage_input=0,
                 stage_core_kernel_level=6,
                 stage_core=holoso.FExp2Options.CoreStages.NONE,
-                stage_output=0,
+                stage_output=1,
                 fast=True,
             ),
             flog2=holoso.FLog2Options(

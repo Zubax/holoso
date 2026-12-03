@@ -30,7 +30,7 @@ from holoso._operators import (
 )
 from holoso._type import BoolType, IntFormat, IntType
 
-from .hdl_float_oracle import REPO_ROOT, SIMULATORS, build_args, get_seed
+from .hdl_common import REPO_ROOT, SIMULATORS, build_args, get_seed
 
 EXHAUSTIVE_WIDTH_LIMIT = 6
 """At and below this width every operand pair is driven, so the sweep proves the primitives there, not samples them."""
@@ -203,7 +203,7 @@ def test_holoso_int_inline(sim: str, width: int) -> None:
     runner = get_runner(sim)
     build_dir = REPO_ROOT / "build" / "cocotb" / sim / f"int_inline_w{width}"
     runner.build(
-        sources=[generated],  # the expressions call no support function, so the harness stands alone
+        sources=[generated],
         hdl_toplevel=TOPLEVEL,
         build_args=build_args(sim),
         build_dir=build_dir,

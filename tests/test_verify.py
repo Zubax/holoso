@@ -58,7 +58,7 @@ from ._examples import (
 )
 from . import _options as lean
 from ._cosim import run_cosim
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 
 F32 = FloatFormat(8, 24)
 FMT = FloatFormat(6, 18)

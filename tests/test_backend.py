@@ -80,6 +80,7 @@ from holoso._mir import MirOptions, Mir, lower as lower_to_mir
 from ._modelref import (
     build_lir,
     build_ops,
+    default_options,
     mir_options,
     default_ifmt,
     DEFAULT_UNROLL_MAX_TRIPS,
@@ -551,7 +552,7 @@ def test_boolean_only_stateful_module_elaborates(tmp_path: Path) -> None:
 @_requires_iverilog
 def test_state_slot_folded_sign_coexists_with_sibling_port(tmp_path: Path) -> None:
     # A public attribute `y_d` becomes the port state_y_d; a sibling slot `y` whose boundary copy carries a folded sign
-    # is emitted as an inline holoso_fsgnop() call in the state install. Both must elaborate cleanly together.
+    # is conditioned inline in the state install. Both must elaborate cleanly together.
     class Collide:
         def __init__(self) -> None:
             self.y = 0.0
@@ -631,7 +632,7 @@ def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Pat
     op = PooledScheduledOp(
         drive=FMinPrimitive(comparator).drive,
         instance=0,
-        operands=[WideOperand(RegRef(0), FloatSignControl()), WideOperand(RegRef(1), FloatSignControl())],
+        operands=[WideOperand(RegRef(0), FloatSignControl.IDENTITY), WideOperand(RegRef(1), FloatSignControl.IDENTITY)],
         taps=[
             (FMinPrimitive(comparator), PortWrite(RegRef(2), None)),
             (FMaxPrimitive(comparator), PortWrite(RegRef(3), None)),
@@ -648,8 +649,8 @@ def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Pat
         wide_register_count=4,
         inputs=[WideInputLoad("a", RegRef(0), FloatType(fmt)), WideInputLoad("b", RegRef(1), FloatType(fmt))],
         outputs=[
-            WideOutputWire("out_0", WideOperand(RegRef(2), FloatSignControl()), FloatType(fmt)),
-            WideOutputWire("out_1", WideOperand(RegRef(3), FloatSignControl()), FloatType(fmt)),
+            WideOutputWire("out_0", WideOperand(RegRef(2), FloatSignControl.IDENTITY), FloatType(fmt)),
+            WideOutputWire("out_1", WideOperand(RegRef(3), FloatSignControl.IDENTITY), FloatType(fmt)),
         ],
         wide_state_slots=[],
         blocks=[LirBlock(0, [op], [], [], Jump(Exit()), landing_cycle(op.commit_cycle, _FETCH_LAG))],
@@ -809,16 +810,19 @@ def test_an_integer_kernel_model_matches_python_beyond_the_float_width(_integer_
         assert [_decode(value) for value in sim.run(a, b, n, x)] == expected, (a, b, n, x)
 
 
-def test_an_integer_port_binds_no_sign_sideband_and_declares_its_own_width(_integer_result: SynthesisResult) -> None:
+def test_a_float_port_consumes_its_sign_fields_and_an_integer_port_declares_its_own_width(
+    _integer_result: SynthesisResult,
+) -> None:
     """
-    The sign field exists only on a float operand port, and the read mux feeding an integer one must be as wide as the
-    register rather than as the float -- the silent half, which elaborates either way and drops the top bits.
+    The sign fields a float operand port is allocated (the set is the next test's) condition what the port reads, and
+    the read mux feeding an integer port must be as wide as the register rather than as the float -- the silent half,
+    which elaborates either way and drops the top bits.
     """
     verilog = _integer_result.verilog_output.verilog
-    ffromint, frint, iadds = (_instantiation(verilog, name) for name in ("ffromint", "frint", "iadds"))
-    assert "holoso_fsgnop(" not in ffromint  # integer operand, float result
-    assert frint.count("holoso_fsgnop(") == 1 and ".a(holoso_fsgnop(" in frint  # float operand, integer result
-    assert "holoso_fsgnop(" not in iadds
+    for flag in ("negate", "absolute"):
+        assert re.search(
+            rf"^\s*\.a\(\{{.*\buc_frint_\d+_a_{flag}\b.*\}}\),?$", _instantiation(verilog, "frint"), re.MULTILINE
+        )
     assert re.search(r"reg  \[WINT-1:0\] s_iadds_\w+_a;", verilog)
     assert re.search(r"wire \[WINT-1:0\] s_frint_\w+_y_int;", verilog)
     assert re.search(r"reg  \[WFLT-1:0\] s_frint_\w+_a;", verilog)
@@ -829,13 +833,24 @@ def test_only_a_float_port_is_allocated_a_microcode_sign_field(_integer_result: 
     The literal field set for this known kernel: float operand ports only -- no integer port and no result, a result
     never being conditioned at its producer.
     """
-    assert set(re.findall(r"\buc_\w+?_sgn\b", _integer_result.verilog_output.verilog)) == {
-        "uc_fadd_0_a_sgn",
-        "uc_fadd_0_b_sgn",
-        "uc_fcmp_0_a_sgn",
-        "uc_fcmp_0_b_sgn",
-        "uc_frint_0_a_sgn",
-    }
+    fields = set(re.findall(r"\buc_(\w+?)_(negate|absolute)\b", _integer_result.verilog_output.verilog))
+    ports = ("fadd_0_a", "fadd_0_b", "fcmp_0_a", "fcmp_0_b", "frint_0_a")
+    assert fields == {(port, flag) for port in ports for flag in ("negate", "absolute")}
+
+
+def test_a_sign_flag_that_never_varies_leaves_the_microcode_rom() -> None:
+    """`x - y` negates the operand that `x + y` reads as it is, and nothing takes an absolute value."""
+
+    def kernel(x: float, y: float) -> tuple[float, float]:
+        return x + y, x - y
+
+    verilog = synthesize(kernel, default_options(FloatFormat(6, 18))).verilog_output.verilog
+    fields = dict(
+        re.findall(r"^wire\s+(?:\[[^]]+\]\s*)?(uc_fadd_0_\w+?_(?:negate|absolute)) = ([^;]+);", verilog, re.MULTILINE)
+    )
+    assert len(fields) == 4, fields
+    assert sum(value.startswith("ucode_word[") for name, value in fields.items() if name.endswith("_negate")) == 1
+    assert all(value == "1'd0" for name, value in fields.items() if name.endswith("_absolute")), fields
 
 
 def test_an_integer_state_slot_resets_to_its_own_word(_integer_result: SynthesisResult) -> None:

@@ -110,7 +110,8 @@ def test_the_machine_word_sizes_the_wide_register_bank_in_the_rtl() -> None:
         (wreg,) = re.findall(r"^localparam\s+WREG\s*=\s*(\d+);", verilog, re.MULTILINE)
         assert word == IntFormat(width) and int(wint) == width and int(wreg) == width
         assert re.search(r"reg\s+\[WREG-1:0\]\s+regs\b", verilog)
-    assert "WFLT      = WEXP + WMAN;" in _word_of(_add, options, "WintProbe")[1]
+        (wflt,) = re.findall(r"^localparam\s+WFLT\s*=\s*(\d+);", verilog, re.MULTILINE)
+        assert int(wflt) == FMT.wfull
 
 
 def test_a_boolean_only_kernel_allocates_no_wide_register() -> None:

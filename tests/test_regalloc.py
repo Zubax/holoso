@@ -80,7 +80,11 @@ _FADD = FAddPrimitive(FAddOperator.build(_FMT, lean.fadd()))
 _FMUL = FMulPrimitive(FMulOperator.build(_FMT, lean.fmul(), lean.WMULTIPLIER))
 _FDIV = FDivPrimitive(FDivsqrtOperator.build(_FMT, lean.fdivsqrt()))
 _SELECT = SelectPrimitive(FloatType(_FMT))
-_SIGN = FloatSignControl()
+_SIGN = FloatSignControl.IDENTITY
+
+
+def _random_sign(rng: random.Random) -> FloatSignControl:
+    return FloatSignControl.NEGATE if rng.random() < 0.5 else FloatSignControl.IDENTITY
 
 
 def _select_writer(rng: random.Random, values: list[int]) -> InlineWriter:
@@ -88,7 +92,7 @@ def _select_writer(rng: random.Random, values: list[int]) -> InlineWriter:
 
     def arm() -> WideOperandTemplate:
         if rng.random() < 0.2:
-            return WideOperandTemplate(WideConstRef(rng.randrange(2)), FloatSignControl(negate=rng.random() < 0.5))
+            return WideOperandTemplate(WideConstRef(rng.randrange(2)), _random_sign(rng))
         return WideOperandTemplate(rng.choice(values), _SIGN)
 
     condition = BoolOperand(BoolRegRef(rng.randrange(2)), BoolInversion(rng.random() < 0.5))
@@ -140,7 +144,7 @@ def _synthetic(rng: random.Random, effort: int) -> ColoringProblem:
             producers[v].append(rng.choice(templates) if rng.random() < 0.5 else _select_writer(rng, values))
         if rng.random() < 0.25:
             source = v if rng.random() < 0.3 else rng.choice(values)
-            producers[v].append(MoveWriter(WideOperandTemplate(source, FloatSignControl(negate=rng.random() < 0.5))))
+            producers[v].append(MoveWriter(WideOperandTemplate(source, _random_sign(rng))))
     return ColoringProblem(
         movable=movable,
         pinned={v: v for v in inputs},

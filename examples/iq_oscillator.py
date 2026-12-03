@@ -40,7 +40,7 @@ def main() -> None:
             fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
             # Scaling a turn fraction by a power of two is an exponent add.
             fmul_ilog2=holoso.FMulILog2Options(
-                stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
+                stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
             ),
             fcordic=holoso.FCordicOptions(
                 stage_input=0,
@@ -59,7 +59,6 @@ def main() -> None:
                 stage_output=0,
             ),
             frint=holoso.FRintOptions(stage_input=0, stage_core=holoso.FRintOptions.CoreStages.MASK, stage_output=0),
-            iadds=holoso.IAddsOptions(stage_output=1),
         ),
         ffmt=holoso.FloatFormat(wexp=8, wman=36),
         wmultiplier=18,

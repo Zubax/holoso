@@ -22,7 +22,7 @@ from holoso._backend.verilog import generate
 from holoso._eel import lower
 from holoso._mir import MirOptions, lower as lower_to_mir
 
-from .hdl_float_oracle import REPO_ROOT, SIMULATORS, build_args, drive_reset, start_clock
+from .hdl_common import REPO_ROOT, SIMULATORS, build_args, drive_reset, start_clock
 from .._modelref import build_lir, mir_options, DEFAULT_UNROLL_MAX_TRIPS
 from .. import _options as lean
 

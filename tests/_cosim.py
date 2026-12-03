@@ -10,7 +10,7 @@ from holoso._backend.cocotb import generate as generate_testbench
 from holoso._value import ScalarLike
 from cocotb_tools.runner import get_runner
 
-from .hdl.hdl_float_oracle import REPO_ROOT, build_args
+from .hdl.hdl_common import REPO_ROOT, build_args
 
 
 def run_cosim(sim: str, result: SynthesisResult, vectors: Sequence[Mapping[str, ScalarLike]] | None = None) -> None:

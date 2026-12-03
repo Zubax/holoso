@@ -36,9 +36,6 @@ def main() -> None:
             fdivsqrt=holoso.FDivsqrtOptions(
                 stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=1, fast=True
             ),
-            fmul_ilog2=holoso.FMulILog2Options(
-                stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.NONE, stage_output=0
-            ),
             fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
             fcordic=holoso.FCordicOptions(
                 stage_input=0,

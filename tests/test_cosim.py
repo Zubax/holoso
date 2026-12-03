@@ -50,7 +50,7 @@ from ._modelref import (
     SharedLiveOutBool,
     staged_options,
 )
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 from .test_sharing import (
     _cast_read_past_the_merge,
     _complement_returned_early_twice,

@@ -11,14 +11,12 @@ declaration carries the synthesis attributes given for it, such as a tool-specif
 
 Storage is a sparse, schedule-specific register file emitted inline instead of a general-purpose multiport file. Value
 routing is uniform: each operand port's read mux is a `case` over that port's read codebook (its registers and the
-constants it reads), and each register's write is a `case` over that register's write codebook selected by a tiny
-per-register opcode (code 0 == NOP hold). PC drives only the sequencer; it never gates a datapath read or write.
+constants it reads), and a tiny per-register write opcode selects the register's next value from its write codebook
+(code 0 == NOP hold). PC drives only the sequencer; it never gates a datapath read or write.
 """
 
 import logging
 from dataclasses import dataclass
-from functools import cache
-from importlib import resources
 from textwrap import dedent
 from typing import assert_never
 
@@ -42,12 +40,6 @@ class VerilogOutput:
 
     def __str__(self) -> str:
         return f"{type(self).__name__}(verilog_bytes={len(self.verilog.encode())})"
-
-
-@cache
-def _inline_support() -> str:
-    """The helper functions spliced into the kernel module."""
-    return resources.files(__package__).joinpath("holoso_support_inline.vh").read_text(encoding="utf-8").strip()
 
 
 def _attributes(attrs: zkf.Attrs) -> str:
@@ -164,10 +156,9 @@ class _WideRenderer:
         raw = _source_net(source)
         match conditioner:
             case FloatSignControl():
-                view = f"{raw}[WFLT-1:0]" if self._active else raw
                 if not conditioner.is_identity:
-                    return f"holoso_fsgnop({view}, 2'd{conditioner.encoded})"
-                return view
+                    return sign_conditioned(raw, conditioner)
+                return f"{raw}[WFLT-1:0]" if self._active else raw
             case IntIdentity():
                 return raw  # an integer port folds nothing, and an integer is WREG wide by construction
             case _:
@@ -190,7 +181,7 @@ class _WideRenderer:
     ) -> str:
         """
         An inline firing's combinational RHS: the primitive's own expression over its operand nets (a float operand's
-        folded sign applies inline via `holoso_fsgnop`), a boolean result's inversion folded into the expression.
+        folded sign applies to it inline), a boolean result's inversion folded into the expression.
         """
         expr = primitive.verilog_expr(*[self.operand_rhs(operand) for operand in operands])
         return inversion.decorate(f"({expr})") if inversion is not None and inversion.invert else expr
@@ -242,6 +233,22 @@ def _hex_literal(width: int, bits: int) -> str:
     return f"{width}'h{bits:0{(width + 3) // 4}x}"
 
 
+def sign_conditioned(net: str, control: FloatSignControl) -> str:
+    """
+    A float held in the low WFLT bits of `net`, a register-file or constant net, under a sign conditioner folded at
+    compile time. The net is indexed rather than narrowed first, since a part-select of a part-select is not Verilog.
+    """
+    assert not control.is_identity
+    if FloatSignControl.ABSOLUTE in control:
+        return f"{{1'b{int(FloatSignControl.NEGATE in control)}, {net}[WFLT-2:0]}}"
+    return f"{{~{net}[WFLT-1], {net}[WFLT-2:0]}}"
+
+
+def sign_selected(net: str, negate: str, absolute: str) -> str:
+    """As `sign_conditioned`, the conditioner chosen per firing by the one-bit nets raising its two flags."""
+    return f"{{({net}[WFLT-1] & ~{absolute}) ^ {negate}, {net}[WFLT-2:0]}}"
+
+
 def generate(lir: Lir, ucode_rom_attrs: zkf.Attrs) -> VerilogOutput:
     assert lir.fetch_lag == 2, "only the 3-stage control fetch is implemented"
     w = _Writer()
@@ -268,7 +275,6 @@ def generate(lir: Lir, ucode_rom_attrs: zkf.Attrs) -> VerilogOutput:
 
     _emit_header(w, lir)
     _emit_localparams(w, lir, cycw, pcw, ucw)
-    _emit_inline_support(w)
     _emit_declarations(w, lir, tapped)
     _emit_consts(w, lir)
     _emit_microcode_rom(w, fields, ucw, depth, issues_by_cycle, commits_by_cycle, landings, ucode_rom_attrs)
@@ -351,9 +357,7 @@ def _emit_localparams(w: _Writer, lir: Lir, cycw: int, pcw: int, ucw: int) -> No
     fetch_lag = lir.fetch_lag
     fetch_stages = fetch_lag + 1
     w(f"""
-localparam           WEXP      ={fmt.wexp:4};  // float exponent bits fixed by the static schedule
-localparam           WMAN      ={fmt.wman:4};  // float mantissa bits fixed by the static schedule
-localparam           WFLT      = WEXP + WMAN;
+localparam           WFLT      ={fmt.wfull:4};  // float width
 localparam           WINT      ={ifmt.width:4};  // native integer width
 localparam           WREG      ={wreg:4};  // wide register width
 localparam           NREG      ={nreg:4};  // wide register count
@@ -364,15 +368,6 @@ localparam           UCW       ={ucw:4};  // microcode word width after lifting 
 localparam           NBREG     ={nbreg:4};  // boolean register count
 // pc: 0 = idle/accept; out_valid on an exiting terminator PC (fetch leads execution).
 """)
-    # Cross-check the ZKF +1.0 formula against the codec at build time. This is the contract holoso_ffrombool's
-    # concatenation implements (bias exponent at the fraction MSb, zero sign/fraction); a format whose codec disagreed
-    # with it would be caught here rather than miscompiling.
-    assert (((1 << (fmt.wexp - 1)) - 1) << (fmt.wman - 1)) == fmt.encode(1.0).bits
-    w("")
-
-
-def _emit_inline_support(w: _Writer) -> None:
-    w(_inline_support())
     w("")
 
 
@@ -456,7 +451,10 @@ def _connection(
     operator, sig, base = inst.operator, _sig(inst), inst.name
     if name in operand_names(lir, inst):
         net = f"{sig}_{name}"
-        return f"holoso_fsgnop({net}, {f_osgn(base, name)})" if has_sign_control(operator.operand_ports[name]) else net
+        if not has_sign_control(operator.operand_ports[name]):
+            return net
+        negate, absolute = (f_osgn(base, name, flag) for flag in (FloatSignControl.NEGATE, FloatSignControl.ABSOLUTE))
+        return sign_selected(net, negate, absolute)
     if name in operator.output_ports:
         return f"{sig}_{name}" if (inst, name) in tapped else ""
     if name in operator.error_ports or name == _HANDSHAKE_READY:

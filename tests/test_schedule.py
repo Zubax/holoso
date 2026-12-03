@@ -1306,7 +1306,7 @@ def test_sign_paired_constants_collapse_to_one_magnitude() -> None:
         if isinstance(opnd.source, WideConstRef)
     ]
     assert [opnd.source.index for opnd in operands] == [0, 0]
-    assert {opnd.conditioner for opnd in operands} == {FloatSignControl(), FloatSignControl(negate=True)}
+    assert {opnd.conditioner for opnd in operands} == {FloatSignControl.IDENTITY, FloatSignControl.NEGATE}
     assert [float(value) for value in build_model(lir).run(1.0, 2.0)] == [1001.0, -998.0]
 
 
@@ -1488,8 +1488,8 @@ def test_select_folds_arm_signs_into_operand_conditioners() -> None:
     assert len(selects) == 1
     (select,) = selects
     cond, arm_true, arm_false = select.operands
-    assert isinstance(arm_true, WideOperand) and arm_true.conditioner == FloatSignControl()
-    assert isinstance(arm_false, WideOperand) and arm_false.conditioner == FloatSignControl(negate=True)
+    assert isinstance(arm_true, WideOperand) and arm_true.conditioner == FloatSignControl.IDENTITY
+    assert isinstance(arm_false, WideOperand) and arm_false.conditioner == FloatSignControl.NEGATE
     assert not [op for block in lir.blocks for op in block.ops if op.inst.operator.name != "fcmp"]
     # The public value twin is test_public_api_behavior.py test_sign_folds_into_select_both_orientations.
 

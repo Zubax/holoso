@@ -8,9 +8,9 @@ from .._util import ValueId
 def sign_of(node: Operation) -> FloatSignControl | None:
     match node:
         case Operation(operator=FloatNeg()):
-            return FloatSignControl(negate=True)
+            return FloatSignControl.NEGATE
         case Operation(operator=FloatAbs()):
-            return FloatSignControl(absolute=True)
+            return FloatSignControl.ABSOLUTE
         case _:
             return None
 
@@ -20,7 +20,7 @@ def collapse_signs(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, F
     The base value under a chain of semantic sign operations and the one control they amount to. Peeling runs
     outermost first while composition needs innermost first, which `sign.then(control)` supplies.
     """
-    control = FloatSignControl()
+    control = FloatSignControl.IDENTITY
     node = nodes[vid]
     while isinstance(node, Operation) and (sign := sign_of(node)) is not None:
         control = sign.then(control)

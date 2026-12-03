@@ -68,7 +68,6 @@ def main() -> None:
                 fmul_ilog2=holoso.FMulILog2Options(
                     stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
                 ),
-                fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
             ),
             ffmt=narrow,
             wmultiplier=18,
@@ -92,7 +91,6 @@ def main() -> None:
                 fmul_ilog2=holoso.FMulILog2Options(
                     stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0
                 ),
-                fcmp=holoso.FCmpOptions(stage_input=0, stage_output=0),
             ),
             ffmt=wide,
             wmultiplier=18,

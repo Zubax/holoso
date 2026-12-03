@@ -221,7 +221,7 @@ def main() -> None:
             ),
             fmul=holoso.FMulOptions(stage_input=1, stage_core_mul=3, stage_output=1),
             fdivsqrt=holoso.FDivsqrtOptions(
-                stage_input=1, stage_core=holoso.FDivsqrtOptions.CoreStages.FIRST_DIGIT, stage_output=1, fast=True
+                stage_input=1, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=1, fast=False
             ),
             fcordic=holoso.FCordicOptions(
                 stage_input=1,
@@ -231,12 +231,11 @@ def main() -> None:
                 | holoso.FCordicOptions.CoreStages.FOLDED
                 | holoso.FCordicOptions.CoreStages.TAKEN
                 | holoso.FCordicOptions.CoreStages.ORDERED
-                | holoso.FCordicOptions.CoreStages.ANGLE
                 | holoso.FCordicOptions.CoreStages.NORMALIZE_INPUT
                 | holoso.FCordicOptions.CoreStages.NORMALIZE
                 | holoso.FCordicOptions.CoreStages.PACK,
                 stage_output=1,
-                fast=False,
+                fast=True,
             ),
             fcmp=holoso.FCmpOptions(stage_input=1, stage_output=1),
             fmul_ilog2=holoso.FMulILog2Options(

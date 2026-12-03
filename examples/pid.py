@@ -48,7 +48,6 @@ def main() -> None:
             fadd=holoso.FAddOptions(
                 stage_input=0,
                 stage_core=holoso.FAddOptions.CoreStages.DECODE
-                | holoso.FAddOptions.CoreStages.OPERANDS
                 | holoso.FAddOptions.CoreStages.ALIGN
                 | holoso.FAddOptions.CoreStages.SUM
                 | holoso.FAddOptions.CoreStages.NORMALIZE
@@ -57,7 +56,7 @@ def main() -> None:
             ),
             fmul=holoso.FMulOptions(stage_input=0, stage_core_mul=3, stage_output=1),
             fdivsqrt=holoso.FDivsqrtOptions(
-                stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.NONE, stage_output=1, fast=True
+                stage_input=0, stage_core=holoso.FDivsqrtOptions.CoreStages.FIRST_DIGIT, stage_output=1, fast=True
             ),
             fmul_ilog2=holoso.FMulILog2Options(
                 stage_input=0, stage_core=holoso.FMulILog2Options.CoreStages.DECODE, stage_output=0

@@ -67,7 +67,6 @@ version = { attr = "holoso.__version__" }
 include = ["holoso*"]
 
 [tool.setuptools.package-data]
-"holoso._backend.verilog" = ["*.vh"]    # TODO goes away next
 "holoso._backend.html" = ["*.css", "*.js"]
 "holoso" = ["py.typed"]
 

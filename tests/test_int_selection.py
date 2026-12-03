@@ -55,6 +55,7 @@ from .test_int_synthesis import (
     times_eight,
     truncated_and_floored,
 )
+from ._public import landings
 from . import _options as lean
 
 OPTIONS = Options(
@@ -194,7 +195,7 @@ def test_exponent_extraction_places_the_limit_cases_outside_the_finite_span() ->
         builder.operation(
             FILog2Primitive(FILog2Operator.build(fmt, ifmt, lean.filog2())),
             [builder.input("x", FloatType(fmt))],
-            [FloatSignControl()],
+            [FloatSignControl.IDENTITY],
         ),
         IntIdentity(),
     )
@@ -249,7 +250,7 @@ def test_a_negated_operand_folds_onto_the_conversion() -> None:
     mir = _select(negated_crossing)
     assert _mnemonics(mir) == ["frint"]
     (conversion,) = _operations(mir, "frint")
-    assert conversion.operand_conditioners == (FloatSignControl(negate=True),)
+    assert conversion.operand_conditioners == (FloatSignControl.NEGATE,)
 
 
 def test_a_sign_applied_after_the_rounding_blocks_the_absorption() -> None:
@@ -289,7 +290,7 @@ def test_an_unconditioned_operand_keeps_the_identity_conditioner_through_lowerin
         builder.block()
         builder.output(
             "exponent",
-            builder.operation(primitive, [builder.const(value, FloatType(fmt))], [FloatSignControl()]),
+            builder.operation(primitive, [builder.const(value, FloatType(fmt))], [FloatSignControl.IDENTITY]),
             IntIdentity(),
         )
         builder.ret()
@@ -301,7 +302,9 @@ def test_an_unconditioned_operand_keeps_the_identity_conditioner_through_lowerin
         for operand in firing.operands:
             assert isinstance(operand, WideOperand)  # a float port, so the wide bank
             assert operand.conditioner.is_identity, value
-        assert re.search(r"\buc_filog2_0_a_sgn\s*=\s*2'd0;", generate(lir, {}).verilog), value
+        verilog = generate(lir, {}).verilog
+        for flag in ("negate", "absolute"):
+            assert re.search(rf"\buc_filog2_0_a_{flag}\s*=\s*1'd0;", verilog), value
 
 
 def test_a_sign_that_cannot_be_observed_costs_no_conditioner() -> None:
@@ -313,10 +316,15 @@ def test_a_sign_that_cannot_be_observed_costs_no_conditioner() -> None:
     def kernel(x: float) -> tuple[bool, bool]:
         return bool(x), bool(-x)
 
-    # The conditioner count is the sentinel; `bool(x)` and `bool(-x)` agree for every x, so the values below only
-    # confirm that the erasure left the answer intact.
+    # One landing over the operand as it is, read by both outputs, is the sentinel; `bool(x)` and `bool(-x)` agree for
+    # every x, so the values below only confirm that the erasure left the answer intact.
     result = holoso.synthesize(kernel, OPTIONS, name="unobservable_sign")
-    assert result.verilog_output.verilog.count("holoso_fsgnop(") == 0
+    verilog = result.verilog_output.verilog
+    (landing,) = landings(verilog)
+    flag = re.fullmatch(r"b(\d+)=bool\(r\d+\)", landing)
+    assert flag is not None, landing
+    taps = dict(re.findall(r"^assign (out_\w+) = (.*);$", verilog, re.MULTILINE))
+    assert taps["out_0"] == taps["out_1"] == f"bregs[{flag.group(1)}]", taps
     model = result.numerical_model.elaborate()
     for x in (2.5, -2.5, 0.0):
         assert tuple(bool(value) for value in model.run(x)) == kernel(x), x
@@ -363,8 +371,7 @@ def test_every_unconditioned_declaration_holds_over_every_result() -> None:
         for magnitude in magnitudes:
             base = fmt.encode(magnitude)
             answers = {
-                primitive.evaluate(FloatSignControl(negate=negate, absolute=absolute).apply_value(base))
-                for negate in (False, True)
-                for absolute in (False, True)
+                primitive.evaluate(FloatSignControl(code).apply_value(base))
+                for code in range(1 << len(FloatSignControl))
             }
             assert len(answers) == 1, (type(primitive).__name__, magnitude, answers)

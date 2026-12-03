@@ -50,8 +50,7 @@ def test_constant_only_module_keeps_operator_configured_format() -> None:
     fmt = FloatFormat(6, 18)
     result = holoso.synthesize(const_only, _ops(fmt))
     assert result.numerical_model.float_format == fmt
-    assert _has_localparam(result.verilog_output.verilog, "WEXP", 6)
-    assert _has_localparam(result.verilog_output.verilog, "WMAN", 18)
+    assert _has_localparam(result.verilog_output.verilog, "WFLT", fmt.wfull)
     assert [(p.name, p.width) for p in result.output_ports] == [("out_0", fmt.wfull)]
     assert result.numerical_model.elaborate().run() == [fmt.encode(3.5)]
 

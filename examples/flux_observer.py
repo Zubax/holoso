@@ -79,7 +79,7 @@ def main() -> None:
                 stage_input=1,
                 stage_core=holoso.FAddOptions.CoreStages.OPERANDS
                 | holoso.FAddOptions.CoreStages.ALIGNED
-                | holoso.FAddOptions.CoreStages.NORMALIZE
+                | holoso.FAddOptions.CoreStages.SUM
                 | holoso.FAddOptions.CoreStages.NORMALIZED,
                 stage_output=1,
             ),

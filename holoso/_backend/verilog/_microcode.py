@@ -138,8 +138,10 @@ def f_input(base: str, port: str) -> str:
     return f"uc_{base}_{port}"
 
 
-def f_osgn(base: str, port: str) -> str:
-    return f"uc_{base}_{port}_sgn"
+def f_osgn(base: str, port: str, flag: FloatSignControl) -> str:
+    """The one-bit field raising one sign-control flag on a float operand port."""
+    assert flag.name is not None and flag.value.bit_count() == 1
+    return f"uc_{base}_{port}_{flag.name.lower()}"
 
 
 def f_rd(base: str, port: str) -> str:
@@ -204,7 +206,8 @@ def build_microcode(
             add(f_input(base, port), Shape.cast(members[port].shape).width)
         for port in operand_names(lir, inst):
             if has_sign_control(operator.operand_ports[port]):
-                add(f_osgn(base, port), 2)
+                for flag in FloatSignControl:
+                    add(f_osgn(base, port, flag), 1)
             read_book = read_books[(inst, port)]
             if len(read_book.sources) > 1:
                 add(f_rd(base, port), read_book.opcode_width)
@@ -223,7 +226,8 @@ def build_microcode(
             assert isinstance(operand, WideOperand), "operators read only wide operands (no read lane)"
             if has_sign_control(operator.operand_ports[port]):
                 assert isinstance(operand.conditioner, FloatSignControl)
-                put(f_osgn(base, port), ci, operand.conditioner.encoded)
+                for flag in FloatSignControl:
+                    put(f_osgn(base, port, flag), ci, int(flag in operand.conditioner))
             else:
                 assert operand.conditioner.is_identity, "an integer port has no sign field"
             field = f_rd(base, port)

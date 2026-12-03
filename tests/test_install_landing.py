@@ -35,7 +35,7 @@ from ._modelref import (
     Vector,
     block_makespan,
 )
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 
 
 def _build(spec: ExampleSpec) -> Lir:

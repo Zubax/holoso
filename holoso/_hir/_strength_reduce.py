@@ -1,6 +1,6 @@
 """
 HIR algebraic strength reduction and constant folding. Every rewrite here is licensed by the fastmath charter in
-DESIGN.md (Direction): the identities hold unconditionally for every value, and no rewrite may consult a numeric format
+DESIGN.md: the identities hold unconditionally for every value, and no rewrite may consult a numeric format
 or decline because the datapath would answer differently.
 """
 

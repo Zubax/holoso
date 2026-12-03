@@ -23,7 +23,7 @@ from holoso._type import IntType
 from ._cosim import generated_dir, run_bench
 from ._modelref import build_lir
 from ._scaler import OffsetPrimitive, ProductPrimitive, ScalerOperator
-from .hdl.hdl_float_oracle import REPO_ROOT, SIMULATORS
+from .hdl.hdl_common import REPO_ROOT, SIMULATORS
 
 _FMT, _IFMT = FloatFormat(6, 18), IntFormat(32)
 _A, _B = 1_500_000_000, -7

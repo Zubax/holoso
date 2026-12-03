@@ -18,7 +18,7 @@ from holoso import FloatFormat
 
 from ._cosim import run_cosim
 from ._modelref import default_options
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 
 _FMT = FloatFormat(6, 18)
 

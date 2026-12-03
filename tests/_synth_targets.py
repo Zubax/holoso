@@ -618,6 +618,7 @@ TARGETS: list[SynthTarget] = [
                 stage_output=0,
             ),
             fmul=FMulOptions(stage_input=0, stage_core_mul=1, stage_output=0),
+            fmul_ilog2=FMulILog2Options(stage_input=0, stage_core=FMulILog2Options.CoreStages.DECODE, stage_output=0),
             wmultiplier=18,
         ),
     ),
@@ -689,7 +690,7 @@ TARGETS: list[SynthTarget] = [
                 | FAddOptions.CoreStages.PACK,
                 stage_output=0,
             ),
-            fmul=FMulOptions(stage_input=0, stage_core_mul=1, stage_output=1),
+            fmul=FMulOptions(stage_input=0, stage_core_mul=2, stage_output=1),
             wmultiplier=18,
         ),
     ),
@@ -800,7 +801,8 @@ TARGETS: list[SynthTarget] = [
                 stage_core=FAddOptions.CoreStages.DECODE
                 | FAddOptions.CoreStages.ALIGN
                 | FAddOptions.CoreStages.ALIGNED
-                | FAddOptions.CoreStages.NORMALIZE,
+                | FAddOptions.CoreStages.NORMALIZE
+                | FAddOptions.CoreStages.NORMALIZED,
                 stage_output=0,
             ),
             wmultiplier=18,
@@ -934,8 +936,8 @@ TARGETS: list[SynthTarget] = [
                 stage_input=0,
                 stage_core=FAddOptions.CoreStages.OPERANDS
                 | FAddOptions.CoreStages.ALIGNED
-                | FAddOptions.CoreStages.SUM
-                | FAddOptions.CoreStages.NORMALIZE,
+                | FAddOptions.CoreStages.NORMALIZE
+                | FAddOptions.CoreStages.NORMALIZED,
                 stage_output=0,
             ),
             wmultiplier=18,
@@ -1185,7 +1187,7 @@ TARGETS: list[SynthTarget] = [
             ),
             fmul=FMulOptions(stage_input=0, stage_core_mul=2, stage_output=0),
             fdivsqrt=FDivsqrtOptions(
-                stage_input=1, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
+                stage_input=0, stage_core=FDivsqrtOptions.CoreStages.FIRST_DIGIT, stage_output=0, fast=True
             ),
             wmultiplier=18,
         ),
@@ -1237,7 +1239,7 @@ TARGETS: list[SynthTarget] = [
                 | FAddOptions.CoreStages.PACK,
                 stage_output=0,
             ),
-            fmul=FMulOptions(stage_input=0, stage_core_mul=1, stage_output=0),
+            fmul=FMulOptions(stage_input=0, stage_core_mul=1, stage_output=1),
             fcordic=FCordicOptions(
                 stage_input=0,
                 stage_core_mul=0,
@@ -1259,8 +1261,7 @@ TARGETS: list[SynthTarget] = [
             _F_e6m18,
             fadd=FAddOptions(
                 stage_input=0,
-                stage_core=FAddOptions.CoreStages.DECODE
-                | FAddOptions.CoreStages.OPERANDS
+                stage_core=FAddOptions.CoreStages.OPERANDS
                 | FAddOptions.CoreStages.ALIGNED
                 | FAddOptions.CoreStages.NORMALIZE,
                 stage_output=0,
@@ -1272,6 +1273,7 @@ TARGETS: list[SynthTarget] = [
                 stage_core_mul=0,
                 stage_core=FCordicOptions.CoreStages.TAKEN
                 | FCordicOptions.CoreStages.ORDERED
+                | FCordicOptions.CoreStages.ANGLE
                 | FCordicOptions.CoreStages.NORMALIZE
                 | FCordicOptions.CoreStages.PACK,
                 stage_output=0,
@@ -1292,11 +1294,9 @@ TARGETS: list[SynthTarget] = [
             _F_e6m18,
             fadd=FAddOptions(
                 stage_input=0,
-                stage_core=FAddOptions.CoreStages.DECODE
-                | FAddOptions.CoreStages.OPERANDS
+                stage_core=FAddOptions.CoreStages.OPERANDS
                 | FAddOptions.CoreStages.ALIGNED
-                | FAddOptions.CoreStages.NORMALIZE
-                | FAddOptions.CoreStages.PACK,
+                | FAddOptions.CoreStages.NORMALIZE,
                 stage_output=0,
             ),
             fmul=FMulOptions(stage_input=0, stage_core_mul=2, stage_output=1),
@@ -1310,8 +1310,10 @@ TARGETS: list[SynthTarget] = [
                 stage_core_mul=3,
                 stage_core=FCordicOptions.CoreStages.REDUCED
                 | FCordicOptions.CoreStages.FOLDED
+                | FCordicOptions.CoreStages.CORRECTIONS
                 | FCordicOptions.CoreStages.TAKEN
                 | FCordicOptions.CoreStages.ORDERED
+                | FCordicOptions.CoreStages.ANGLE
                 | FCordicOptions.CoreStages.NORMALIZE
                 | FCordicOptions.CoreStages.PACK,
                 stage_output=0,
@@ -1373,6 +1375,9 @@ TARGETS: list[SynthTarget] = [
         ),
         kernel=_imu_fusion_kernel,
     ),
+    # Exempt from the trim for the operator input and output stages it enables, which it keeps: on a kernel this large
+    # they draw a register boundary between the kernel and the operator circuits, so the closure does not hinge on how
+    # close the placer puts them.
     _for_example(
         "imu_fusion",
         FlowId.YOSYS_ECP5,
@@ -1386,24 +1391,22 @@ TARGETS: list[SynthTarget] = [
                 | FAddOptions.CoreStages.ALIGNED
                 | FAddOptions.CoreStages.NORMALIZE
                 | FAddOptions.CoreStages.PACK,
-                stage_output=0,
+                stage_output=1,
             ),
             fmul=FMulOptions(stage_input=0, stage_core_mul=2, stage_output=1),
             fdivsqrt=FDivsqrtOptions(
-                stage_input=1, stage_core=FDivsqrtOptions.CoreStages.FIRST_DIGIT, stage_output=0, fast=True
+                stage_input=1, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=False
             ),
-            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.DECODE, stage_output=0),
+            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.NONE, stage_output=0),
             filog2=FILog2Options(stage_input=1, stage_output=0),
-            fcmp=FCmpOptions(stage_input=1, stage_output=0),
+            fcmp=FCmpOptions(stage_input=1, stage_output=1),
             ffma=FFmaOptions(
                 stage_input=1,
-                stage_core_mul=2,
-                stage_core_add=FAddOptions.CoreStages.DECODE
+                stage_core_mul=1,
+                stage_core_add=FAddOptions.CoreStages.OPERANDS
                 | FAddOptions.CoreStages.ALIGN
-                | FAddOptions.CoreStages.ALIGNED
                 | FAddOptions.CoreStages.SUM
                 | FAddOptions.CoreStages.NORMALIZE
-                | FAddOptions.CoreStages.NORMALIZED
                 | FAddOptions.CoreStages.PACK,
                 stage_output=0,
             ),
@@ -1712,7 +1715,7 @@ TARGETS: list[SynthTarget] = [
                 stage_input=0,
                 stage_core_kernel_level=6,
                 stage_core_mul=3,
-                stage_core=FLog2Options.CoreStages.ALIGN,
+                stage_core=FLog2Options.CoreStages.NONE,
                 stage_output=0,
                 fast=True,
             ),

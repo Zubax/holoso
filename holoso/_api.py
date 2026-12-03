@@ -140,7 +140,7 @@ class Options:
     How hard to search for the best register allocation, in annealing proposals (candidate moves) per decision: a
     value's register, the operand order of an operation that reads its operands either way round (a commutative one,
     or a relation with a mirrored form), and the instance of an operation whose operator has several. 0 skips the
-    annealing and keeps the greedy starting allocation after one local-improvement pass.
+    annealing and keeps the greedy starting allocation after a local-improvement descent.
     Better machines take longer to build.
     """
 

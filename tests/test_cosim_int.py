@@ -15,7 +15,7 @@ from ._cosim import rendered_instance, run_cosim
 from ._eel_corpus import INT_CASES, rows
 from ._eeloracle import InputRow
 from ._modelref import default_options
-from .hdl.hdl_float_oracle import SIMULATORS
+from .hdl.hdl_common import SIMULATORS
 from .test_int_selection import countdown
 from .test_int_synthesis import (
     difference_and_order,

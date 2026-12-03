@@ -737,6 +737,15 @@ class FHypotPrimitive(PooledPrimitive[zkf.Cordic]):
         return f"hypot({y},{x})"
 
 
+def _literal(value: FloatValue) -> str:
+    """
+    A float encoding as a sized literal. A classifier tests its operand by masking it whole against such literals,
+    since the operand may be a part-select or a concatenation, neither of which Verilog lets one select from again.
+    """
+    width = value.fmt.wfull
+    return f"{width}'h{value.bits:0{(width + 3) // 4}x}"
+
+
 @dataclass(frozen=True, slots=True)
 class _FloatClassificationPrimitive(InlinePrimitive, ABC):
     fmt: FloatFormat
@@ -758,7 +767,8 @@ class FloatIsFinitePrimitive(_FloatClassificationPrimitive):
 
     def verilog_expr(self, *operand_nets: str) -> str:
         (a,) = operand_nets
-        return f"holoso_fisfinite({a})"
+        exponent = _literal(self.fmt.inf())
+        return f"((({a}) & {exponent}) != {exponent})"
 
     def evaluate(self, *operands: ScalarValue) -> bool:
         (a,) = self._validated_operands(operands)
@@ -774,7 +784,7 @@ class FloatIsPosInfPrimitive(_FloatClassificationPrimitive):
 
     def verilog_expr(self, *operand_nets: str) -> str:
         (a,) = operand_nets
-        return f"holoso_fisposinf({a})"
+        return f"((({a}) & {_literal(self.fmt.inf(1))}) == {_literal(self.fmt.inf())})"
 
     def evaluate(self, *operands: ScalarValue) -> bool:
         (a,) = self._validated_operands(operands)
@@ -790,7 +800,8 @@ class FloatIsNegInfPrimitive(_FloatClassificationPrimitive):
 
     def verilog_expr(self, *operand_nets: str) -> str:
         (a,) = operand_nets
-        return f"holoso_fisneginf({a})"
+        signed = _literal(self.fmt.inf(1))
+        return f"((({a}) & {signed}) == {signed})"
 
     def evaluate(self, *operands: ScalarValue) -> bool:
         (a,) = self._validated_operands(operands)
@@ -813,7 +824,7 @@ class FloatToBoolPrimitive(InlinePrimitive):
 
     def verilog_expr(self, *operand_nets: str) -> str:
         (a,) = operand_nets
-        return f"holoso_ftobool({a})"
+        return f"((({a}) & {_literal(self.fmt.inf())}) != {_literal(self.fmt.encode(0.0))})"
 
     def evaluate(self, *operands: ScalarValue) -> bool:
         (a,) = self._validated_operands(operands)
@@ -835,7 +846,7 @@ class BoolToFloatPrimitive(InlinePrimitive):
 
     def verilog_expr(self, *operand_nets: str) -> str:
         (a,) = operand_nets
-        return f"holoso_ffrombool({a})"
+        return f"(({a}) ? {_literal(self.fmt.encode(1.0))} : {_literal(self.fmt.encode(0.0))})"
 
     def evaluate(self, *operands: ScalarValue) -> FloatValue:
         (a,) = self._validated_operands(operands)

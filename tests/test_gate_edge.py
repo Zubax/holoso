@@ -27,7 +27,7 @@ from holoso._mir import lower as lower_to_mir
 
 from ._modelref import build_lir, combinational_options, default_mir, mir_options
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
-from .hdl.hdl_float_oracle import REPO_ROOT, build_args
+from .hdl.hdl_common import REPO_ROOT, build_args
 
 _HDL_DIR = Path(__file__).resolve().parent / "hdl"
 _FMT = FloatFormat(8, 24)
