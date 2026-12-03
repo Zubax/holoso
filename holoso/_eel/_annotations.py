@@ -4,6 +4,7 @@ a lowering. A refinement narrowing one -- `StaticWholeNonNegative[int]` and its 
 language and is read there, so the tree never learns what a refinement is.
 """
 
+import types
 from typing import TypeAliasType
 
 from ._ir import ScalarType
@@ -42,6 +43,13 @@ def annotation_stype(annotation: object) -> ScalarType | None:
         return ScalarType.INT
     if annotation is float:
         return ScalarType.FLOAT
+    return None
+
+
+def tuple_items(annotation: object) -> tuple[object, ...] | None:
+    """The item annotations of `tuple[...]`, which the deprecated `typing.Tuple` is not."""
+    if isinstance(annotation, types.GenericAlias) and annotation.__origin__ is tuple:
+        return annotation.__args__
     return None
 
 

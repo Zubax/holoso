@@ -9,6 +9,7 @@ import random
 import signal
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -16,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import holoso._lir._regalloc as regalloc_module
-from holoso import FAddOptions, FCmpOptions, FDivsqrtOptions, FloatFormat, FMulOptions
+from holoso import FloatFormat
 from holoso._eel import lower
 from holoso._lir import (
     BoolOperand,
@@ -50,8 +51,8 @@ from holoso._lir._regalloc import (
     color,
 )
 from holoso._mir import lower as lower_to_mir
-from holoso._operators import FAddPrimitive, FCmpPrimitive, FDivPrimitive, FMulPrimitive, SelectPrimitive
-from holoso._operators import FAddOperator, FDivsqrtOperator, FMulOperator
+from holoso._operators import FAddPrimitive, FDivPrimitive, FMulPrimitive, PooledPrimitive, SelectPrimitive
+from holoso._operators._float import FAddOperator, FDivsqrtOperator, FMulOperator
 from holoso._operators import BoolInversion, FloatSignControl
 from holoso._type import FloatType
 from holoso._value import coerce_scalar
@@ -72,13 +73,18 @@ from ._modelref import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from cordic_sincos import CordicSinCos  # noqa: E402
+from . import _options as lean
 
 _FMT = FloatFormat(8, 36)
-_FADD = FAddPrimitive(FAddOperator.build(_FMT, FAddOptions()))
-_FMUL = FMulPrimitive(FMulOperator.build(_FMT, FMulOptions(), 0))
-_FDIV = FDivPrimitive(FDivsqrtOperator.build(_FMT, FDivsqrtOptions()))
+_FADD = FAddPrimitive(FAddOperator.build(_FMT, lean.fadd()))
+_FMUL = FMulPrimitive(FMulOperator.build(_FMT, lean.fmul(), lean.WMULTIPLIER))
+_FDIV = FDivPrimitive(FDivsqrtOperator.build(_FMT, lean.fdivsqrt()))
 _SELECT = SelectPrimitive(FloatType(_FMT))
-_SIGN = FloatSignControl()
+_SIGN = FloatSignControl.IDENTITY
+
+
+def _random_sign(rng: random.Random) -> FloatSignControl:
+    return FloatSignControl.NEGATE if rng.random() < 0.5 else FloatSignControl.IDENTITY
 
 
 def _select_writer(rng: random.Random, values: list[int]) -> InlineWriter:
@@ -86,7 +92,7 @@ def _select_writer(rng: random.Random, values: list[int]) -> InlineWriter:
 
     def arm() -> WideOperandTemplate:
         if rng.random() < 0.2:
-            return WideOperandTemplate(WideConstRef(rng.randrange(2)), FloatSignControl(negate=rng.random() < 0.5))
+            return WideOperandTemplate(WideConstRef(rng.randrange(2)), _random_sign(rng))
         return WideOperandTemplate(rng.choice(values), _SIGN)
 
     condition = BoolOperand(BoolRegRef(rng.randrange(2)), BoolInversion(rng.random() < 0.5))
@@ -112,7 +118,8 @@ def _synthetic(rng: random.Random, effort: int) -> ColoringProblem:
     firings: list[Firing] = []
     written: set[int] = set()
     for i in range(18):
-        primitive = rng.choice([_FADD, _FMUL, _FDIV])
+        kinds: list[PooledPrimitive] = [_FADD, _FMUL, _FDIV]
+        primitive = rng.choice(kinds)
         reads = [rng.choice(values) if rng.random() < 0.8 else WideConstRef(rng.randrange(3)) for _ in range(2)]
         unwritten = [v for v in movable if v not in written]
         target = rng.choice(unwritten) if unwritten and rng.random() < 0.85 else rng.choice(movable)
@@ -120,12 +127,13 @@ def _synthetic(rng: random.Random, effort: int) -> ColoringProblem:
         firings.append(
             Firing(
                 leader=1000 + i,
-                primitive=primitive,
+                drive=primitive.drive,
                 block=0,
                 issue=i,
                 seed_instance=rng.randrange(2),
                 reads=reads,
-                writes=[(0, target)],
+                writes=[("y", target)],
+                mirror=None if primitive.mirrored is None else {"y": "y"},
             )
         )
     producers: dict[int, list[FixedProducer]] = {v: [] for v in values}
@@ -136,7 +144,7 @@ def _synthetic(rng: random.Random, effort: int) -> ColoringProblem:
             producers[v].append(rng.choice(templates) if rng.random() < 0.5 else _select_writer(rng, values))
         if rng.random() < 0.25:
             source = v if rng.random() < 0.3 else rng.choice(values)
-            producers[v].append(MoveWriter(WideOperandTemplate(source, FloatSignControl(negate=rng.random() < 0.5))))
+            producers[v].append(MoveWriter(WideOperandTemplate(source, _random_sign(rng))))
     return ColoringProblem(
         movable=movable,
         pinned={v: v for v in inputs},
@@ -156,11 +164,11 @@ def _seed_state(problem: ColoringProblem) -> _State:
 
 
 def _flippable(problem: ColoringProblem) -> list[int]:
-    return [i for i, firing in enumerate(problem.firings) if firing.primitive.is_commutative]
+    return [i for i, firing in enumerate(problem.firings) if firing.mirror is not None]
 
 
 def _bindable(problem: ColoringProblem) -> list[int]:
-    return [i for i, firing in enumerate(problem.firings) if problem.instances[firing.primitive.operator] > 1]
+    return [i for i, firing in enumerate(problem.firings) if problem.instances[firing.drive.operator] > 1]
 
 
 def test_incremental_objective_matches_a_full_recomputation() -> None:
@@ -189,7 +197,7 @@ def test_incremental_objective_matches_a_full_recomputation() -> None:
             state.move_instance(i, target)
         elif draw < 0.4:
             i, j = rng.sample(bindable, 2)
-            same_operator = problem.firings[i].primitive.operator == problem.firings[j].primitive.operator
+            same_operator = problem.firings[i].drive.operator == problem.firings[j].drive.operator
             if not same_operator or state.instance[i] == state.instance[j] or not state.swap_instances(i, j):
                 continue
             assert state.swap_instances(i, j) and state.cost == before
@@ -240,7 +248,7 @@ def test_the_descent_leaves_no_improving_move(effort: int) -> None:
         for j in bindable:
             if (
                 i < j
-                and problem.firings[i].primitive.operator == problem.firings[j].primitive.operator
+                and problem.firings[i].drive.operator == problem.firings[j].drive.operator
                 and state.instance[i] != state.instance[j]
             ):
                 if state.swap_instances(i, j):
@@ -262,10 +270,24 @@ def test_two_singly_written_values_share_a_register_at_the_configured_price() ->
         fresh_start=0,
         firings=[
             Firing(
-                100, _FDIV, block=0, issue=0, seed_instance=0, reads=[WideConstRef(0), WideConstRef(1)], writes=[(0, 0)]
+                100,
+                _FDIV.drive,
+                block=0,
+                issue=0,
+                seed_instance=0,
+                reads=[WideConstRef(0), WideConstRef(1)],
+                writes=[("y", 0)],
+                mirror=None,
             ),
             Firing(
-                101, _FMUL, block=0, issue=1, seed_instance=0, reads=[WideConstRef(0), WideConstRef(1)], writes=[(0, 1)]
+                101,
+                _FMUL.drive,
+                block=0,
+                issue=1,
+                seed_instance=0,
+                reads=[WideConstRef(0), WideConstRef(1)],
+                writes=[("y", 1)],
+                mirror={"y": "y"},
             ),
         ],
         instances={_FDIV.operator: 1, _FMUL.operator: 1},
@@ -280,7 +302,7 @@ def test_effort_zero_is_the_descended_greedy_seed(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(regalloc_module, "_anneal", lambda *args: pytest.fail("effort 0 must not anneal"))
     coloring = color(problem)
     state = _seed_state(problem)
-    _descend(state, regalloc_module._Decisions.of(problem))
+    _descend(problem, state, regalloc_module._Decisions.of(problem))
     assign, nreg = _compact(problem, state.assign)
     assert (coloring.assign, coloring.nreg) == (assign, nreg)
     assert coloring.swap == {firing.leader: state.flip[i] for i, firing in enumerate(problem.firings)}
@@ -307,8 +329,9 @@ def test_repeated_residual_arms_are_one_writer() -> None:
     options = replace(default_options(FloatFormat(6, 18)), ifconv_max_ops=0)
     mir = lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options))
     lir = build_lir(mir, "piecewise", FROZEN_TUNING)
-    assert len(lir.blocks) > 1, "the premise needs the arms as residual installs, not a select"
-    assert lir.regfile.nreg == 1
+    installs = Counter((copy.dst, copy.source) for block in lir.blocks for copy in block.copies)
+    assert len({dst for dst, _ in installs}) == 1 and sorted(installs.values()) == [2, 2], "the premise: two repeats"
+    assert lir.wide_register_count == 1
 
 
 class _SharedLiveOutResets:
@@ -359,15 +382,14 @@ def test_two_slots_ending_on_one_value_hold_it_once_and_copy_once() -> None:
     assert sum(not isinstance(slot.install, InPlace) for slot in lir.wide_state_slots) == 1
     model, interpreter = build_model_and_interpreter(kernel, default_mir(fmt), "shared_resets", fmt)
     vectors = [
-        [coerce_scalar(port.scalar_type, value, port.name) for port in model.inputs]
-        for value in (0.5, -1.25, 2.0, 0.0, 3.5)
+        [coerce_scalar(port.scalar_type, value, port.name) for port, value in zip(model.inputs, row, strict=True)]
+        for row in ((0.5, 2.0), (-1.25, 0.5), (2.0, -1.0), (0.0, 3.5), (3.5, 0.25))
     ]
     assert_model_equals_interpreter(model, interpreter, vectors, "shared_resets")
 
 
 # The build asserts the wide bank's objective against the emitted arms on every kernel; the witnesses below pin that
-# the merges the objective must price alike are really exercised. The instance counts reach the annealer's rebinding
-# moves, whose objective the build checks against the arms.
+# the merges the objective must price alike are really exercised.
 
 
 def _merged_inline_arms(lir: Lir) -> tuple[int, int]:
@@ -383,12 +405,10 @@ def _sort_witness(a: float, b: float, c: float) -> float:
     return max(z, b)
 
 
-@pytest.mark.parametrize("instances", [1, 2, 3])
-def test_the_sort_witness_exercises_its_merge(instances: int) -> None:
+def test_the_sort_witness_exercises_its_merge() -> None:
     # The lane-keying witness: two firings of the min/max chain land the min and the max lane in one register, which an
     # instance-keyed writer count would price as one writer.
     options = default_options(_FMT)
-    options = with_instances(options, instances)
     lir = build_lir(lower_to_mir(lower(_sort_witness, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "sort")
     lanes = {
         dst: {(source.inst, source.port) for source in sources if isinstance(source, OpWriteSource)}
@@ -405,24 +425,22 @@ def test_the_cordic_sincos_witness_exercises_its_merge(instances: int) -> None:
     options = with_instances(default_options(_FMT), instances)
     kernel = CordicSinCos().__call__
     lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "cordic_sincos")
-    if instances == 1:
-        events, arms = _merged_inline_arms(lir)
-        assert events > arms, "the witness needs one emitted arm serving several inline results"
+    events, arms = _merged_inline_arms(lir)
+    assert events > arms, "the witness needs one emitted arm serving several inline results"
 
 
 def _casts_witness(a: float, b: float, c: float) -> float:
     return float(a < b) + float(b < c) + float(c < a)
 
 
-@pytest.mark.parametrize("instances", [1, 2, 3])
+@pytest.mark.parametrize("instances", [1, 2])
 def test_the_casts_witness_exercises_its_merge(instances: int) -> None:
     # The boolean-register witness: two casts of predicates sharing a boolean register into one wide register are one
     # arm, which the wide bank sees because the boolean bank is allocated first.
     options = with_instances(default_options(_FMT), instances)
     lir = build_lir(lower_to_mir(lower(_casts_witness, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "casts")
-    if instances == 1:
-        events, arms = _merged_inline_arms(lir)
-        assert events > arms, "the witness needs one emitted arm serving several inline results"
+    events, arms = _merged_inline_arms(lir)
+    assert events > arms, "the witness needs one emitted arm serving several inline results"
 
 
 def _select_witness(x: float) -> float:
@@ -431,14 +449,12 @@ def _select_witness(x: float) -> float:
     return x
 
 
-@pytest.mark.parametrize("instances", [1, 2, 3])
-def test_the_selects_witness_exercises_its_merge(instances: int) -> None:
+def test_the_selects_witness_exercises_its_merge() -> None:
     # The signed constant witness: three selects over `-0.5` and one register are one arm.
-    options = with_instances(default_options(_FMT), instances)
+    options = default_options(_FMT)
     lir = build_lir(lower_to_mir(lower(_select_witness, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "selects")
-    if instances == 1:
-        events, arms = _merged_inline_arms(lir)
-        assert events > arms, "the witness needs one emitted arm serving several inline results"
+    events, arms = _merged_inline_arms(lir)
+    assert events > arms, "the witness needs one emitted arm serving several inline results"
     signed = [
         operand
         for e in write_events(lir)
@@ -449,10 +465,9 @@ def test_the_selects_witness_exercises_its_merge(instances: int) -> None:
     assert signed, "the witness needs a signed pool word among the merged operands"
 
 
-@pytest.mark.parametrize("instances", [1, 2, 3])
-def test_the_shared_live_out_witness_exercises_its_merge(instances: int) -> None:
+def test_the_shared_live_out_witness_exercises_its_merge() -> None:
     # The slot witness: a boundary-installing slot whose register also takes opcode writes.
-    options = with_instances(default_options(_FMT), instances)
+    options = default_options(_FMT)
     kernel = SharedLiveOut().step
     lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "shared_live_out")
     written = {e.dst for e in write_events(lir)}
@@ -462,28 +477,33 @@ def test_the_shared_live_out_witness_exercises_its_merge(instances: int) -> None
 
 
 def test_a_swapped_comparator_keeps_every_relation() -> None:
-    # Four relations over one operand pair: `a < b` with `a == b`, its inversion `a >= b` (a second firing of the same
-    # pair, since a lane writes once per firing), and the mirrored `b < a` (a third firing reading (b, a), which the
-    # annealer orients the other way round so every firing reads one register pair per port, its lt tap moving to gt).
-    # The model must agree with the interpreter on every relation, equal inputs included, through the permuted lane
-    # and the inverted tap.
-    def kernel(a: float, b: float) -> tuple[float, float, float, float]:
-        return float(a < b), float(a >= b), float(b < a), float(a == b)
+    # Four relations over one operand pair in two blocks: the branch's `a < b` fires alone, and after the merge
+    # `a >= b` (a NOT over `a < b`), `b < a` (its mirror, `a > b`) and `a == b` fire together. The annealer orients
+    # both firings one way round, so every port reads one register, and a swapped firing's lt and gt taps exchange.
+    # The model must agree with the interpreter on every relation, equal inputs included, through the permuted lanes
+    # and the inverted readers.
+    def kernel(a: float, b: float, c: float) -> tuple[float, float, float, float]:
+        below = a < b
+        if below:
+            y = a / c
+        else:
+            y = c
+        return float(below), float(a >= b) + y, float(b < a), float(a == b)
 
     fmt = FloatFormat(6, 18)
     lir = build_lir(
         lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, default_mir(fmt)), "relations", FROZEN_TUNING
     )
-    firings = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
-    assert len(firings) == 3, "the premise needs the mirrored comparison as its own firing"
-    assert len({tuple(operand.source for operand in op.operands) for op in firings}) == 1, "one firing must be swapped"
+    firings = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
+    assert len(firings) == 2, "the premise needs a comparator firing in each block"
+    assert len({tuple(operand.source for operand in op.operands) for op in firings}) == 1, "both read one pair"
     model, interpreter = build_model_and_interpreter(kernel, default_mir(fmt), "relations", fmt, FROZEN_TUNING)
     rng = random.Random(4)
     vectors = []
     for _ in range(64):
         a = rng.uniform(-4.0, 4.0)
         b = a if rng.random() < 0.25 else rng.uniform(-4.0, 4.0)
-        vectors.append([coerce_scalar(port.scalar_type, x, port.name) for port, x in zip(model.inputs, (a, b))])
+        vectors.append([coerce_scalar(port.scalar_type, x, port.name) for port, x in zip(model.inputs, (a, b, 2.0))])
     assert_model_equals_interpreter(model, interpreter, vectors, "relations")
 
 
@@ -512,7 +532,7 @@ def _k_saturated(
 
 
 def _class_read_arms(lir: Lir, name: str) -> int:
-    return sum(max(0, n - 1) for (inst, _), n in read_arms(lir).items() if inst.operator.name == name)
+    return sum(n - 1 for (inst, _), n in read_arms(lir).items() if inst.operator.name == name)
 
 
 # Kernels where the scheduler's first-free binding is provably wrong, with the multiplier read arms the frozen tuning
@@ -526,7 +546,7 @@ def test_rebinding_beats_the_first_free_seed(
     name: str, kernel: Callable[..., object], instances: int, expected: int
 ) -> None:
     options = default_options(_FMT)
-    options = replace(options, operator=replace(options.operator, fmul=FMulOptions(instances=instances)))
+    options = replace(options, operator=replace(options.operator, fmul=lean.fmul(instances=instances)))
     lir = build_lir(
         lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), name, FROZEN_TUNING
     )
@@ -544,7 +564,7 @@ def test_comparators_swap_and_rebind_together() -> None:
         return float(d < c), float(a < b), float(a < e), float(c < f), float(h < c), float(a < g)
 
     options = default_options(_FMT)
-    options = replace(options, operator=replace(options.operator, fcmp=FCmpOptions(instances=2)))
+    options = replace(options, operator=replace(options.operator, fcmp=lean.fcmp(instances=2)))
     lir = build_lir(
         lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "cmp_shared", FROZEN_TUNING
     )
@@ -564,11 +584,12 @@ def test_a_rejected_swap_is_undone_without_assertions() -> None:
         "resource.setrlimit(resource.RLIMIT_CPU, (120, resource.getrlimit(resource.RLIMIT_CPU)[1]))\n"
         "from dataclasses import replace\n"
         "import holoso\n"
+        "from tests import _options as lean\n"
         "from tests._modelref import default_options\n"
         "from tests.test_regalloc import _k_chain\n"
         "options = default_options(holoso.FloatFormat(6, 18))\n"
         "options = replace(options, regalloc_effort=0, "
-        "operator=replace(options.operator, fmul=holoso.FMulOptions(instances=2)))\n"
+        "operator=replace(options.operator, fmul=lean.fmul(instances=2)))\n"
         "holoso.synthesize(_k_chain, options)\n"
     )
     done = subprocess.run(

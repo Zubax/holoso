@@ -38,9 +38,10 @@ class NoNumber(HolosoError):
 
     It is a signal and not a refusal. Every pass that folds speculatively catches it and leaves the operation exactly
     as it stands, because unrolling and inlining SUBSTITUTE values and so manufacture expressions the kernel never
-    wrote -- `for w in [1.0, 0.0]: if w > 0.0: x / w` becomes `x / 0.0` -- and convicting one of those is the
-    compiler answering for its own transformation. What refuses is the gate at the HIR-to-MIR boundary, over what is
-    left once every deletion and substitution has run. See the fastmath charter in DESIGN.md.
+    wrote -- `for w in [4.0, -1.0]: r = r or (w > 0.0 and x < math.sqrt(w))` computes `math.sqrt(-1.0)` on its second
+    trip, the eager `and` evaluating both operands -- and convicting one of those is the compiler answering for its own
+    transformation. What refuses is the gate at the HIR-to-MIR boundary, over what is left once every deletion and
+    substitution has run. See the fastmath charter in DESIGN.md.
 
     `what` names the expression for that diagnostic; the signal carries no message of its own because where it is
     raised is not where it is reported.
@@ -414,7 +415,7 @@ class FloatHypot(Operator):
     arity: int
 
     def __post_init__(self) -> None:
-        assert self.arity >= 1
+        assert self.arity >= 0
 
     @property
     def signature(self) -> Signature:

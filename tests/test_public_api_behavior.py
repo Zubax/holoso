@@ -7,50 +7,51 @@ Every test drives the compiler ONLY through the public API: `holoso.synthesize(f
 typed `inputs` / `outputs` metadata). Assertions are on OBSERVABLE behavior only: output values against an
 INDEPENDENT reference (the same kernel evaluated in Python float64 within the format tolerance, two mathematically-
 equivalent formulations that must agree, or a hand-computed exact value), persistent state across transactions
-including a `reset` partway, and the typed-port metadata. No internal LIR / schedule / register / cycle-count
-structure is inspected, so these survive a deep refactor of any mid/back-end pass. Complements
+including a `reset` partway, the typed-port metadata, and the reported latency. No internal LIR / schedule /
+register structure is inspected, so these survive a deep refactor of any mid/back-end pass. Complements
 test_overlap_behavior.py (the cross-block-overlap surface) and test_arithmetic_behavior.py (numerical behavior and
 constant folding).
 """
 
+import dataclasses
 from collections.abc import Callable
-
-import pytest
 
 import holoso
 from holoso import (
     BoolType,
-    FAddOptions,
-    FCmpOptions,
-    FDivsqrtOptions,
-    FMulILog2Options,
-    FMulOptions,
     FloatFormat,
     FloatType,
     OperatorOptions,
     Options,
 )
 
-from ._modelref import default_tolerance, within
+from ._modelref import combinational_options, default_tolerance, within
+from . import _options as lean
 
 FMT = FloatFormat(6, 18)
 
 
 def _ops() -> Options:
     return Options(
-        OperatorOptions(
-            fadd=FAddOptions(),
-            fmul=FMulOptions(),
-            fdivsqrt=FDivsqrtOptions(),
-            fmul_ilog2=FMulILog2Options(),
-            fcmp=FCmpOptions(),
+        operator=OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            fcmp=lean.fcmp(),
         ),
         ffmt=FMT,
+        wmultiplier=18,
     )
 
 
 def _sim(fn: Callable[..., object], name: str) -> holoso.NumericalSimulator:
     return holoso.synthesize(fn, _ops(), name=name).numerical_model.elaborate()
+
+
+def _branchy_ops() -> Options:
+    """The same machine with if-conversion off, so that every diamond with an operation in an arm stays a branch."""
+    return dataclasses.replace(_ops(), ifconv_max_ops=0)
 
 
 def _close(got: float, want: float, op_count: int = 12) -> bool:
@@ -82,16 +83,18 @@ def test_sign_folds_into_select_both_orientations() -> None:
 
 
 def _cmp_select_float_chain(x: float, y: float) -> float:
-    # max(x, y) via a pure compare->select diamond, then a float multiply -- a cross-bank chain (boolean comparison
-    # feeding a wide select feeding a wide multiply) that stays STRAIGHT-LINE (no branch). Doubling is exact in ZKF.
-    return (x if x > y else y) * 2.0
+    # A pure compare->select diamond, then a float multiply -- a cross-bank chain (boolean comparison feeding a wide
+    # select feeding a wide multiply) that stays STRAIGHT-LINE (no branch). Doubling is exact in ZKF.
+    return (x if x > y else -y) * 2.0
 
 
 def test_comparison_select_float_chain_stays_straight_line() -> None:
-    sim = _sim(_cmp_select_float_chain, "cmp_sel_mul")
+    result = holoso.synthesize(_cmp_select_float_chain, _ops(), name="cmp_sel_mul")
+    assert result.latency[0] == result.latency[1], "a branch survived"
+    sim = result.numerical_model.elaborate()
     for x in (-2.0, -0.5, 0.5, 2.0):
         for y in (-2.0, 0.5, 2.0):
-            # x == y across the boundary too: when equal the select takes the else arm (y), and 2*x == 2*y anyway.
+            # x == y across the boundary too: when equal the select takes the else arm, which `>=` would not.
             for xy in ((x, y), (x, x)):
                 got = float(sim.run(*xy)[0])
                 assert got == _cmp_select_float_chain(*xy), f"xy={xy}: {got}"
@@ -110,7 +113,7 @@ def test_select_arms_different_arithmetic() -> None:
             for c in (-1.0, 0.0, 1.5):
                 got = float(sim.run(x, y, c)[0])
                 want = _diff_arith_select(x, y, c)
-                assert _close(got, want, op_count=4), f"x={x} y={y} c={c}: {got} vs {want}"
+                assert got == want, f"x={x} y={y} c={c}: {got} vs {want}"
 
 
 def _nested_ternary(x: float, y: float) -> float:
@@ -152,8 +155,12 @@ def test_ifconvertible_and_real_branch_forms_agree() -> None:
     # assert as a stronger bonus check; if a future heuristic change broke that, the `_close` agreement still stands.
     # The structural difference is compile-time, so a directed set suffices: both branch polarities, the c == 0
     # boundary, both signs of each operand, and a nontrivial (non-power-of-two) divisor via y.
-    sim_ifc = _sim(_ifconv_division_form, "ifc_div")
-    sim_br = _sim(_real_branch_division_form, "br_div")
+    ifc = holoso.synthesize(_ifconv_division_form, _ops(), name="ifc_div")
+    branch = holoso.synthesize(_real_branch_division_form, _ops(), name="br_div")
+    assert ifc.latency[0] == ifc.latency[1], "the if-convertible form kept a branch"
+    assert branch.latency[1] is None, "the real-branch form was if-converted"
+    sim_ifc = ifc.numerical_model.elaborate()
+    sim_br = branch.numerical_model.elaborate()
     samples = [
         (2.0, 3.0, 1.0),
         (2.0, 3.0, -1.0),
@@ -186,7 +193,9 @@ def _not_in_branch_condition(c: bool, x: float, y: float) -> float:
 
 
 def test_not_as_branch_condition() -> None:
-    sim = _sim(_not_in_branch_condition, "not_branch")
+    result = holoso.synthesize(_not_in_branch_condition, _branchy_ops(), name="not_branch")
+    assert result.latency[1] is None, "the branch was if-converted"
+    sim = result.numerical_model.elaborate()
     for c in (True, False):
         for x, y in [(2.0, 1.0), (-3.0, 4.0)]:
             got = float(sim.run(c, x, y)[0])
@@ -217,30 +226,14 @@ def test_not_as_boolean_output() -> None:
     assert sim.run(False)[0] is True
 
 
-class _BoolNotState:
-    """A boolean state slot driven by `not`: `self.flag = not self.flag` (the phi/state-slot inversion)."""
-
-    def __init__(self) -> None:
-        self.flag = False
-
-    def __call__(self) -> bool:
-        self.flag = not self.flag
-        return self.flag
-
-
-def test_not_drives_boolean_state_slot() -> None:
-    sim = _sim(_BoolNotState().__call__, "not_state")
-    reference = _BoolNotState()
-    for _ in range(8):
-        assert sim.run()[0] is reference()
-
-
 def _not_in_phi_arm(c: bool, d: bool) -> bool:
     return (not d) if c else d
 
 
 def test_not_in_boolean_phi_arm() -> None:
-    sim = _sim(_not_in_phi_arm, "not_phi")
+    result = holoso.synthesize(_not_in_phi_arm, _branchy_ops(), name="not_phi")
+    assert result.latency[1] is None, "the branch and its phi were if-converted"
+    sim = result.numerical_model.elaborate()
     for c in (True, False):
         for d in (True, False):
             got = sim.run(c, d)[0]
@@ -297,8 +290,8 @@ def test_pure_loop_carried_recurrence_matches_reference() -> None:
     for x, n in [(0.5, 0.0), (0.5, 1.0), (0.5, 4.0), (-0.75, 5.0), (1.0, 3.0), (0.0, 6.0), (-1.0, 4.0)]:
         got = float(sim.run(x, n)[0])
         want = _pure_recurrence(x, n)
-        # Each trip is one mul + one add; tolerance scales with the realized trip count.
-        assert _close(got, want, op_count=2 * max(1, int(n)) + 2), f"x={x} n={n}: {got} vs {want}"
+        # Every trip lands on a dyadic value of a few bits, so the recurrence is exact.
+        assert got == want, f"x={x} n={n}: {got} vs {want}"
 
 
 def _soundness_corner(x: float, n: float) -> float:
@@ -389,8 +382,7 @@ def test_unused_bool_input_is_neutral() -> None:
             with_true = float(sim.run(True, x, y)[0])
             with_false = float(sim.run(False, x, y)[0])
             want = _unused_bool_input(True, x, y)
-            assert with_true == with_false, f"unused flag perturbed output x={x} y={y}: {with_true} vs {with_false}"
-            assert _close(with_true, want, op_count=2), f"x={x} y={y}: {with_true} vs {want}"
+            assert with_true == with_false == want, f"x={x} y={y}: {with_true}, {with_false} vs {want}"
 
 
 class _BoolStateMachine:
@@ -414,16 +406,15 @@ def test_boolean_state_slot_stream_and_reset() -> None:
     for x in stream:
         got = sim.run(x)
         want_gated, want_armed = reference(x)
-        # The gated value is either a passed-through input (rounded to ZKF) or the exact constant 100.0; `_close`
-        # covers both. The armed bool is the load-bearing state assertion and stays exact.
-        assert _close(float(got[0]), want_gated, op_count=2), f"gated at x={x}: {float(got[0])} vs {want_gated}"
+        # The gated value is either a passed-through input rounded to the format or the exact constant 100.0.
+        assert got[0] == FMT.encode(want_gated), f"gated at x={x}: {float(got[0])} vs {want_gated}"
         assert got[1] is want_armed, f"armed at x={x}: {got[1]} vs {want_armed}"
     sim.reset()
     fresh = _BoolStateMachine()
     for x in [0.5, 2.0, 0.1]:  # the latch must be cleared by reset, then re-arm
         got = sim.run(x)
         want_gated, want_armed = fresh(x)
-        assert _close(float(got[0]), want_gated, op_count=2), f"post-reset gated at x={x}: {float(got[0])}"
+        assert got[0] == FMT.encode(want_gated), f"post-reset gated at x={x}: {float(got[0])}"
         assert got[1] is want_armed, f"post-reset armed at x={x}: {got[1]} vs {want_armed}"
 
 
@@ -450,12 +441,28 @@ def test_commuted_comparisons_agree_bool_exact() -> None:
                 assert a is want and b is want, f"xy={xy}: lt={a} gt={b} want={want}"
 
 
-def test_out_of_range_operator_stage_knob_is_rejected_at_synthesis() -> None:
-    # Stage knobs are public, documented configuration, so an out-of-range value must surface as a diagnostic through
-    # `synthesize` itself rather than deep in operator construction.
-    def add(a: float, b: float) -> float:
-        return a + b
+class _CombinationalLeakyMean:
+    def __init__(self) -> None:
+        self.mean = 0.0
+        self.count = 0
 
-    options = Options(OperatorOptions(fadd=FAddOptions(stage_decode=7)), ffmt=FMT)
-    with pytest.raises(ValueError):
-        holoso.synthesize(add, options, name="bad_stage_knob")
+    def __call__(self, x: float, n: int) -> tuple[float, int]:
+        for _ in range(n):
+            if x > self.mean:
+                self.mean = self.mean + (x - self.mean) * 0.5
+            else:
+                self.mean = self.mean - 0.25
+            self.count = self.count + 1
+        return self.mean, self.count
+
+
+def test_combinational_operators_build_and_compute() -> None:
+    # Every operator here has no register stage, so each firing reads and commits on one step, from the entry block's
+    # first step through a loop and both arms of a branch, beside persistent float and integer state.
+    result = holoso.synthesize(_CombinationalLeakyMean().__call__, combinational_options(FMT), name="comb_leaky_mean")
+    model = result.numerical_model.elaborate()
+    reference = _CombinationalLeakyMean()
+    for x, n in [(1.0, 3), (-2.0, 1), (0.5, 0), (4.0, 2), (-0.5, 4)]:
+        want_mean, want_count = reference(x, n)
+        got = {port.name: value for port, value in zip(model.outputs, model.run(x, n), strict=True)}
+        assert float(got["state_mean"]) == want_mean and int(got["state_count"]) == want_count

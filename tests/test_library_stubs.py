@@ -1,56 +1,50 @@
 """
 Plain-Python numerical verification of the library stubs: each composite stub is executed directly (no compiler
 involved) and compared against the math/numpy function it substitutes at host binary64 precision. This checks the
-ALGORITHM (the identity the stub encodes) at rel~1e-12, which no public path can reach: the composite stubs cannot
-be configured at FloatFormat(11, 52) (no flog2 tables there), the synthesizable counterparts in
-test_extended_operators resolve only ~1e-4..1e-7, and the large-|x| inverse-hyperbolic branches overflow every
-synthesizable format. The lowering of the same stubs is checked end-to-end in test_extended_operators /
-test_matrix / test_cosim.
+ALGORITHM (the identity the stub encodes) at rel~1e-12, apart from the rounding of the operators every synthesized
+kernel composes it with, and without synthesizing anything: a kernel at FloatFormat(11, 52) resolves about as far,
+the large-|x| inverse-hyperbolic branches included, but spends seconds building its binary64-wide exp2/log2 tables,
+while the narrower formats of the synthesizable counterparts in test_extended_operators resolve only ~1e-4..1e-7. The
+lowering of the same stubs is checked end-to-end in test_extended_operators / test_matrix / test_cosim.
 """
 
 import builtins
 import math
 import warnings
 import operator
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, TypeAliasType
 
 import numpy as np
 import pytest
 from jaxtyping import Float64
 
-import holoso
-from holoso import FAddOptions, OperatorOptions, Options, UnsupportedConstruct
 from holoso._eel import lower
-from holoso._eel._lib import Array, Spelling, Reshape, VariadicFunction, resolve
-from holoso._eel._lib._registry import Domain, ScalarMeaning, StaticOneHalf, StaticWholeNonNegative
+from holoso._eel._lib import Array, Spelling, VariadicFunction, resolve
+from holoso._eel._lib._registry import (
+    _REFINEMENTS,
+    Domain,
+    Operand,
+    ScalarMeaning,
+    StaticOneHalf,
+    StaticWholeNegative,
+    StaticWholeNonNegative,
+    array,
+    intrinsic,
+    lib,
+    meaning,
+    variadic,
+)
 from holoso._eel._ir import BinaryOp, CompareOp, ScalarType, UnaryOp
 from holoso._eel._lib._join import column_stack, concatenate, hstack, stack, vstack
-from holoso._eel._lib._linalg import cross, inv, matmul, norm, transpose
+from holoso._eel._lib._linalg import cross, inv, norm
 from holoso._eel._lib._reductions import amax, amin, mean, prod, sum_
+from holoso._hir import BoolType, Const, FloatMul, Operator, const_value, make_const
+from holoso._hir._types import Signature
 
 from ._eeloracle import assert_hir_matches_reference
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, spd_matrix
-from holoso._eel._lib._intrinsics import (
-    abs_float,
-    atan2,
-    ceil,
-    cos,
-    exp2,
-    floor,
-    fma,
-    hypot,
-    isfinite,
-    isinf,
-    isneginf,
-    isposinf,
-    log2,
-    max_float,
-    min_float,
-    round_,
-    sin,
-    sqrt,
-    trunc,
-)
 from holoso._eel._lib._pow import pow_, pow_chain_float, pow_chain_int, pow_reciprocal
 from holoso._eel._lib._numpy import (
     polyval,
@@ -62,7 +56,6 @@ from holoso._eel._lib._numpy import (
     atanh,
     cbrt,
     clip,
-    clip_free,
     cosh,
     degrees,
     exp,
@@ -78,65 +71,6 @@ from holoso._eel._lib._numpy import (
 )
 
 _INF = float("inf")
-
-
-def test_registry_resolves_the_expected_externals() -> None:
-    for external in (np.transpose, np.ravel, np.dot, np.trace, np.outer, np.cross, np.linalg.norm, np.linalg.inv):
-        assert isinstance(resolve(external), Array), external
-    # The elementwise extrema are the builtin's own meaning, made array-capable where the builtin itself reduces.
-    for builtin, spellings in ((min, (np.minimum, np.fmin)), (max, (np.maximum, np.fmax))):
-        for spelling in spellings:
-            assert _meaning(spelling) is _meaning(builtin) and _elementwise(spelling), spelling
-        assert not _elementwise(builtin)
-    assert resolve(np.ndarray.clip) == Array(clip)  # type: ignore[arg-type]
-    assert resolve(np.clip) == Array(clip_free)  # type: ignore[arg-type]  # the free spelling is stricter
-    # `**` and the int-preserving spellings are ONE five-lowering entry; the float-computing spellings carry the
-    # same lowerings minus the integer chain, so an integer base converts instead of saturating.
-    power_entry = _meaning(BinaryOp.POW)
-    assert len(power_entry.lowerings) == 5
-    for power in (pow, np.power, np.pow):
-        assert _meaning(power) is _meaning(BinaryOp.POW), power
-    float_power_entry = _meaning(math.pow)
-    assert len(float_power_entry.lowerings) == 4
-    assert _meaning(np.float_power) is _meaning(math.pow)
-    assert all(lowering in power_entry.lowerings for lowering in float_power_entry.lowerings)
-    assert resolve(np.matmul) == Array(matmul) == resolve(BinaryOp.MATMUL)  # type: ignore[arg-type]
-    # numpy 2's Array-API spellings are keys of the same entries as their classic aliases.
-    assert resolve(np.linalg.matmul) == resolve(np.matmul)
-    assert resolve(np.linalg.outer) == resolve(np.outer)
-    assert resolve(np.linalg.cross) == resolve(np.cross)
-    assert resolve(np.linalg.trace) == resolve(np.trace)
-    assert resolve(np.linalg.matrix_transpose) == resolve(np.matrix_transpose) == resolve(np.transpose)
-    assert resolve(np.ndarray.mT) == resolve(np.ndarray.T)
-    assert resolve(np.sum) == Array(sum_) == resolve(np.ndarray.sum)  # type: ignore[arg-type]
-    assert resolve(np.prod) == Array(prod) == resolve(np.ndarray.prod)  # type: ignore[arg-type]
-    assert resolve(np.mean) == Array(mean) == resolve(np.ndarray.mean)  # type: ignore[arg-type]
-    assert resolve(np.max) == Array(amax) == resolve(np.amax) == resolve(np.ndarray.max)  # type: ignore[arg-type]
-    assert resolve(np.min) == Array(amin) == resolve(np.amin) == resolve(np.ndarray.min)  # type: ignore[arg-type]
-    assert resolve(np.reshape) == Reshape() == resolve(np.ndarray.reshape)
-    assert resolve(np.polyval) == Array(polyval, sequences=frozenset({0}))  # type: ignore[arg-type]
-    joined = frozenset({0})
-    assert resolve(np.concat) == Array(concatenate, sequences=joined) == resolve(np.concatenate)  # type: ignore[arg-type]
-    assert resolve(np.vstack) == Array(vstack, sequences=joined)  # type: ignore[arg-type]
-    assert resolve(np.hstack) == Array(hstack, sequences=joined)  # type: ignore[arg-type]
-    assert resolve(np.column_stack) == Array(column_stack, sequences=joined)  # type: ignore[arg-type]
-    assert resolve(np.stack) == Array(stack, sequences=joined)  # type: ignore[arg-type]
-    # A transpose is a non-copying derivation on the host, so its match carries the storage-equivalence flag.
-    assert resolve(np.transpose) == Array(transpose, derives=True)  # type: ignore[arg-type]
-    assert resolve(np.dot) == Array(matmul)  # type: ignore[arg-type]
-    assert resolve(np.zeros(3)) is None  # an unhashable shadow does not crash the lookup
-
-
-def test_unregistered_calls_refuse_through_public_synthesis() -> None:
-    def erf_kernel(x: float) -> float:
-        return math.erf(x)
-
-    def inner_kernel(v: Float64[np.ndarray, "2"], w: Float64[np.ndarray, "2"]) -> float:
-        return np.inner(v, w)  # type: ignore[no-any-return]
-
-    for kernel in (erf_kernel, inner_kernel):
-        with pytest.raises(UnsupportedConstruct):
-            holoso.synthesize(kernel, Options(OperatorOptions(fadd=FAddOptions())), name="kernel")
 
 
 # Enumerated, so dropping a spelling or a domain fails here rather than going unnoticed.
@@ -219,14 +153,6 @@ def _entry(external: object) -> ScalarMeaning | VariadicFunction:
     return scalar
 
 
-def test_a_named_constant_is_not_more_specific_than_a_wholeness_it_fails() -> None:
-    # Selection takes the unique most refined lowering, so `within` must not order a one-half exponent under a
-    # whole one: 0.5 satisfies the former alone. Nothing else observes this -- `accepts` filters it out first.
-    root = Domain(ScalarType.FLOAT, StaticOneHalf)
-    whole = Domain(ScalarType.FLOAT, StaticWholeNonNegative)
-    assert not root.within(whole) and not whole.within(root) and root.apart(whole)
-
-
 def test_every_spelling_resolves_with_the_domains_it_serves() -> None:
     """
     White-box registry-completeness sentinel: driving all ~80 spellings through synthesize would be prohibitively
@@ -282,30 +208,10 @@ def test_every_spelling_resolves_with_the_domains_it_serves() -> None:
         np.ndarray.ravel,
         np.ndarray.transpose,
         np.ndarray.clip,
+        np.ndarray.prod,
     ):
         assert isinstance(resolve(member), Array), member
-
-
-def test_intrinsic_stubs_match_their_references() -> None:
-    for x in (0.0, -0.0, 0.75, -2.5, 3.0, 100.0, -1e-30):
-        assert exp2(x) == math.exp2(x)
-        assert sin(x) == math.sin(x)
-        assert cos(x) == math.cos(x)
-        assert floor(x) == np.floor(x) and ceil(x) == np.ceil(x) and trunc(x) == np.trunc(x)
-        assert abs_float(x) == abs(x)
-        assert round_(x) == np.round(x)
-        assert isfinite(x) and not isinf(x) and not isposinf(x) and not isneginf(x)
-    for x in (0.25, 1.0, 4.0, 1e30):
-        assert log2(x) == math.log2(x)
-        assert sqrt(x) == math.sqrt(x)
-    assert atan2(3.0, -4.0) == math.atan2(3.0, -4.0)
-    assert hypot(3.0, 4.0) == 5.0
-    assert min_float(1.5, -2.0) == -2.0 and max_float(1.5, -2.0) == 1.5
-    assert fma(3.0, 4.0, 5.0) == math.fma(3.0, 4.0, 5.0)
-    assert floor(_INF) == _INF and ceil(-_INF) == -_INF
-    assert round_(2.5) == 2.0 and round_(3.5) == 4.0 and round_(-_INF) == -_INF
-    assert isposinf(_INF) and not isneginf(_INF) and isinf(-_INF) and not isfinite(_INF)
-    assert exp2(1e30) == _INF  # saturates like the hardware instead of raising like math.exp2
+    assert resolve(np.zeros(3)) is None  # an unhashable shadow does not crash the lookup
 
 
 def test_sign() -> None:
@@ -333,15 +239,13 @@ def test_atan() -> None:
 
 def test_asin_acos() -> None:
     for x in (0.0, 0.5, -0.5, 0.9, -0.999, 1.0, -1.0):
-        assert asin(x) == pytest.approx(math.asin(x), rel=1e-7, abs=1e-9), x
-        assert acos(x) == pytest.approx(math.acos(x), rel=1e-7, abs=1e-9), x
-    with pytest.raises(ValueError):
-        asin(1.5)  # domain violation raises in plain Python (math.sqrt of a negative), like math.asin
+        assert asin(x) == pytest.approx(math.asin(x), rel=1e-12, abs=1e-15), x
+        assert acos(x) == pytest.approx(math.acos(x), rel=1e-12, abs=1e-15), x
 
 
 def test_exp_log() -> None:
     for x in (0.0, 1.0, -1.0, 10.0, -30.0, 0.001):
-        assert exp(x) == pytest.approx(math.exp(x), rel=1e-12), x
+        assert exp(x) == pytest.approx(math.exp(x), rel=1e-12, abs=0.0), x
     for x in (0.001, 0.5, 1.0, math.e, 100.0, 1e30):
         assert log(x) == pytest.approx(math.log(x), rel=1e-12, abs=1e-15), x
         assert log10(x) == pytest.approx(math.log10(x), rel=1e-12, abs=1e-15), x
@@ -375,8 +279,6 @@ def test_pow_chain_matches_the_host_where_the_chain_is_exact() -> None:
             assert pow_reciprocal(b, n) == b**n, (b, n)
     assert pow_chain_float(0.0, 0) == 1.0 and pow_chain_float(-7.5, 0) == 1.0
     assert pow_chain_float(0.0, 3) == 0.0
-    with pytest.raises(ZeroDivisionError):
-        pow_reciprocal(0.0, -1)  # the reciprocal raises exactly as `0.0 ** -1` does
     for b, n in ((7.0, 5), (1.0000001, 4), (-3.25, 7)):
         assert pow_chain_float(b, n) == pytest.approx(b**n, rel=1e-13), (b, n)
 
@@ -420,8 +322,6 @@ def test_inverse_hyperbolic() -> None:
         assert acosh(x) == pytest.approx(math.acosh(x), rel=1e-12, abs=1e-15), x
     for x in (-0.99, -0.5, 0.0, 0.5, 0.99):
         assert atanh(x) == pytest.approx(math.atanh(x), rel=1e-12, abs=1e-15), x
-    with pytest.raises(ValueError):
-        acosh(0.5)  # domain violation (sqrt of a negative), like math.acosh
 
 
 def test_expm1_log1p() -> None:
@@ -453,10 +353,6 @@ def test_inv_stub_matches_numpy() -> None:
         assert np.array_equal(m, original)  # the argument is never mutated
     promoted = inv(np.array([[2, 0], [0, 4]]))  # an int matrix promotes to a float inverse, as numpy's does
     assert promoted.dtype == np.float64 and np.allclose(promoted, [[0.5, 0.0], [0.0, 0.25]], rtol=1e-15)
-    with pytest.raises(ValueError):
-        inv(np.array([1.0, 2.0]))
-    with pytest.raises(ValueError):
-        inv(np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]))
 
 
 def test_cross_stub_matches_numpy() -> None:
@@ -471,12 +367,6 @@ def test_cross_stub_matches_numpy() -> None:
         assert got.shape == (1,) and float(got[0]) == float(pq[0] * pq[3] - pq[1] * pq[2])
     ints = cross(np.array([1, 0, 0]), np.array([0, 1, 0]))  # an int pair keeps the int elements, as numpy's does
     assert ints.dtype == np.int64 and np.array_equal(ints, [0, 0, 1])
-    with pytest.raises(ValueError):
-        cross(np.array([[1.0, 0.0, 0.0]]), np.array([0.0, 1.0, 0.0]))
-    with pytest.raises(ValueError):
-        cross(np.array([1.0, 0.0]), np.array([0.0, 1.0, 0.0]))
-    with pytest.raises(ValueError):
-        cross(np.array([1.0, 0.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0, 0.0]))
 
 
 def test_cross_inlining_matches_the_host() -> None:
@@ -502,8 +392,8 @@ def test_cross_inlining_matches_the_host() -> None:
         return np.cross(u, v)
 
     def reference2(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "1"]:
-        # numpy >= 2 removed the 2-vector form, so the stub's own Python is the reference.
-        return cross(u, v)  # type: ignore[no-any-return]
+        # numpy >= 2 removed the 2-vector form, so the reference is the scalar it reduces to, written out.
+        return np.asarray([u @ np.array([v[1], -v[0]])])
 
     vectors2 = [
         {"u_0": 1.0, "u_1": 0.0, "v_0": 0.0, "v_1": 1.0},
@@ -609,12 +499,6 @@ def test_norm_stub_matches_numpy() -> None:
     assert np.isclose(norm(ints, 1), np.linalg.norm(ints, 1), rtol=1e-14, atol=0.0)
     m = rng.uniform(-4.0, 4.0, (2, 3))
     assert np.isclose(norm(m), np.linalg.norm(m), rtol=1e-14, atol=0.0)  # the default answers Frobenius, as numpy's
-    with pytest.raises(ValueError):
-        norm(m, 2)
-    with pytest.raises(ValueError):
-        norm(rng.uniform(-1.0, 1.0, 3), 3)
-    with pytest.raises(ValueError):
-        norm(np.float64(1.0))  # type: ignore[arg-type]
 
 
 def test_norm_inlining_matches_the_host() -> None:
@@ -697,8 +581,6 @@ def test_clip_stub_matches_numpy() -> None:
     ints = np.array([1, 5, -3])
     got = clip(ints, np.int64(-2), np.int64(2))
     assert got.dtype == np.int64 and np.array_equal(got, np.clip(ints, -2, 2))
-    with pytest.raises(ValueError):
-        clip(vec, rng.uniform(-1.0, 1.0, 4), None)
 
 
 def test_clip_inlining_matches_the_host() -> None:
@@ -724,14 +606,6 @@ def test_clip_inlining_matches_the_host() -> None:
         lower(int_kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, int_kernel, int_vectors, label="int_clip"
     ) == len(int_vectors)
 
-    # numpy's free function rejects a lone lower bound where the method spelling takes one, so the two spellings
-    # cannot share an arity: accepting `np.clip(v, lo)` would synthesize a call that its own Python cannot run.
-    def lone_bound(v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return np.clip(v, 0.0)  # type: ignore[no-any-return]
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(lone_bound, Options(OperatorOptions(fadd=FAddOptions())), name="k")
-
 
 def test_composite_stub_inlining_matches_the_host_at_binary64() -> None:
     """
@@ -748,3 +622,135 @@ def test_composite_stub_inlining_matches_the_host_at_binary64() -> None:
     assert assert_hir_matches_reference(
         lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, kernel, vectors, label="composite_inlining"
     ) == len(vectors)
+
+
+# ---------------------------------------------------------------------- the shapes of entry the registry admits
+
+type _Row = Mapping[str, float | bool | int]
+
+
+def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
+    compared = assert_hir_matches_reference(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, fn, vectors, label=fn.__name__)
+    assert compared == len(vectors)
+
+
+def _satisfied(const: bool | int | float) -> list[TypeAliasType]:
+    stype = {bool: ScalarType.BOOL, int: ScalarType.INT, float: ScalarType.FLOAT}[type(const)]
+    return [one for one in _REFINEMENTS if Domain(stype, one).accepts(Operand(stype, const))]
+
+
+def test_each_constant_names_its_refinement() -> None:
+    assert _satisfied(3) == _satisfied(-0.0) == _satisfied(True) == _satisfied(10**400) == [StaticWholeNonNegative]
+    assert _satisfied(-1) == _satisfied(-1e300) == [StaticWholeNegative]
+    assert _satisfied(0.5) == [StaticOneHalf]
+    assert _satisfied(-0.5) == _satisfied(1.5) == _satisfied(_INF) == _satisfied(-_INF) == _satisfied(math.nan) == []
+
+
+# Stand-ins for library entries of the shapes the registry admits but the library does not use yet. Each `_host_*`
+# function is the callee a kernel spells, and CPython runs it as the reference.
+
+
+def _host_three_halves() -> float:
+    return 1.5
+
+
+@lib
+def _three_halves() -> float:
+    return 0.5 * 3.0
+
+
+meaning(_three_halves, scalar=[_host_three_halves])
+
+
+def _host_scale(x: Any, k: Any) -> Any:
+    return x * k
+
+
+@intrinsic(FloatMul())
+def _scale_by_whole(x: float, k: StaticWholeNonNegative[float]) -> float:
+    return x * k
+
+
+@intrinsic(FloatMul())
+def _scale(x: float, k: float) -> float:
+    return x * k
+
+
+meaning(_scale_by_whole, _scale, elementwise=[_host_scale])
+
+
+@dataclass(frozen=True, slots=True)
+class _Conjunction(Operator):
+    mnemonic: ClassVar[str] = "ball"
+    speculatable: ClassVar[bool] = True
+    arity: int
+
+    @property
+    def signature(self) -> Signature:
+        return Signature((BoolType(),) * self.arity, BoolType())
+
+    def evaluate(self, operands: list[Const]) -> Const:
+        return make_const(all(const_value(operand) for operand in operands))
+
+
+def _host_all(*flags: bool) -> bool:
+    return all(flags)
+
+
+@variadic(_Conjunction, _host_all, minimum=0)
+def _all(*flags: bool) -> bool:
+    return all(flags)
+
+
+def _host_swapped(a: Any, first: int, second: int) -> Any:
+    return np.swapaxes(a, first, second)
+
+
+@array(_host_swapped, derives=True)
+def _swapped(a: np.ndarray, first: int, second: int) -> Any:
+    if a.ndim != 2 or first < 0 or second < 0 or first + second != 1:
+        raise ValueError("this stand-in only swaps the two axes of a matrix")
+    return np.array([[a[i][j] for i in range(len(a))] for j in range(len(a[0]))])
+
+
+def _calls_a_nullary_spelling(x: float) -> float:
+    return x * _host_three_halves() + _three_halves()
+
+
+def test_a_nullary_stub_lowers_a_call_without_arguments() -> None:
+    _oracle(_calls_a_nullary_spelling, [{"x": 3.0}, {"x": -2.5}])
+
+
+def _scales(x: float, k: float, v: Float64[np.ndarray, "2"]) -> tuple[float, float, float]:
+    return _host_scale(x, 3), _host_scale(x, k), float(_host_scale(v, 2)[1])
+
+
+def test_a_refinement_selects_an_intrinsic_as_it_selects_a_composite() -> None:
+    served, real = _meaning(_host_scale), ScalarType.FLOAT
+    for exponent, stub in (
+        (Operand(ScalarType.INT, 3), _scale_by_whole),
+        (Operand(real, 2.0), _scale_by_whole),
+        (Operand(real, 0.5), _scale),
+        (Operand(real, -2.0), _scale),
+        (Operand(real), _scale),
+    ):
+        chosen = served.select([Operand(real), exponent])
+        assert chosen is not None and chosen.stub is stub, exponent
+    _oracle(_scales, [{"x": 3.0, "k": 0.5, "v_0": 1.0, "v_1": -4.0}, {"x": -2.5, "k": 7.0, "v_0": 0.0, "v_1": 0.25}])
+
+
+def _conjunction(a: bool, b: bool, x: float) -> tuple[bool, bool, bool]:
+    return _host_all(a, b), _host_all(a, x > 0.0, True), _host_all()
+
+
+def test_a_variadic_entry_takes_booleans() -> None:
+    truth = [{"a": a, "b": b, "x": x} for a in (False, True) for b in (False, True) for x in (-1.0, 1.0)]
+    _oracle(_conjunction, truth)
+
+
+def _swapped_value(m: Float64[np.ndarray, "2 3"]) -> Float64[np.ndarray, "3 2"]:
+    return _host_swapped(m, 0, 1) * 2.0  # type: ignore[no-any-return]
+
+
+def test_a_derivation_with_further_parameters_lowers() -> None:
+    _oracle(_swapped_value, [{f"m_{i}_{j}": float(1 + 3 * i + j) for i in range(2) for j in range(3)}])

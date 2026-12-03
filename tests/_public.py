@@ -7,9 +7,6 @@ import re
 
 _LOCATION_SUFFIX = re.compile(r"  # (?:\S+:\d+ via [^,\n]+, )*\S+:\d+$", re.MULTILINE)
 
-_PRELUDE_BEGIN = "// BEGIN holoso_support_inline.vh"
-_PRELUDE_END = "// END of holoso_support_inline.vh"
-
 
 def strip_locations(text: str) -> str:
     """
@@ -21,21 +18,51 @@ def strip_locations(text: str) -> str:
     return _LOCATION_SUFFIX.sub("", text)
 
 
-def strip_inline_prelude(verilog: str) -> str:
+def landings(verilog: str) -> list[str]:
     """
-    Remove the spliced support-function prelude from an emitted module, so that every remaining `holoso_<name>(`
-    occurrence is a genuine call site; the prelude nests calls of its own, so raw-text counts over-count.
+    Every landing the microcode ROM's comments list, in step order, as its comment renders it: the destination, then
+    the result with each operand's folded conditioner (`b0=isposinf(-r0)`, `r2=float(~b0)`).
     """
-    lines = verilog.splitlines(keepends=True)
-    begins = [i for i, line in enumerate(lines) if _PRELUDE_BEGIN in line]
-    ends = [i for i, line in enumerate(lines) if _PRELUDE_END in line]
-    assert len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]
-    return "".join(lines[: begins[0]] + lines[ends[0] + 1 :])
+    found: list[str] = []
+    for comment in re.findall(r"ucode_q <= \S+;  // (.*)$", verilog, re.MULTILINE):
+        for clause in comment.split("; "):
+            if clause.startswith("land "):
+                found.extend(clause.removeprefix("land ").split(", "))
+    return found
 
 
-def divsqrt_modes(verilog: str) -> list[int]:
+def module_of(verilog: str, instance: str) -> str:
+    """The module the kernel instantiates as the named instance (`u_fadd_0`, ...)."""
+    modules: list[str] = re.findall(rf"^(\S+) {instance} \($", verilog, re.MULTILINE)
+    (module,) = modules
+    return module
+
+
+def knob_table(verilog: str, instance: str) -> list[str]:
     """
-    The `MODE` each `holoso_fdivsqrt` instance of an emitted module is elaborated for: 0 divides only, 1 takes roots
-    only, 2 does both. One operator serves both operations, so its mere presence says nothing of which a kernel kept.
+    The configuration lines (`stage_core: CoreStages.DECODE`, `timing: Timing(latency=2, initiation_interval=1)`, ...)
+    of the comment table that heads the module of the named instance.
     """
-    return [int(mode) for mode in re.findall(r"holoso_fdivsqrt #\([^;]*?\.MODE\((\d)\)", verilog)]
+    module = module_of(verilog, instance)
+    (table,) = re.findall(rf"((?:^//   .*\n)+)module {re.escape(module)}\(", verilog, re.MULTILINE)
+    return [line.removeprefix("//   ") for line in table.splitlines()]
+
+
+def instance_count(verilog: str, operator: str) -> int:
+    """The number of instances of the named Holoso operator (`fadd`, `fdivsqrt`, ...) the kernel module drives."""
+    return len(re.findall(rf"^\S+ u_{operator}_\d+ \($", verilog, re.MULTILINE))
+
+
+def divsqrt_builds(verilog: str) -> list[int]:
+    """
+    What each `fdivsqrt` instance of an emitted design is built for, read off its module's ports: 0 divides only (no
+    operation select), 1 takes roots only (no divisor either), 2 does both. One operator serves both operations, so its
+    mere presence says nothing of which a kernel kept.
+    """
+    builds: list[int] = []
+    for module in re.findall(r"^(\S+) u_fdivsqrt_\d+ \($", verilog, re.MULTILINE):
+        (ports,) = re.findall(rf"^module {re.escape(module)}\(([^)]*)\);$", verilog, re.MULTILINE)
+        names = set(ports.split(", "))
+        assert {"a", "y"} <= names
+        builds.append(2 if "op_sqrt" in names else 0 if "b" in names else 1)
+    return builds

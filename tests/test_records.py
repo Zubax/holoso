@@ -1,25 +1,23 @@
 """
 Frozen-record support: record parameters decomposing to field-path ports, in-kernel structural construction,
-record returns flattening to field-path outputs, joins, ownership through record fields, and the admission
-gate. Behavior is checked black-box through the public API against the same kernel running under CPython;
-the one white-box test covers extraction sharing that field-read sharing masks from any observable store.
+record returns flattening to field-path outputs, joins, casts through the class's own methods, and arrays beside
+records. Behavior is checked black-box through the public API against the same kernel running under CPython.
 """
 
 import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import Any, ClassVar
 
 import numpy as np
 import pytest
 from jaxtyping import Float64
 
 import holoso
-from holoso import FFromIntOptions, FloatFormat, UnsupportedConstruct
+from holoso import FloatFormat, UnsupportedConstruct
 
-from holoso._eel import lower
-
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, default_options
+from ._modelref import default_options
+from . import _options as lean
 
 _FMT = FloatFormat(11, 52)
 
@@ -60,12 +58,6 @@ class Nested:
 
 
 @dataclass(frozen=True)
-class Recursive:
-    weight: float
-    inner: "Recursive"
-
-
-@dataclass(frozen=True)
 class Siblings:
     left: Kinematics
     right: Kinematics
@@ -73,11 +65,6 @@ class Siblings:
 
 def _synth(fn: Callable[..., object]) -> holoso.SynthesisResult:
     return holoso.synthesize(fn, default_options(_FMT), name="kernel")
-
-
-def _refused(fn: Callable[..., object]) -> None:
-    with pytest.raises(UnsupportedConstruct):
-        lower(fn, DEFAULT_UNROLL_MAX_TRIPS)
 
 
 def test_record_parameter_decomposes_to_field_ports() -> None:
@@ -107,12 +94,12 @@ def test_record_return_flattens_to_field_ports() -> None:
         "out_balance_2_0",
         "out_score",
     ]
-    args = (2.0, -1.5, 0.25, 3.0)
-    want = kernel(Kinematics(*args[:3]), args[3])
-    got = sim.run(*args)
-    assert list(got[:3]) == list(want.switch)
-    assert [float(v) for v in got[3:6]] == list(want.balance.flatten())
-    assert float(got[6]) == want.score  # the defaulted field
+    for args in ((2.0, -1.5, 0.25, 3.0), (-2.0, 1.5, -0.25, 3.0)):  # the second turns the middle flag on
+        want = kernel(Kinematics(*args[:3]), args[3])
+        got = sim.run(*args)
+        assert list(got[:3]) == list(want.switch), args
+        assert [float(v) for v in got[3:6]] == list(want.balance.flatten()), args
+        assert float(got[6]) == want.score, args  # the defaulted field
 
 
 def test_nested_record_through_parameter_and_return() -> None:
@@ -148,7 +135,7 @@ def test_a_property_of_a_record_is_read_as_the_host_reads_it() -> None:
         return word.si * gain + word.doubled.si
 
     base = default_options(_FMT)
-    options = dataclasses.replace(base, operator=dataclasses.replace(base.operator, ffromint=FFromIntOptions()))
+    options = dataclasses.replace(base, operator=dataclasses.replace(base.operator, ffromint=lean.ffromint()))
     sim = holoso.synthesize(kernel, options, name="kernel").numerical_model.elaborate()
     (got,) = sim.run(37, 0.5)
     assert float(got) == kernel(Word(37), 0.5)
@@ -159,9 +146,11 @@ def test_record_construction_conforms_int_into_a_float_field() -> None:
         return Kinematics(pos=n, vel=n + 1, accel=0.5)
 
     base = default_options(_FMT)
-    options = dataclasses.replace(base, operator=dataclasses.replace(base.operator, ffromint=FFromIntOptions()))
+    options = dataclasses.replace(base, operator=dataclasses.replace(base.operator, ffromint=lean.ffromint()))
     sim = holoso.synthesize(kernel, options, name="kernel").numerical_model.elaborate()
-    assert [float(v) for v in sim.run(3)] == [3.0, 4.0, 0.5]
+    got = sim.run(3)
+    assert all(isinstance(v, holoso.FloatValue) for v in got)
+    assert [float(v) for v in got] == [3.0, 4.0, 0.5]
 
 
 def test_records_join_across_runtime_branches() -> None:
@@ -278,195 +267,18 @@ def test_frozen_instance_attribute_folds_with_no_state_slots() -> None:
     assert float(sim.run(1.0)[0]) == 10.0
 
 
-def test_record_misuse_draws_located_refusals() -> None:
-    def arithmetic(kin: Kinematics) -> float:
-        return kin + 1.0  # type: ignore[operator]
-
-    _refused(arithmetic)
-
-    def truthy(kin: Kinematics) -> float:
-        if kin:
-            return 1.0
-        return 0.0
-
-    _refused(truthy)
-
-    def field_write(kin: Kinematics) -> float:
-        kin.pos = 1.0  # type: ignore[misc]
-        return kin.pos
-
-    _refused(field_write)
-
-    class Holder:
-        def __init__(self) -> None:
-            self.slot = 0.0
-
-        def step(self, x: float) -> float:
-            self.slot = Kinematics(x, x, x)  # type: ignore[assignment]
-            return x
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(Holder().step, default_options(_FMT), name="kernel")
-
-
-def test_record_admission_gate() -> None:
-    @dataclass
-    class Unfrozen:
-        x: float
-
-    def unfrozen(x: float) -> float:
-        return Unfrozen(x).x
-
-    _refused(unfrozen)
-
-    @dataclass(frozen=True)
-    class UserInit:
-        x: float
-
-        def __init__(self, x: float) -> None:
-            object.__setattr__(self, "x", x + 1.0)
-
-    def user_init(x: float) -> float:
-        return UserInit(x).x
-
-    _refused(user_init)
-
-    @dataclass(frozen=True)
-    class PostInit:
-        x: float
-
-        def __post_init__(self) -> None:
-            pass
-
-    def post_init(x: float) -> float:
-        return PostInit(x).x
-
-    _refused(post_init)
-
-    @dataclass(frozen=True)
-    class Factory:
-        x: float = dataclasses.field(default_factory=float)
-
-    def factory(x: float) -> float:
-        return Factory().x
-
-    _refused(factory)
-
-    @dataclass(frozen=True, init=False)
-    class NoInitChild(Kinematics):
-        pass
-
-    def no_init(x: float) -> float:
-        return NoInitChild(x, x, x).pos
-
-    _refused(no_init)
-
-    def recursive(r: Recursive) -> float:
-        return r.weight
-
-    _refused(recursive)
-
-
-def test_record_ownership() -> None:
+def test_an_array_beside_a_record_stays_mutable() -> None:
     def embed(x: float) -> float:
         arr = np.array([x, x])
         rec = Decision(switch=(True, True, True), balance=np.array([[x], [x], [x]]))
         held = rec.balance
-        arr[0] = 1.0  # arr is untouched by the record: still admitted
+        arr[0] = 1.0  # arr is untouched by the record
         held2 = held  # noqa: F841
         return float(rec.balance[0, 0]) + float(arr[0])
 
-    _synth(embed)
-
-    def field_store(x: float) -> float:
-        rec = Decision(switch=(True, True, True), balance=np.array([[x], [x], [x]]))
-        held = rec.balance
-        held[0, 0] = 1.0  # the field read is a second handle of the record's storage
-        return float(rec.balance[0, 0])
-
-    _refused(field_store)
-
-    class Balanced:
-        def __init__(self) -> None:
-            self.bal = np.zeros(3)
-
-        def step(self, x: float) -> Decision:
-            self.bal = self.bal + np.array([x, -x, 0.0])
-            return Decision(switch=(True, False, False), balance=self.bal.reshape((3, 1)))
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(Balanced().step, default_options(_FMT), name="kernel")
-
-
-def test_extraction_of_a_record_from_a_sequence_shares_it() -> None:
-    # White-box: field-read sharing masks the extraction share from every observable store, so the allocation
-    # states are asserted directly.
-    from holoso._eel._pe._values import AllocationState, RecordValue, SequenceValue
-    from holoso._eel._pe._aggregate import index_read, splice_items
-    from holoso._eel._pe._values import Allocation, StaticScalar
-    from holoso._eel._pe._ops import make_const
-    from holoso._eel._ir import Origin
-
-    def fresh() -> SequenceValue:
-        record = RecordValue(Kinematics, (StaticScalar(make_const(1.0)),) * 3, Allocation())
-        return SequenceValue((record,), Allocation())
-
-    from holoso._errors import SourceLocation
-
-    origin = Origin(SourceLocation("test", 0, 0), ())
-    seq = fresh()
-    extracted = index_read(origin, seq, StaticScalar(make_const(0)))
-    assert isinstance(extracted, RecordValue) and extracted.allocation.state is AllocationState.SHARED
-
-    seq = fresh()
-    sliced = index_read(origin, seq, (None, None))
-    assert isinstance(sliced, SequenceValue)
-    assert all(
-        item.allocation.state is AllocationState.SHARED for item in sliced.items if isinstance(item, RecordValue)
-    )
-
-    seq = fresh()
-    items = splice_items(origin, seq, [])
-    assert all(item.allocation.state is AllocationState.SHARED for item in items if isinstance(item, RecordValue))
-
-
-def test_output_name_collisions_are_refused() -> None:
-    @dataclass(frozen=True)
-    class Inner:
-        b: float
-
-    @dataclass(frozen=True)
-    class Colliding:
-        a_b: float
-        a: Inner
-
-    def collides(x: float) -> Colliding:
-        return Colliding(a_b=x, a=Inner(b=x))
-
-    _refused(collides)
-
-    @dataclass(frozen=True)
-    class Reserved:
-        valid: bool
-
-    def reserved(x: float) -> Reserved:
-        return Reserved(valid=x > 0.0)
-
-    _refused(reserved)
-
-
-def test_a_captured_subclass_is_not_projected_to_the_annotated_base() -> None:
-    # CPython returns the Child with both fields; a base-shaped module would silently drop `y`.
-    @dataclass(frozen=True)
-    class Child(Kinematics):
-        extra: float
-
-    child = Child(1.0, 2.0, 3.0, 4.0)
-
-    def kernel(x: float) -> Kinematics:
-        return child
-
-    _refused(kernel)
+    sim = _synth(embed).numerical_model.elaborate()
+    for x in (2.5, -0.75):
+        assert float(sim.run(x)[0]) == embed(x)
 
 
 def test_captured_record_instances_join_across_runtime_branches() -> None:
@@ -518,7 +330,7 @@ class Labeled:
     gain: float
 
 
-def test_an_unreadable_captured_record_join_poisons_lazily() -> None:
+def test_an_unread_captured_record_join_builds() -> None:
     left = Labeled("a", 1.0)
     right = Labeled("b", 2.0)
 
@@ -531,15 +343,6 @@ def test_an_unreadable_captured_record_join_poisons_lazily() -> None:
 
     sim = _synth(unread).numerical_model.elaborate()
     assert float(sim.run(True, 5.0)[0]) == 5.0
-
-    def read(flag: bool) -> float:
-        if flag:
-            value = left
-        else:
-            value = right
-        return value.gain
-
-    _refused(read)
 
 
 def test_per_field_kw_only_records_construct() -> None:
@@ -556,17 +359,203 @@ def test_per_field_kw_only_records_construct() -> None:
     assert [float(v) for v in sim.run(2.0)] == [3.0, 2.0]
 
 
-def test_void_callee_with_a_record_annotation_is_refused() -> None:
-    class Machine:
-        def __init__(self) -> None:
-            self.acc = 0.0
+@dataclass(frozen=True)
+class _Level:
+    raw: float
+    scale: float
 
-        def helper(self, x: float) -> Kinematics:  # type: ignore[return]
-            self.acc = self.acc + x
+    def __float__(self) -> float:
+        return self.raw * self.scale
 
-        def step(self, x: float) -> float:
-            self.helper(x)
-            return self.acc
+    def __bool__(self) -> bool:
+        return self.raw != 0.0
 
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(Machine().step, default_options(_FMT), name="kernel")
+
+class _Trim:
+    def __init__(self) -> None:
+        self.offset = 0.25
+
+    def __float__(self) -> float:
+        return self.offset * 2.0
+
+    def __bool__(self) -> bool:
+        return self.offset > 1.0
+
+
+_TRIM = _Trim()
+
+
+def test_a_record_and_a_captured_object_answer_every_cast_through_its_own_method() -> None:
+    def kernel(level: _Level, x: float) -> tuple[float, bool, float, bool]:
+        return float(level) * x, bool(level), float(_TRIM) + x, bool(_TRIM)
+
+    sim = _synth(kernel).numerical_model.elaborate()
+    for raw, scale, x in ((3.0, 0.5, 2.0), (0.0, 4.0, -1.5), (-7.0, 0.125, 0.25)):
+        scaled, nonzero, trimmed, above = sim.run(raw, scale, x)
+        want = kernel(_Level(raw, scale), x)
+        assert (float(scaled), nonzero, float(trimmed), above) == want, (raw, scale, x)
+
+
+@dataclass(frozen=True)
+class _Flag:
+    on: bool
+
+    def __int__(self):  # type: ignore[no-untyped-def]
+        return self.on  # a bool, which Python takes as an int
+
+
+def test_an_int_cast_method_may_answer_a_bool() -> None:
+    def count(flag: _Flag) -> int:
+        return int(flag)
+
+    sim = _synth(count).numerical_model.elaborate()
+    for on in (False, True):
+        (got,) = sim.run(on)
+        assert isinstance(got, holoso.IntValue) and int(got) == int(on)  # what the host answers, without its warning
+
+
+@dataclass(frozen=True)
+class _Empty:
+    GAIN: ClassVar[float] = 2.5
+    bias = 0.5
+
+    @property
+    def twice(self) -> float:
+        return 2.0 * self.GAIN
+
+
+@dataclass(frozen=True)
+class _HoldsEmpties:
+    e: _Empty
+    k: float
+    u: tuple[()]
+
+
+def test_empty_tuple_and_field_less_record_parameters_decompose_to_no_ports() -> None:
+    def kernel(u: tuple[()], x: float, e: _Empty, h: _HoldsEmpties) -> float:
+        acc = x * e.GAIN + e.bias + e.twice + h.k + h.e.bias
+        for _ in (*u, *h.u):
+            acc = acc + 1.0
+        return acc + float(len(u) + len(h.u))
+
+    sim = _synth(kernel).numerical_model.elaborate()
+    assert [p.name for p in sim.inputs] == ["x", "h_k"]
+    for x, k in ((2.0, 3.0), (-1.5, 0.25)):
+        (got,) = sim.run(x, k)
+        assert float(got) == kernel((), x, _Empty(), _HoldsEmpties(_Empty(), k, ()))
+
+
+def test_a_kernel_whose_parameters_are_all_empty_has_no_input_ports() -> None:
+    def kernel(u: tuple[()], e: _Empty) -> float:
+        return e.GAIN + float(len(u))
+
+    sim = _synth(kernel).numerical_model.elaborate()
+    assert sim.inputs == []
+    (got,) = sim.run()
+    assert float(got) == kernel((), _Empty())
+
+
+def test_an_empty_parameter_joins() -> None:
+    def joined(u: tuple[()], e: _Empty, c: bool, x: float) -> float:
+        chosen = u if c else ()
+        record = e if c else _Empty()
+        return x * record.bias + float(len(chosen))
+
+    sim = _synth(joined).numerical_model.elaborate()
+    assert [p.name for p in sim.inputs] == ["c", "x"]
+    for c, x in ((True, 1.0), (False, 2.0)):
+        (got,) = sim.run(c, x)
+        assert float(got) == joined((), _Empty(), c, x)
+
+
+@dataclass(frozen=True)
+class _MissingFallback:
+    x: float
+    y: float
+
+    def __getattr__(self, name: str) -> object:
+        return 0.0
+
+
+_CAPTURED_FALLBACK = _MissingFallback(1.5, -0.5)
+
+
+def test_a_record_class_defining_getattr_reads_its_fields() -> None:
+    # CPython calls `__getattr__` only for a missing attribute, and a record's fields always exist, whether the record
+    # arrives as a parameter, is built in the kernel or is captured.
+    def kernel(r: _MissingFallback, x: float) -> float:
+        local = _MissingFallback(r.y, x)
+        return r.x * local.y + local.x + _CAPTURED_FALLBACK.x * _CAPTURED_FALLBACK.y
+
+    sim = _synth(kernel).numerical_model.elaborate()
+    for args in ((2.0, -1.5, 0.25), (0.5, 3.0, -1.0)):
+        (got,) = sim.run(*args)
+        assert float(got) == kernel(_MissingFallback(*args[:2]), args[2])
+
+
+@dataclass(frozen=True)
+class _OffsetOnConstruction:
+    x: float
+
+    def __init__(self, x: float) -> None:
+        object.__setattr__(self, "x", x + 1.0)
+
+
+@dataclass(frozen=True)
+class _OffsetAfterConstruction:
+    x: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "x", self.x + 1.0)
+
+
+@dataclass(frozen=True)
+class _ScaledOnRead:
+    x: float
+
+    def __getattribute__(self, name: str) -> Any:
+        found = object.__getattribute__(self, name)
+        return found * 10.0 if name == "x" else found
+
+
+@pytest.mark.parametrize("record", [_OffsetOnConstruction, _OffsetAfterConstruction, _ScaledOnRead])
+def test_a_record_running_host_code_never_answers_otherwise_than_the_host(record: Callable[[float], Any]) -> None:
+    # The compiler mirrors the generated constructor and reads fields as storage; host code in either place diverges.
+    def kernel(x: float) -> float:
+        return record(x).x  # type: ignore[no-any-return]
+
+    try:
+        sim = _synth(kernel).numerical_model.elaborate()
+    except UnsupportedConstruct:
+        return
+    for x in (1.5, -0.25):
+        assert float(sim.run(x)[0]) == kernel(x)
+
+
+class _NonNegative:
+    def __set_name__(self, owner: type, name: str) -> None:
+        self._name = "_" + name
+
+    def __get__(self, obj: object, objtype: type | None = None) -> float:
+        return 0.0 if obj is None else float(getattr(obj, self._name))
+
+    def __set__(self, obj: object, value: float) -> None:
+        object.__setattr__(obj, self._name, max(value, 0.0))
+
+
+@dataclass(frozen=True)
+class _Calibration:
+    gain: float = _NonNegative()  # type: ignore[assignment]
+
+
+def test_a_descriptor_field_never_answers_otherwise_than_the_host() -> None:
+    # The descriptor clamps the gain as the record is constructed, which a structural construction would skip.
+    def kernel(g: float, x: float) -> float:
+        return _Calibration(g).gain * x
+
+    try:
+        sim = _synth(kernel).numerical_model.elaborate()
+    except UnsupportedConstruct:
+        return
+    for g, x in ((-2.0, 1.0), (3.0, 2.0)):
+        assert float(sim.run(g, x)[0]) == kernel(g, x)

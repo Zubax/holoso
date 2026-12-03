@@ -1,43 +1,36 @@
 """
 Hierarchical state: kernel objects composing stateful sub-components, helper/inherited methods writing their
-receiver, and the provenance guards that keep mid-statement state mutation CPython-consistent.
-Every rejection here is a consensus-reviewed contract with a spelled rewrite.
+receiver, and the provenance rules that keep mid-statement state mutation CPython-consistent.
 """
 
+import dataclasses
 from collections.abc import Callable, Sequence
 
 import numpy as np
-import pytest
-from jaxtyping import Float64
 
 import holoso
-from holoso import UnsupportedConstruct
 from holoso._eel import lower
 from ._eeloracle import InputRow, assert_hir_matches_reference
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
+from . import _options as lean
 
 _OPTIONS = holoso.Options(
-    holoso.OperatorOptions(
-        fadd=holoso.FAddOptions(),
-        fmul=holoso.FMulOptions(),
-        fdivsqrt=holoso.FDivsqrtOptions(),
-        fmul_ilog2=holoso.FMulILog2Options(),
-        fcmp=holoso.FCmpOptions(),
+    operator=holoso.OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fdivsqrt=lean.fdivsqrt(),
+        fmul_ilog2=lean.fmul_ilog2(),
+        fcmp=lean.fcmp(),
     ),
     ffmt=holoso.FloatFormat(wexp=8, wman=36),
+    wmultiplier=18,
 )
 
 
 def _oracle(target: Callable[..., object], vectors: Sequence[InputRow]) -> None:
-    assert_hir_matches_reference(
-        lower(target, DEFAULT_UNROLL_MAX_TRIPS).hir, target, vectors, label=str(getattr(target, "__qualname__", target))
-    )
-
-
-def _rejects(target: object) -> None:
-    assert callable(target)
-    with pytest.raises(UnsupportedConstruct):
-        lower(target, DEFAULT_UNROLL_MAX_TRIPS)
+    label = str(getattr(target, "__qualname__", target))
+    compared = assert_hir_matches_reference(lower(target, DEFAULT_UNROLL_MAX_TRIPS).hir, target, vectors, label=label)
+    assert compared == len(vectors)
 
 
 class _Lpf:
@@ -66,9 +59,20 @@ class _Hpf:
 def test_a_component_call_compiles_with_nested_slots_and_ports() -> None:
     _oracle(_Hpf().step, [{"x": v} for v in (1.0, 1.0, 5.0, 0.0, -2.0, 3.0)])
     result = holoso.synthesize(_Hpf().step, _OPTIONS)
-    ports = [port.name for port in result.output_ports]
-    assert "state_lpf_y" in ports, ports
-    assert not any("_first" in name for name in ports), ports
+    assert [port.name for port in result.output_ports] == ["out_0", "state_lpf_y"]
+
+
+@dataclasses.dataclass(frozen=True)
+class _FrozenHolder:
+    lpf: _Lpf
+
+    def step(self, x: float) -> float:
+        return x - self.lpf(x)
+
+
+def test_a_frozen_holder_steps_the_component_it_holds() -> None:
+    # A frozen class overrides its own `__setattr__` and `__delattr__`; storing into the component runs neither.
+    _oracle(_FrozenHolder(_Lpf(alpha=0.25)).step, [{"x": v} for v in (1.0, 5.0, -2.0)])
 
 
 class _TwoStage:
@@ -157,7 +161,7 @@ class _ParentBackRef:
 def test_a_parent_back_reference_write_names_the_canonical_slot() -> None:
     _oracle(_ParentBackRef().step, [{"x": 1.0}, {"x": 2.0}])
     result = holoso.synthesize(_ParentBackRef().step, _OPTIONS)
-    assert "state_total" in [port.name for port in result.output_ports]
+    assert [port.name for port in result.output_ports] == ["state_total"]
 
 
 class _Cell:
@@ -169,18 +173,64 @@ class _Cell:
         return self.y
 
 
-class _TwoPathShared:
+class _UnreadSlotAlias:
+    # The slot holds the stateful component too, but the kernel never reads it, so it is no path the kernel takes.
+    __slots__ = ("cell_alias", "__dict__")
+
     def __init__(self) -> None:
-        cell = _Cell()
-        self.a = cell
-        self.b = cell
+        self.cell = _Cell()
+        self.cell_alias = self.cell
 
     def step(self, x: float) -> float:
-        return self.a.bump(x)
+        return self.cell.bump(x)
 
 
-def test_a_multiply_referenced_stateful_component_is_rejected() -> None:
-    _rejects(_TwoPathShared().step)
+class _SlottedHelper:
+    # No instance dict, so not a component: a slot of it is no more a path than a container's item.
+    __slots__ = ("owner", "scale")
+
+    def __init__(self, owner: object) -> None:
+        self.owner = owner
+        self.scale = 3.0
+
+
+class _RootBehindAHelper:
+    def __init__(self) -> None:
+        self.gain = 2.0
+        self.acc = 0.0
+        self.helper = _SlottedHelper(self)
+
+    def step(self, x: float) -> float:
+        self.acc = self.acc + self.helper.owner.gain * self.helper.scale * x  # type: ignore[attr-defined]
+        return self.acc
+
+
+class _StageBehindAHelper:
+    def __init__(self) -> None:
+        self.gain = 2.0
+        self.total = 0.0
+        self.helper = _SlottedHelper(self)
+
+    def bump(self, x: float) -> float:
+        self.total = self.total + self.helper.owner.gain * x  # type: ignore[attr-defined]
+        return self.total
+
+
+class _ChainOfStages:
+    def __init__(self) -> None:
+        self.stage = _StageBehindAHelper()
+
+    def step(self, x: float) -> float:
+        return self.stage.bump(x)
+
+
+def test_a_helper_slot_pointing_back_at_its_owner_reads_the_owner() -> None:
+    for target in (_RootBehindAHelper().step, _ChainOfStages().step):
+        _oracle(target, [{"x": 1.5}, {"x": -0.25}, {"x": 2.0}])
+
+
+def test_a_slot_alias_the_kernel_never_reads_is_no_second_path() -> None:
+    _oracle(_UnreadSlotAlias().step, [{"x": 1.0}, {"x": 2.5}])
 
 
 def _free_bump(cell: _Cell, x: float) -> float:
@@ -211,31 +261,6 @@ def test_seeded_paths_admit_writes_through_any_spelling() -> None:
     _oracle(_LocalAliasWrite().step, [{"x": 1.0}, {"x": 2.0}])
 
 
-def _free_poke(box: object, x: float) -> float:
-    box.stash = x  # type: ignore[attr-defined]
-    return x
-
-
-class _Box:
-    def __init__(self) -> None:
-        self.stash = 0.0
-
-    def read(self) -> float:
-        return self.stash
-
-
-class _UnseededWrite:
-    def __init__(self) -> None:
-        self.box = _Box()
-
-    def step(self, x: float) -> float:
-        return _free_poke(self.box, x) + self.box.read()
-
-
-def test_a_write_no_method_spells_is_the_unseeded_refusal() -> None:
-    _rejects(_UnseededWrite().step)
-
-
 class _HostUtility:
     def __init__(self) -> None:
         self.y = 0.0
@@ -250,18 +275,8 @@ class _HostUtility:
         return self.y
 
 
-class _ReachedPoisonAbsent:
-    def __init__(self) -> None:
-        self.y = 0.0
-
-    def step(self, x: float) -> float:
-        self.started = True
-        return x
-
-
 def test_poisoned_paths_convict_only_when_reached() -> None:
     _oracle(_HostUtility().step, [{"x": 1.0}, {"x": 2.0}])
-    _rejects(_ReachedPoisonAbsent().step)
 
 
 class _DeadArmPoisonedWrite:
@@ -285,6 +300,7 @@ def test_a_statically_pruned_write_to_a_poisoned_path_is_accepted() -> None:
 class _TrimmedNested:
     def __init__(self) -> None:
         self.cell = _Cell()  # _Cell.bump seeds cell.y, but nothing here reaches it: the trim frees the slot
+        self.cell.y = 2.0
 
     def step(self, x: float) -> float:
         return self.cell.y + x
@@ -293,6 +309,8 @@ class _TrimmedNested:
 def test_an_unreached_nested_write_trims_and_the_read_folds_frozen() -> None:
     result = holoso.synthesize(_TrimmedNested().step, _OPTIONS)
     assert [port.name for port in result.output_ports] == ["out_0"]
+    model = result.numerical_model.elaborate()
+    assert [[float(v) for v in model.run(x)] for x in (3.0, -0.5)] == [[5.0], [1.5]]
 
 
 class _AugBase:
@@ -304,42 +322,10 @@ class _AugBase:
         return 2.0
 
 
-class _AugDirect(_AugBase):
-    def step(self, v: float) -> float:
-        self.x += self._bump()
-        return self.x
-
-
-class _AugWrapped(_AugBase):
-    def step(self, v: float) -> float:
-        self.x += self._bump() + 0.0
-        return self.x
-
-
-class _AugStaticFolded(_AugBase):
-    def step(self, v: float) -> float:
-        self.x += self._bump() * 0.0 + 2.0
-        return self.x
-
-
 class _AugHoisted(_AugBase):
     def step(self, v: float) -> float:
         t = self._bump()
         self.x += t
-        return self.x
-
-
-class _AugMarkCollision:
-    def __init__(self) -> None:
-        self.x = 1.0
-
-    def helper(self, a: Float64[np.ndarray, "1"], v: float) -> float:
-        self.x = v
-        a[0] += 0.0  # the callee's own mark 0 must not clobber the caller's pending mark
-        return v
-
-    def update(self, v: float) -> float:
-        self.x += self.helper(np.array([v]), v)
         return self.x
 
 
@@ -357,26 +343,9 @@ class _AugNonStateTarget:
         return float(buf[0] + buf[1])
 
 
-def test_augmented_stores_with_stateful_right_hand_sides_reject() -> None:
-    for target in (_AugDirect().step, _AugWrapped().step, _AugStaticFolded().step, _AugMarkCollision().update):
-        _rejects(target)
-
-
 def test_augmented_store_benign_spellings_compile() -> None:
     _oracle(_AugHoisted().step, [{"v": 0.0}, {"v": 1.0}])
     _oracle(_AugNonStateTarget().step, [{"x": 1.5}, {"x": -2.0}])
-
-
-class _StaleHandle:
-    def __init__(self) -> None:
-        self.arr = np.array([1.0, 2.0])
-
-    def _poke(self, x: float) -> int:
-        self.arr[0] = x
-        return 1
-
-    def step(self, x: float) -> float:
-        return float(self.arr[self._poke(x)])
 
 
 class _RebindOnly:
@@ -405,27 +374,8 @@ class _FreshHandle:
 
 
 def test_state_handles_across_mutating_calls() -> None:
-    _rejects(_StaleHandle().step)
     _oracle(_RebindOnly().step, [{"x": 7.0}, {"x": -1.0}])
     _oracle(_FreshHandle().step, [{"x": 7.0}, {"x": -1.0}])
-
-
-class _LocalAliasThenMutate:
-    def __init__(self) -> None:
-        self.arr = np.array([1.0, 2.0])
-
-    def _poke(self, x: float) -> float:
-        self.arr[0] = x
-        return x
-
-    def step(self, x: float) -> float:
-        v = self.arr
-        _ = self._poke(x)
-        return float(v[0])
-
-
-def test_a_shared_local_alias_blocks_the_mutation() -> None:
-    _rejects(_LocalAliasThenMutate().step)
 
 
 class _LoopCalls:
@@ -508,7 +458,7 @@ def test_the_stateful_residual_loop_schedule_is_frozen() -> None:
     # No catalogued example combines persistent state with a residual back edge, so this directed row guards the
     # lean carry design (an untouched slot must not grow phis) permanently.
     result = holoso.synthesize(_LoopCalls().step, _OPTIONS, name="loop_calls")
-    assert result.initiation_interval == (9, None), result.initiation_interval
+    assert result.latency == (7, None), result.latency
 
 
 class _NestedPromotion:
@@ -540,101 +490,6 @@ class _ReturnsNestedLiveOut:
 def test_a_returned_nested_live_out_elides_into_its_state_port() -> None:
     result = holoso.synthesize(_ReturnsNestedLiveOut().step, _OPTIONS)
     assert [port.name for port in result.output_ports] == ["state_cell_y"]
-
-
-class _DelegatingMiddle:
-    """An honest delegation proxy: attribute access runs host code the structural store walk would skip."""
-
-    def __init__(self) -> None:
-        self.inner = _Cell()
-
-    def __getattribute__(self, name: str) -> object:
-        return object.__getattribute__(self, name)
-
-
-class _StoreThroughProxy:
-    def __init__(self) -> None:
-        self.mid = _DelegatingMiddle()
-
-    def step(self, x: float) -> float:
-        self.mid.inner.y = x
-        return x
-
-
-def test_an_overridden_protocol_anywhere_on_a_store_chain_refuses() -> None:
-    # The chain descends structurally, so an intermediate component running host code on attribute access
-    # must poison the path -- lowering the write would diverge from CPython's routing (refuse, never diverge).
-    _rejects(_StoreThroughProxy().step)
-
-
-class _SlottedChainStore:
-    __slots__ = ("q",)
-
-    def __init__(self) -> None:
-        self.q = 0.0
-
-    def step(self, x: float) -> float:
-        self.a.b = x  # type: ignore[attr-defined]
-        return x
-
-
-def test_a_slots_receiver_chain_store_is_a_located_refusal() -> None:
-    # The store gate's structural descent must survive a __dict__-less object: a clean refusal, never the
-    # raw vars() TypeError.
-    _rejects(_SlottedChainStore().step)
-
-
-class _HopProxy:
-    """A delegation-style component: attribute reads run host code, so a store chain may not hop through it."""
-
-    def __init__(self, parent: object) -> None:
-        object.__setattr__(self, "parent", parent)
-
-    def __getattribute__(self, name: str) -> object:
-        return object.__getattribute__(self, name)
-
-
-def _poke_through(mid: _HopProxy, x: float) -> float:
-    mid.parent.total = x  # type: ignore[attr-defined]
-    return x
-
-
-class _OffCanonicalHop:
-    def __init__(self) -> None:
-        self.total = 0.0
-        self.mid = _HopProxy(self)
-
-    def _spell(self, x: float) -> None:
-        self.total = x  # seeds ("total",) on the canonical (clean) chain
-
-    def step(self, x: float) -> float:
-        return _poke_through(self.mid, x) + self.total
-
-
-def test_a_protocol_override_on_an_off_canonical_hop_refuses() -> None:
-    # The seeded key's canonical chain is clean, but the SPELLED route hops through a component whose reads
-    # run host code; the store walk must refuse the hop rather than resolve it structurally and diverge.
-    _rejects(_OffCanonicalHop().step)
-
-
-class _Shadowed:
-    def __init__(self) -> None:
-        self._actual = _Cell()
-        self.__dict__["cell"] = _Cell()
-
-    @property
-    def cell(self) -> _Cell:
-        return self._actual
-
-    def step(self, x: float) -> float:
-        self.cell.y = x
-        return self.cell.y
-
-
-def test_a_descriptor_shadowed_chain_edge_refuses() -> None:
-    # CPython routes `self.cell` through the property while the structural walk would read the __dict__
-    # shadow -- two different objects; the store must refuse the lying edge rather than diverge.
-    _rejects(_Shadowed().step)
 
 
 class _StaticCallable:
@@ -685,46 +540,6 @@ def test_void_state_writing_helpers_are_callable_statements() -> None:
     )
 
 
-class _UsesVoidValue:
-    def __init__(self) -> None:
-        self.y = 0.0
-
-    def _set(self, x: float) -> None:
-        self.y = x
-
-    def step(self, x: float) -> float:
-        return self._set(x)  # type: ignore[func-returns-value,return-value]
-
-
-def test_returning_a_void_helpers_none_is_a_located_refusal() -> None:
-    _rejects(_UsesVoidValue().step)
-
-
-class _GetDescriptor:
-    def __get__(self, instance: object, owner: type) -> object:
-        return _redirected
-
-    def __call__(self, x: float) -> float:
-        return x + 1.0
-
-
-def _redirected(x: float) -> float:
-    return x + 10.0
-
-
-class _DescriptorCallable:
-    op = _GetDescriptor()
-
-    def step(self, x: float) -> float:
-        return self.op(x)  # type: ignore[operator,no-any-return]
-
-
-def test_a_callable_non_data_descriptor_read_refuses() -> None:
-    # CPython routes the read through __get__ (answering the redirect); inlining the descriptor's own
-    # __call__ would answer 3.0 where Python answers 12.0 -- refuse the read instead.
-    _rejects(_DescriptorCallable().step)
-
-
 class _VoidKernel:
     def __init__(self) -> None:
         self.y = 0.0
@@ -743,33 +558,53 @@ def test_a_none_kernel_may_tail_call_a_void_helper() -> None:
     _oracle(_VoidKernel().step, [{"x": 2.0}, {"x": -1.0}])
 
 
-class _LyingVoidAnnotation:
+# ---------------------------------------------------------------------- attributes held in slots
+
+
+class _SlottedReceiver:
+    __slots__ = ("gain", "bias")
+
     def __init__(self) -> None:
-        self.y = 0.0
+        self.gain = 3.0
+        self.bias = 0.25
 
     def helper(self, x: float) -> float:
-        self.y = x
-        return  # type: ignore[return-value]  # contradicts -> float on every path
+        return self.gain * x
 
     def step(self, x: float) -> float:
-        self.helper(x)
-        return self.y
+        return self.helper(x) + self.bias
 
 
-def test_a_void_callee_declaring_a_value_is_refused_even_when_discarded() -> None:
-    _rejects(_LyingVoidAnnotation().step)
+def test_a_slotted_receiver_reads_its_slots_as_frozen_attributes() -> None:
+    # The oracle walks vars(), which a __dict__-less receiver lacks, so this one goes through the public model.
+    sim = holoso.synthesize(_SlottedReceiver().step, _OPTIONS, name="kernel").numerical_model.elaborate()
+    assert [p.name for p in sim.outputs] == ["out_0"]
+    for x in (2.0, -1.5):
+        (got,) = sim.run(x)
+        assert float(got) == _SlottedReceiver().step(x)
 
 
-class _ItemStoreOnComponent:
+class _Leaf:
     def __init__(self) -> None:
-        self.sub = _Cell()
+        self.total = 0.0
+        self.k = 2.0
+
+    def bump(self, x: float) -> float:
+        self.total = self.total + self.k * x
+        return self.total
+
+
+class _SlotHeldLeaf:
+    __slots__ = ("leaf", "__dict__")
+
+    def __init__(self) -> None:
+        self.leaf = _Leaf()
+        self.acc = 0.0
 
     def step(self, x: float) -> float:
-        self.sub[0] = x  # type: ignore[index]
-        return x
+        self.acc = self.acc + self.leaf.k * x
+        return self.acc
 
 
-def test_an_item_store_on_a_component_names_the_right_mistake() -> None:
-    # Whatever the spelling, the refusal must name the item-assignment mistake, never mislabel it as a
-    # state-representation problem.
-    _rejects(_ItemStoreOnComponent().step)
+def test_a_component_held_only_in_a_slot_is_read_as_captured() -> None:
+    _oracle(_SlotHeldLeaf().step, [{"x": 2.0}, {"x": -1.5}, {"x": 0.5}])

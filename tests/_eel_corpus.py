@@ -16,6 +16,7 @@ from ._eeloracle import InputRow
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from uart import OVERSAMPLE, UartRx, UartTx  # noqa: E402
+from . import _options as lean
 
 
 class Crc8:
@@ -151,22 +152,30 @@ def uart_tx_vectors() -> list[InputRow]:
     return result
 
 
-def uart_rx_vectors() -> list[InputRow]:
-    def frame(char: int, parity: bool, stop: bool) -> list[bool]:
-        bits = [False] + [(char >> i) & 1 == 1 for i in range(8)] + [parity, stop]
+def uart_rx_vectors(parity: bool | None) -> list[InputRow]:
+    """
+    Frames shaped for the receiver's own mode: a parity bit only where the mode carries one, and a parity fault and a
+    framing fault on separate frames, so that each error flag is driven on its own.
+    """
+
+    def frame(char: int, *, flip_parity: bool = False, stop: bool = True) -> list[bool]:
+        bits = [False] + [(char >> i) & 1 == 1 for i in range(8)]
+        if parity is not None:
+            bits.append(bool(char.bit_count() % 2) ^ parity ^ flip_parity)
+        bits.append(stop)
         return [level for bit in bits for level in [bit] * OVERSAMPLE]
 
-    line = [True] * 8 + frame(0x5A, True, True) + [True] * 20 + frame(0xC3, False, False) + [True] * 20
-    line += [False] * 4 + [True] * 20  # a false start: the line recovers before the first mid-bit sample
+    gap = [True] * 20
+    line = [True] * 8 + frame(0x5A) + gap + frame(0x01) + gap
+    line += frame(0xC3, flip_parity=True) + gap + frame(0x81, stop=False) + gap
+    line += [False] * 4 + gap  # a false start: the line recovers before the first mid-bit sample
     return [{"rx": level} for level in line]
 
 
 INT_CASES: list[tuple[str, Callable[[], Callable[..., object]], list[InputRow]]] = [
-    ("int_uart_tx_8e1", lambda: UartTx(parity=False).tick, uart_tx_vectors()),
     ("int_uart_tx_8n1", lambda: UartTx(parity=None).tick, uart_tx_vectors()),
-    ("int_uart_rx_8e1", lambda: UartRx(parity=False).tick, uart_rx_vectors()),
-    ("int_uart_rx_8o1", lambda: UartRx(parity=True).tick, uart_rx_vectors()),
-    ("int_uart_rx_8n1", lambda: UartRx(parity=None).tick, uart_rx_vectors()),
+    ("int_uart_rx_8o1", lambda: UartRx(parity=True).tick, uart_rx_vectors(True)),
+    ("int_uart_rx_8n1", lambda: UartRx(parity=None).tick, uart_rx_vectors(None)),
     ("crc8", lambda: Crc8().step, rows("byte", [0x31, 0x32, 0x33, 0xFF, 0x00, 0x80, 0x01])),
     ("lfsr16", lambda: Lfsr16().step, rows("advance", [True] * 20 + [False] * 2 + [True] * 3)),
     ("nco_phase", lambda: NcoPhase().step, rows("increment", [0x40000000] * 5 + [0x3FFFFFFF] * 3 + [1, 0])),
@@ -187,15 +196,16 @@ def int_corpus_options() -> holoso.Options:
     arithmetic becomes a comparison against the rails.
     """
     return holoso.Options(
-        holoso.OperatorOptions(
-            fadd=holoso.FAddOptions(),
-            fmul=holoso.FMulOptions(),
-            fdivsqrt=holoso.FDivsqrtOptions(),
-            fmul_ilog2=holoso.FMulILog2Options(),
-            fcmp=holoso.FCmpOptions(),
-            ffromint=holoso.FFromIntOptions(),
-            frint=holoso.FRintOptions(),
+        operator=holoso.OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            fcmp=lean.fcmp(),
+            ffromint=lean.ffromint(),
+            frint=lean.frint(),
         ),
         ffmt=holoso.FloatFormat(wexp=8, wman=23),
         wint_min=34,
+        wmultiplier=18,
     )

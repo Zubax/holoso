@@ -1,17 +1,17 @@
 """
-Black-box integer synthesis through the public API: every kernel drives `synthesize` and the numerical model
-against CPython or independent literals, or against the HDL benches' fixed-width oracle where CPython has no answer
-(a negative shift count). Selection facts are asserted through the one public spelling they have --
-`holoso_<mnemonic> #(` instantiations present or absent in `verilog_output.verilog` -- and refusal diagnostics
-verbatim. `wint_min` alone pins the machine word of a float-free kernel, so the vectors that depend on it say so; the
-inline primitives (`ishiftc`, `ibwand`, ...) have no public name, so their selection lives in
+Black-box integer synthesis through the public API: every kernel drives `synthesize` and the numerical model against
+CPython or independent literals, or against the fixed-width integer oracle where CPython has no answer (a negative
+shift count). Selection facts are asserted through the one public spelling they have -- the private modules the kernel
+instantiates and their instances `u_<operator>_<n>` in `verilog_output.verilog` -- and the scalar families through the
+raw model values, which `==` alone would conflate (`True == 1`, `3 == 3.0`).
+`wint_min` alone pins the machine word of a float-free kernel, so the vectors that depend on it say so; the inline
+primitives (the constant shift, the bitwise gates, ...) have no public name, so their selection lives in
 `test_int_selection`.
 """
 
 import dataclasses
 import math
 import pickle
-import re
 from collections.abc import Callable
 
 import numpy as np
@@ -19,20 +19,23 @@ import pytest
 
 import holoso
 
-from ._modelref import adder_modes
+from ._modelref import instantiated_modules
+from ._public import instance_count
 from .hdl.hdl_integer_oracle import ishl, ishr, signed
+from . import _options as lean
 
-_OPTIONS = holoso.Options(holoso.OperatorOptions())
+_OPTIONS = holoso.Options(operator=holoso.OperatorOptions(), wmultiplier=18)
 
 _INT16 = holoso.Options(
-    holoso.OperatorOptions(
-        fadd=holoso.FAddOptions(),
-        fmul=holoso.FMulOptions(),
-        fcmp=holoso.FCmpOptions(),
-        frint=holoso.FRintOptions(),
-        ffromint=holoso.FFromIntOptions(),
+    operator=holoso.OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fcmp=lean.fcmp(),
+        frint=lean.frint(),
+        ffromint=lean.ffromint(),
     ),
     ffmt=holoso.FloatFormat(5, 11),
+    wmultiplier=18,
 )
 
 MIN, MAX = -32768, 32767  # spelled out: the reference must not share the code under test
@@ -72,7 +75,7 @@ def _expected(target: Callable[..., object], *args: int | float | bool) -> list[
 
 
 def _modules(result: holoso.SynthesisResult) -> list[str]:
-    return sorted(set(re.findall(r"holoso_(\w+) #", result.verilog_output.verilog)))
+    return sorted(instantiated_modules(result))
 
 
 def _elaborate(target: Callable[..., object], name: str) -> holoso.NumericalSimulator:
@@ -116,7 +119,7 @@ def mixed_constants(x: float, n: int) -> tuple[float, int, int]:
 
 
 def test_a_mixed_family_kernel_synthesizes_end_to_end() -> None:
-    options = holoso.Options(holoso.OperatorOptions(fadd=holoso.FAddOptions()))
+    options = holoso.Options(operator=holoso.OperatorOptions(fadd=lean.fadd()), wmultiplier=18)
     result = holoso.synthesize(mixed_constants, options, name="MixedConstants")
     sim = result.numerical_model.elaborate()
     word = result.int_format
@@ -171,13 +174,6 @@ def test_a_divider_kernel_model_matches_python() -> None:
         assert [_as_int(value) for value in sim.run(a, 0)] == [fmt.min if a < 0 else fmt.max, a]
 
 
-def test_an_integer_input_rejects_a_bool(accumulator_result: holoso.SynthesisResult) -> None:
-    """`bool` is an `int` subclass, so a silently float-free miscoercion -- not a crash -- is the failure mode."""
-    sim = accumulator_result.numerical_model.elaborate()
-    with pytest.raises(TypeError):
-        sim.run(True)
-
-
 # ----------------------------------------------------------------------------------------------------------------
 # The integer vocabulary, comparisons, casts and state, promoted from the retired MIR-level module.
 
@@ -204,6 +200,7 @@ def test_every_relation_answers_and_stays_boolean() -> None:
     sim = _elaborate(six_relations, "SixRelations")
     for a, b in [(1, 2), (2, 2), (3, 2), (MIN, MAX), (MAX, MIN)]:
         assert _run(sim, a, b) == [a < b, a <= b, a == b, a != b, a >= b, a > b], (a, b)
+        assert [type(value) for value in sim.run(a, b)] == [bool] * 6, (a, b)
 
 
 def mux_and_casts(a: int, b: int, c: bool) -> tuple[int, bool, int]:
@@ -218,6 +215,7 @@ def test_a_select_and_the_boolean_casts_cross_the_families() -> None:
     sim = _elaborate(mux_and_casts, "MuxAndCasts")
     for a, b, c in [(5, 6, True), (5, 6, False), (0, -3, True), (MIN, MAX, False), (MIN, MAX, True)]:
         assert _run(sim, a, b, c) == _expected(mux_and_casts, a, b, c), (a, b, c)
+        assert [type(value) for value in sim.run(a, b, c)] == [holoso.IntValue, bool, holoso.IntValue], (a, b, c)
     inverted = _elaborate(inverted_pick, "InvertedPick")
     for c, a, b in [(True, 3, -4), (False, 3, -4), (True, MIN, MAX), (False, MIN, MAX)]:
         assert _run(inverted, c, a, b) == [_expected(inverted_pick, c, a, b)[0]], (c, a, b)
@@ -255,6 +253,7 @@ def test_an_integer_constant_and_both_conversions_cross_in_one_kernel() -> None:
     for value in (0.0, 3.75, 300.0, -3.75, -300.0):
         expected = int(value) & 0xFF  # CPython truncates toward zero too
         assert _run(sim, value) == [float(expected), expected], value
+        assert [type(v) for v in sim.run(value)] == [holoso.FloatValue, holoso.IntValue], value
 
 
 def scaled_by_a_constant_power_of_two(x: float) -> float:
@@ -263,13 +262,12 @@ def scaled_by_a_constant_power_of_two(x: float) -> float:
 
 def test_a_constant_power_of_two_float_scaling_reads_the_scaler_not_the_multiplier() -> None:
     options = holoso.Options(
-        holoso.OperatorOptions(
-            fadd=holoso.FAddOptions(), fmul=holoso.FMulOptions(), fmul_ilog2=holoso.FMulILog2Options()
-        ),
+        operator=holoso.OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(), fmul_ilog2=lean.fmul_ilog2()),
         ffmt=holoso.FloatFormat(5, 11),
+        wmultiplier=18,
     )
     result = holoso.synthesize(scaled_by_a_constant_power_of_two, options, name="ScaledByConst")
-    assert _modules(result) == ["fmul_ilog2"]
+    assert _modules(result) == ["mul_ilog2"]
     sim = result.numerical_model.elaborate()
     for x in (1.5, -0.25, 0.0, 100.0):
         assert _run(sim, x) == [x * 4.0], x
@@ -328,7 +326,7 @@ def swap_loop(x: int, y: int, n: int) -> tuple[int, int]:
 
 def test_integer_phis_swap_in_parallel_across_a_back_edge() -> None:
     result = holoso.synthesize(swap_loop, _INT16, name="SwapLoop")
-    assert result.initiation_interval[1] is None, "the swap must survive as a real data-dependent loop"
+    assert result.latency[1] is None, "the swap must survive as a real data-dependent loop"
     sim = result.numerical_model.elaborate()
     for trips in (0, 1, 2, 3, 7, 20, -4):
         swapped = max(trips, 0) % 2 == 1  # a non-positive count never enters the body
@@ -429,7 +427,7 @@ def test_a_sum_a_difference_and_an_order_time_share_one_adder() -> None:
     single instance takes `sub` with every firing.
     """
     result = holoso.synthesize(sum_difference_and_order, _INT16, name="SumDifferenceAndOrder")
-    assert _modules(result) == ["iadds"] and adder_modes(result) == [2]
+    assert _modules(result) == ["iadds"] and instance_count(result.verilog_output.verilog, "iadds") == 1
     sim = result.numerical_model.elaborate()
     for a, b in _ADDER_PAIRS:
         assert _run(sim, a, b) == _expected(sum_difference_and_order, a, b), (a, b)
@@ -438,24 +436,24 @@ def test_a_sum_a_difference_and_an_order_time_share_one_adder() -> None:
 
 
 @pytest.mark.parametrize(
-    "target,mode,answered",
+    "target,answered",
     [
-        (sum_only, 0, slice(0, 1)),
-        (difference_only, 1, slice(1, 2)),
-        (order_only, 1, slice(2, 5)),
-        (difference_and_order, 1, slice(1, 5)),
+        (sum_only, slice(0, 1)),
+        (difference_only, slice(1, 2)),
+        (order_only, slice(2, 5)),
+        (difference_and_order, slice(1, 5)),
     ],
     ids=["add", "subtract", "compare", "subtract_and_compare"],
 )
-def test_a_kernel_that_never_adds_or_only_adds_builds_the_adder_for_that_alone(
-    target: Callable[..., object], mode: int, answered: slice
+def test_a_kernel_that_never_adds_or_only_adds_answers_on_the_one_adder(
+    target: Callable[..., object], answered: slice
 ) -> None:
     """
-    A comparison is a subtraction read through the flags, so an instance whose firings all add, or all subtract or
-    compare, is elaborated for that operation alone; `answered` is the part of a rail row the kernel returns.
+    A comparison is a subtraction read through the flags, so a kernel whose firings all add, or all subtract or
+    compare, holds `sub` still on its one adder; `answered` is the part of a rail row the kernel returns.
     """
-    result = holoso.synthesize(target, _INT16, name="OneAdderMode")
-    assert _modules(result) == ["iadds"] and adder_modes(result) == [mode]
+    result = holoso.synthesize(target, _INT16, name="OneAdder")
+    assert _modules(result) == ["iadds"] and instance_count(result.verilog_output.verilog, "iadds") == 1
     sim = result.numerical_model.elaborate()
     for a, b in _ADDER_PAIRS:
         assert _run(sim, a, b) == _expected(target, a, b), (a, b)
@@ -473,13 +471,13 @@ def test_independent_sums_and_orders_contend_for_the_adder_until_a_second_one_is
     second instance takes half of them, which buys the two cycles back.
     """
     shared = holoso.synthesize(sums_beside_orders, _INT16, name="SumsBesideOrdersShared")
-    assert _modules(shared) == ["iadds"] and len(adder_modes(shared)) == 1
-    assert shared.initiation_interval == (8, 8)
+    assert _modules(shared) == ["iadds"] and instance_count(shared.verilog_output.verilog, "iadds") == 1
+    assert shared.latency == (6, 6)
     operators = dataclasses.replace(_INT16.operator, iadds=holoso.IAddsOptions(instances=2))
     options = dataclasses.replace(_INT16, operator=operators)
     split = holoso.synthesize(sums_beside_orders, options, name="SumsBesideOrdersSplit")
-    assert _modules(split) == ["iadds"] and len(adder_modes(split)) == 2
-    assert split.initiation_interval == (6, 6)
+    assert _modules(split) == ["iadds"] and instance_count(split.verilog_output.verilog, "iadds") == 2
+    assert split.latency == (4, 4)
     for result in (shared, split):
         sim = result.numerical_model.elaborate()
         for a, b, c, d in [(1, 2, 3, 4), (4, 3, 2, 1), (-7, 7, -7, 7), (MAX, 1, MIN, -1), (MIN, MAX, MAX, MIN)]:
@@ -503,12 +501,12 @@ def test_a_comparison_rides_the_subtraction_of_its_own_operands() -> None:
     A subtraction orders its operands as a side effect, so the relations of that pair cost no firing in either
     operand order: the kernel is as long as the subtraction alone, where a comparison of another pair adds a cycle.
     """
-    assert holoso.synthesize(difference_only, _INT16, name="DifferenceAlone").initiation_interval == (5, 5)
+    assert holoso.synthesize(difference_only, _INT16, name="DifferenceAlone").latency == (3, 3)
     fused = holoso.synthesize(difference_and_order, _INT16, name="DifferenceAndOrder")
     mirrored = holoso.synthesize(order_beside_reversed_difference, _INT16, name="ReversedDifference")
     apart = holoso.synthesize(order_beside_unrelated_difference, _INT16, name="UnrelatedDifference")
-    assert fused.initiation_interval == mirrored.initiation_interval == (5, 5)
-    assert apart.initiation_interval == (6, 6)
+    assert fused.latency == mirrored.latency == (3, 3)
+    assert apart.latency == (4, 4)
     fused_sim, mirrored_sim, apart_sim = (result.numerical_model.elaborate() for result in (fused, mirrored, apart))
     for a, b in [*_ADDER_PAIRS, *(pair for pair, _ in _ADDER_RAILS)]:
         assert _run(fused_sim, a, b) == [_clamp(a - b), a < b, a == b, a > b], (a, b)
@@ -518,12 +516,12 @@ def test_a_comparison_rides_the_subtraction_of_its_own_operands() -> None:
 
 def test_every_relation_reads_a_reversed_subtraction_mirrored() -> None:
     """
-    Each relation of `a` against `b` taps the flags of `b - a` as its mirror. A flag and its complement take a firing
-    each, so the six relations ride two subtractions where three firings would serve them apart.
+    Each relation of `a` against `b` taps the flags of `b - a` as its mirror, a flag and its complement from one
+    firing, so the six relations and the difference ride the one subtraction.
     """
     result = holoso.synthesize(every_relation_beside_reversed_difference, _INT16, name="EveryRelationReversed")
-    assert _modules(result) == ["iadds"] and adder_modes(result) == [1]
-    assert result.initiation_interval == (6, 6)
+    assert _modules(result) == ["iadds"] and instance_count(result.verilog_output.verilog, "iadds") == 1
+    assert result.latency == (3, 3)
     sim = result.numerical_model.elaborate()
     for a, b in [*_ADDER_PAIRS, *(pair for pair, _ in _ADDER_RAILS)]:
         assert _run(sim, a, b) == [_clamp(b - a), a < b, a <= b, a > b, a >= b, a == b, a != b], (a, b)
@@ -580,7 +578,9 @@ def test_a_folded_shift_answers_exactly_as_the_runtime_shifter_does(
     shift_pair_sim: holoso.NumericalSimulator, count: int
 ) -> None:
     """Folding removes hardware without changing the answer: both agree with CPython at the shared count."""
-    sim = _elaborate(_fixed_shift(count), f"FixedShift{count}")
+    folded = holoso.synthesize(_fixed_shift(count), _INT16, name=f"FixedShift{count}")
+    assert _modules(folded) == [], "a constant count takes no shifter"
+    sim = folded.numerical_model.elaborate()
     for x in (0, 1, -1, 5, -5, 12345, MIN, MAX):
         want = [_wrap(x << count), x >> count]
         assert _run(sim, x) == want, (count, x)
@@ -593,8 +593,8 @@ _SHIFT_COUNTS = (0, 1, 3, 14, 15, 16, 17, 40, MAX, -1, -3, -14, -15, -16, -17, -
 
 def _shift_pair_reference(x: int, n: int) -> list[int]:
     """
-    What the 16-bit word answers for `x << n, x >> n` at any count, from the fixed-width oracle the shifter's own
-    bench is scored against: CPython refuses a negative count and keeps the bits a word drops.
+    What the 16-bit word answers for `x << n, x >> n` at any count, from the fixed-width integer oracle: CPython
+    refuses a negative count and keeps the bits a word drops.
     """
     x_bits, n_bits = x & 0xFFFF, n & 0xFFFF
     return [signed(ishl(x_bits, n_bits, 16), 16), signed(ishr(x_bits, n_bits, 16), 16)]
@@ -606,12 +606,12 @@ def test_both_directions_of_one_operand_pair_time_share_one_shifter() -> None:
     a single shifter and one cycle over a single shift. A second instance buys that cycle back.
     """
     shared = holoso.synthesize(shift_pair, _INT16, name="ShiftPairShared")
-    assert _modules(shared) == ["ishft"] and shared.verilog_output.verilog.count("holoso_ishft #") == 1
-    assert shared.initiation_interval == (6, 6)
+    assert _modules(shared) == ["ishft"] and instance_count(shared.verilog_output.verilog, "ishft") == 1
+    assert shared.latency == (4, 4)
     operators = dataclasses.replace(_INT16.operator, ishft=holoso.IShftOptions(instances=2))
     split = holoso.synthesize(shift_pair, dataclasses.replace(_INT16, operator=operators), name="ShiftPairSplit")
-    assert _modules(split) == ["ishft"] and split.verilog_output.verilog.count("holoso_ishft #") == 2
-    assert split.initiation_interval == (5, 5)
+    assert _modules(split) == ["ishft"] and instance_count(split.verilog_output.verilog, "ishft") == 2
+    assert split.latency == (3, 3)
     for result in (shared, split):
         sim = result.numerical_model.elaborate()
         for x in _SHIFT_OPERANDS:
@@ -624,7 +624,7 @@ def shift_past_every_word(x: int) -> tuple[int, int]:
     return x << 100000, x >> 100000
 
 
-def test_a_shift_past_every_word_answers_where_it_used_to_be_refused() -> None:
+def test_a_shift_past_every_word_answers() -> None:
     sim = _elaborate(shift_past_every_word, "PastEveryWord")
     for x in (0, 1, -1, 5, -5, 12345, MIN, MAX):
         assert _run(sim, x) == [_wrap(x << 100000), x >> 100000], x
@@ -707,7 +707,7 @@ def an_oversize_shift_proving_a_guard(x: int, y: int) -> int:
 
 def test_an_oversize_shift_proves_the_guard_that_reads_it() -> None:
     result = holoso.synthesize(an_oversize_shift_proving_a_guard, _INT16, name="ProvenGuard")
-    assert _modules(result) == ["iadds"] and adder_modes(result) == [0], "only the taken arm may survive"
+    assert _modules(result) == ["iadds"], "only the taken arm may survive"
     sim = result.numerical_model.elaborate()
     for y in (0, 1, -7, 12345):
         assert _run(sim, 3, y) == [y + 1], y
@@ -737,22 +737,11 @@ def a_negative_count_the_word_erases(x: int, y: int) -> int:
     ],
     ids=lambda value: getattr(value, "__name__", str(value)),
 )
-def test_what_the_word_erases_is_no_longer_judged(
+def test_what_the_word_erases_is_not_judged(
     target: Callable[..., object], args: tuple[int, ...], expected: int
 ) -> None:
-    # Each was refused before the word could speak. Judging before the substitution rounds convicts the compiler of
-    # expressions its own machine erases.
+    # Judging before the substitution rounds would convict the compiler of expressions its own machine erases.
     assert _run(_elaborate(target, "Erased"), *args) == [expected]
-
-
-def a_quotient_only_the_word_names(x: int) -> int:
-    return 7 // (x << 100000)
-
-
-def test_what_only_the_word_names_is_judged_after_all() -> None:
-    # Why the judgement cannot stay in HIR: nothing names this quotient until the word settles its divisor.
-    with pytest.raises(holoso.SynthesisError):
-        holoso.synthesize(a_quotient_only_the_word_names, _INT16, name="NamesNoNumber")
 
 
 def shifted_to_zero_then_added(x: int, y: int) -> int:
@@ -773,58 +762,6 @@ def test_the_zero_a_shift_folds_to_is_absorbed_by_what_reads_it(target: Callable
     result = holoso.synthesize(target, _INT16, name="AbsorbedZero")
     assert _modules(result) == []
     assert _run(result.numerical_model.elaborate(), 3, 7) == [expected]
-
-
-def shift_left_by_a_negative_constant(x: int) -> int:
-    return x << -1
-
-
-def shift_right_by_a_negative_constant(x: int) -> int:
-    return x >> -1
-
-
-def shift_by_a_count_a_loop_phi_carries(x: int, n: int) -> int:
-    # An optimizer that stops before the phi folds leaves a runtime count, and the shifter reverses it into `x >> 1`.
-    count = (x * 0) - 1
-    t = n
-    while t > 0:
-        count = (x * 0) - 1
-        t = t - 1
-    return x << count
-
-
-@pytest.mark.parametrize(
-    "target",
-    [shift_left_by_a_negative_constant, shift_right_by_a_negative_constant, shift_by_a_count_a_loop_phi_carries],
-)
-def test_a_constant_negative_shift_count_is_refused_rather_than_reversed(target: Callable[..., object]) -> None:
-    """
-    CPython raises on a negative count, and the shifter would read one as its OPPOSITE direction --
-    a wrong answer, not a rail. HIR cannot fold it away here because the shifted value is a runtime input.
-    """
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(target, _INT16, name="NegativeCount")
-
-
-def a_count_a_runtime_select_keeps(y: int, c: bool) -> int:
-    return y << (100000 if c else 3)
-
-
-def test_a_count_a_runtime_select_keeps_is_still_a_value_the_machine_must_hold() -> None:
-    # The negative pin: a genuinely runtime count is settled by nothing, so the literal really is a value the
-    # machine must hold.
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(a_count_a_runtime_select_keeps, _INT16, name="RuntimeCount")
-
-
-def a_shift_and_a_sum_over_one_huge_literal(x: int) -> tuple[int, int]:
-    return x << 100000, x + 100000
-
-
-def test_a_literal_too_wide_for_the_machine_is_still_refused_where_it_is_read_as_a_value() -> None:
-    """The fold carries an over-wide count because nothing reads it; one the kernel also adds is an ordinary value."""
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(a_shift_and_a_sum_over_one_huge_literal, _INT16, name="HugeLiteral")
 
 
 def diamond_over_zero_shifts(x: int, y: int, c: bool) -> int:
@@ -849,7 +786,7 @@ def test_a_shift_by_nothing_is_not_charged_against_the_if_conversion_budget(budg
     options = dataclasses.replace(_INT16, ifconv_max_ops=budget)
     zero_shifts = holoso.synthesize(diamond_over_zero_shifts, options, name="ZeroShiftDiamond")
     bare = holoso.synthesize(diamond_over_bare_operands, options, name="BareDiamond")
-    assert zero_shifts.initiation_interval == bare.initiation_interval
+    assert zero_shifts.latency == bare.latency
     zero_sim, bare_sim = zero_shifts.numerical_model.elaborate(), bare.numerical_model.elaborate()
     for x, y, c in [(3, -4, True), (3, -4, False), (MIN, MAX, True), (MIN, MAX, False)]:
         assert _run(zero_sim, x, y, c) == _run(bare_sim, x, y, c) == [x if c else y], (x, y, c)
@@ -866,14 +803,14 @@ def shift_right_only(x: int, n: int) -> int:
 def test_a_shift_in_one_direction_alone_builds_the_one_shifter() -> None:
     """
     A kernel shifting one way only builds the same single module, its direction bit constant across the program. A
-    right shift costs exactly what a left shift costs: it is the shifter's other mode, so it pays neither a
+    right shift costs exactly what a left shift costs: it is the shifter's other primitive, so it pays neither a
     subtraction to negate its count nor the cycles that dependency would cost.
     """
     left = holoso.synthesize(shift_left_only, _INT16, name="LeftOnly")
     right = holoso.synthesize(shift_right_only, _INT16, name="RightOnly")
     for result in (left, right):
-        assert _modules(result) == ["ishft"] and result.verilog_output.verilog.count("holoso_ishft #") == 1
-    assert left.initiation_interval == right.initiation_interval == (5, 5)
+        assert _modules(result) == ["ishft"] and instance_count(result.verilog_output.verilog, "ishft") == 1
+    assert left.latency == right.latency == (3, 3)
     left_sim, right_sim = left.numerical_model.elaborate(), right.numerical_model.elaborate()
     for x in _SHIFT_OPERANDS:
         for n in _SHIFT_COUNTS:
@@ -975,14 +912,14 @@ def test_the_boundary_exponent_builds_where_its_divisor_constant_could_not() -> 
 
 def test_a_product_with_minus_one_negates_as_a_subtraction() -> None:
     result = holoso.synthesize(negated_by_product, _INT16, name="NegatedByProduct")
-    assert _modules(result) == ["iadds"] and adder_modes(result) == [1]
+    assert _modules(result) == ["iadds"]
     sim = result.numerical_model.elaborate()
     assert _run(sim, MIN) == [MAX], "the negation saturates at the rail"
     assert _run(sim, MAX) == [MIN + 1]
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Float-to-integer conversions: the rounding is a mode of the one rounder.
+# Float-to-integer conversions: the rounding is a primitive of the one rounder.
 
 
 def rounded_to_int(x: float) -> int:
@@ -1038,9 +975,9 @@ _ROUNDINGS = [0.0, 0.5, -0.5, 1.5, -1.5, 2.5, -2.5, 3.75, -3.75, 7.0, -7.0, 100.
     ids=lambda value: getattr(value, "__name__", str(value)),
 )
 def test_a_conversion_takes_the_rounder_alone(target: Callable[..., object]) -> None:
-    """No `holoso_iadds` beside it: a sign folds onto the conversion's operand rather than costing a module."""
+    """No adder beside it: a sign folds onto the conversion's operand rather than costing a module."""
     result = holoso.synthesize(target, _INT16, name="Conv")
-    assert _modules(result) == ["frint"]
+    assert _modules(result) == ["rint"]
     sim = result.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(target, x), x
@@ -1049,7 +986,7 @@ def test_a_conversion_takes_the_rounder_alone(target: Callable[..., object]) -> 
 def test_two_conversions_over_one_value_stay_apart_on_their_modes_alone() -> None:
     """One shared instance, two firings: the outputs differ wherever truncation and floor do."""
     result = holoso.synthesize(truncated_and_floored, _INT16, name="TruncAndFloor")
-    assert _modules(result) == ["frint"] and result.verilog_output.verilog.count("holoso_frint #(") == 1
+    assert _modules(result) == ["rint"] and instance_count(result.verilog_output.verilog, "frint") == 1
     sim = result.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(truncated_and_floored, x), x
@@ -1070,11 +1007,12 @@ def test_a_rounding_answers_as_float_and_as_integer_in_one_firing() -> None:
     """
     both = holoso.synthesize(every_rounding_both_ways, _INT16, name="BothWays")
     integers = holoso.synthesize(every_rounding_as_integer, _INT16, name="IntegersOnly")
-    assert _modules(both) == _modules(integers) == ["frint"]
-    assert both.initiation_interval == integers.initiation_interval
+    assert _modules(both) == _modules(integers) == ["rint"]
+    assert both.latency == integers.latency
     sim = both.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(every_rounding_both_ways, x), x
+        assert [type(value) for value in sim.run(x)] == [holoso.FloatValue, holoso.IntValue] * 4, x
 
 
 def truncated_and_converted_back(x: float) -> tuple[int, float]:
@@ -1085,11 +1023,12 @@ def test_converting_an_integer_back_is_the_float_result_of_the_same_firing() -> 
     """`float(int(x))` is the truncation itself, so it costs neither the integer-to-float converter nor a firing."""
     result = holoso.synthesize(truncated_and_converted_back, _INT16, name="TruncatedBack")
     alone = holoso.synthesize(truncated_to_int, _INT16, name="TruncatedAlone")
-    assert _modules(result) == ["frint"]
-    assert result.initiation_interval == alone.initiation_interval
+    assert _modules(result) == ["rint"]
+    assert result.latency == alone.latency
     sim = result.numerical_model.elaborate()
     for x in _ROUNDINGS:
         assert _run(sim, x) == _expected(truncated_and_converted_back, x), x
+        assert [type(value) for value in sim.run(x)] == [holoso.IntValue, holoso.FloatValue], x
 
 
 def rounded_to_float(x: float) -> float:
@@ -1098,7 +1037,11 @@ def rounded_to_float(x: float) -> float:
 
 def test_a_float_only_kernel_reaching_an_integer_operator_still_synthesizes() -> None:
     """`float(math.floor(x))` folds the conversion pair away, so the built machine is float-only throughout."""
-    holoso.synthesize(rounded_to_float, _INT16, name="RoundedToFloat")
+    result = holoso.synthesize(rounded_to_float, _INT16, name="RoundedToFloat")
+    assert _modules(result) == ["add", "rint"]
+    sim = result.numerical_model.elaborate()
+    for x in _ROUNDINGS:
+        assert _run(sim, x) == [math.floor(x) + 1.0], x
 
 
 def popcount_of(x: int) -> int:

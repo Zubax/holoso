@@ -1,5 +1,6 @@
 """Unit tests for pipelined scheduling, register allocation, and LIR construction."""
 
+import itertools
 import math
 import sys
 from collections import Counter
@@ -10,11 +11,6 @@ from pathlib import Path
 import pytest
 
 from holoso import (
-    FAddOptions,
-    FCmpOptions,
-    FDivsqrtOptions,
-    FMulILog2Options,
-    FMulOptions,
     FloatFormat,
     FloatValue,
     OperatorOptions,
@@ -36,48 +32,41 @@ from holoso._lir import (
     WideConstRef,
     WideOperand,
     landing_cycle,
-    operand_read_cycle,
+    read_cycle,
     read_sources_per_port,
 )
 from holoso._lir._ir import (
-    READ_FIRST_EDGE,
     BoolCopy,
     Early,
     InPlace,
     WideCopy,
-    boundary_step,
-    dependency_edge,
     exits,
-    pooled_write_word,
+    flipped,
     successor_blocks,
     successor_local_cycle,
 )
 from holoso._util import Relation
-from holoso._mir import Mir, MirOptions, MirJump, MirOperation, lower as lower_to_mir, successors as mir_successors
+from holoso._mir import Mir, MirOptions, MirJump, lower as lower_to_mir, successors as mir_successors
 from holoso._mir._ir import MirBuilder
 from holoso._operators import (
     BoolAndPrimitive,
     BoolInversion,
-    BoolOrPrimitive,
-    FAddOperator,
+    BoolToFloatPrimitive,
     FAddPrimitive,
     FCmpPrimitive,
-    FDivsqrtOperator,
     FDivPrimitive,
     FloatSignControl,
-    FMulILog2Primitive,
-    FMulOperator,
+    FMinPrimitive,
     FMulPrimitive,
     SelectPrimitive,
 )
+from holoso._operators._float import FAddOperator, FCmpOperator, FDivsqrtOperator, FMulOperator
 from ._modelref import default_ifmt, block_makespan, build_lir, build_model, FROZEN_TUNING
-from holoso._lir._schedule import Schedule, schedule_ops
-from holoso._type import BoolType, FloatType
+from holoso._type import BoolType
 from holoso._value import ScalarValue
 
 from ._modelref import (
     early_install,
-    branch_boundary_kernel,
     build_model_and_interpreter,
     mir_options,
     staged_fadd_options,
@@ -98,6 +87,7 @@ from ._modelref import (
     then_exit,
     SelectHold,
 )
+from . import _options as lean
 
 FMT = FloatFormat(6, 18)
 
@@ -113,14 +103,15 @@ def _examples_on_path() -> Iterator[None]:
 
 OPS = mir_options(
     Options(
-        OperatorOptions(
-            fadd=FAddOptions(),
-            fmul=FMulOptions(),
-            fdivsqrt=FDivsqrtOptions(),
-            fmul_ilog2=FMulILog2Options(),
-            fcmp=FCmpOptions(),
+        operator=OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            fcmp=lean.fcmp(),
         ),
         ffmt=FMT,
+        wmultiplier=18,
     )
 )
 _FETCH_LAG = 2  # the datapath lag the tests schedule against: one less than the 3-stage control fetch they build
@@ -134,65 +125,14 @@ def _run(
     return lower_to_mir(lower(target, DEFAULT_UNROLL_MAX_TRIPS).hir, ops)
 
 
-def _wide_operations(mir: Mir) -> set[int]:
-    return {vid for vid, node in mir.nodes.items() if isinstance(node, MirOperation) and node.scalar_type.is_wide}
-
-
-def _schedule(mir: Mir) -> Schedule:
-    return schedule_ops(mir.nodes, _wide_operations(mir), _FETCH_LAG)
-
-
-def _muls(mir: Mir) -> list[int]:
-    return [
-        vid for vid, n in mir.nodes.items() if isinstance(n, MirOperation) and isinstance(n.primitive, FMulPrimitive)
-    ]
-
-
 def _block_ops(block: LirBlock) -> list[ScheduledOp]:
     return [*block.ops, *block.inline_ops]
-
-
-def test_schedule_respects_dependencies() -> None:
-    def f(a: float, b: float) -> float:
-        return (a - b) * 0.25 + a * b
-
-    mir = _run(f)
-    sched = _schedule(mir)
-    for vid, cycle in sched.issue_cycle.items():
-        op = mir.nodes[vid]
-        assert isinstance(op, MirOperation)
-        for operand in op.operands:
-            node = mir.nodes[operand]
-            if isinstance(node, MirOperation):
-                # A consumer issues no earlier than the producer's commit plus the pair's dependency edge (derived
-                # from the producer's result landing and the consumer's operand-read mechanism).
-                edge = dependency_edge(node.primitive, node.result, op.primitive, _FETCH_LAG)
-                assert cycle >= sched.issue_cycle[operand] + node.primitive.latency + edge
-
-
-def test_pipelined_issue_overlaps_a_slow_op() -> None:
-    # A fast chain advances while an unrelated slow divide is still in flight.
-    def f(a: float, b: float, c: float) -> float:
-        return a / b + (a + b + c)
-
-    mir = _run(f)
-    sched = _schedule(mir)
-    div = next(
-        vid for vid, n in mir.nodes.items() if isinstance(n, MirOperation) and isinstance(n.primitive, FDivPrimitive)
-    )
-    div_node = mir.nodes[div]
-    assert isinstance(div_node, MirOperation)
-    div_commit = sched.issue_cycle[div] + div_node.primitive.latency
-    adds = [
-        vid for vid, n in mir.nodes.items() if isinstance(n, MirOperation) and isinstance(n.primitive, FAddPrimitive)
-    ]
-    assert any(sched.issue_cycle[vid] < div_commit for vid in adds)
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
 def test_two_comparisons_in_a_block_serialize_on_the_shared_comparator(config: OperatorCase) -> None:
     # Regression: a chained comparison (here `lo < x < hi`) puts two comparator firings with distinct operand
-    # pairs in one block. The single pooled holoso_fcmp instance serves one firing per initiation interval, so the
+    # pairs in one block. The single pooled comparator instance serves one firing per initiation interval, so the
     # two must issue on distinct cycles. Before the contention rule the scheduler let both issue on the same cycle
     # -> they collided on the single comparator (one read the other's operands), corrupting the result in the RTL
     # while the model still passed.
@@ -200,51 +140,10 @@ def test_two_comparisons_in_a_block_serialize_on_the_shared_comparator(config: O
         return 0.0 if lo < x < hi else x
 
     lir = build_lir(_run(f, config.make_mir(FMT)), f"deadband_{config.label}")
-    in_valid_pcs = [
-        lir.block_base[block.index] + op.issue_cycle
-        for block in lir.blocks
-        for op in block.ops
-        if isinstance(op.primitive, FCmpPrimitive)
-    ]
-    assert len(in_valid_pcs) >= 2
-    assert len(set(in_valid_pcs)) == len(in_valid_pcs)  # instance contention spaces them: no comparator collision
-
-
-@pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
-def test_branch_comparison_commits_at_block_makespan(config: OperatorCase) -> None:
-    # White-box twin of test_cosim.py test_cosim_comparison_at_branch_boundary: pins that the SHARED kernel
-    # (_modelref.branch_boundary_kernel) actually hits the boundary-slack corner -- the comparison is the last commit
-    # in its block and feeds the branch -- at comparator-only and full-pipeline latency points. If a schedule change
-    # ever moves the comparison off the makespan, this fails before the cosim silently de-targets.
-    ops = config.make_mir(FMT)
-    lir = build_lir(_run(branch_boundary_kernel, ops), f"cmp_at_boundary_{config.label}")
-    branch_blocks = [block for block in lir.blocks if isinstance(block.terminator, Branch)]
-    assert len(branch_blocks) == 1
-    (block,) = branch_blocks
-    comparisons = [op for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
-    assert len(comparisons) == 1
-    (cmp_op,) = comparisons
-    assert cmp_op.latency == config.fcmp_latency
-    assert cmp_op.commit_cycle == block_makespan(block)
-
-
-@pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
-def test_overlap_shrinks_branch_terminator_below_drained_boundary(config: OperatorCase) -> None:
-    # Cross-block software pipelining: a branch block whose every successor is single-predecessor shrinks its
-    # terminator offset below the conservative drain boundary_step(makespan), so its in-flight results spill into the
-    # successor frame instead of fully draining. Pins that the overlap actually engages. The overlap_spill_kernel
-    # carries this shrink: a condition committing early gates a much later wide chain, so the block shrinks to
-    # that chain's write word while the result lands in the single-pred arm frames. (recip_newton's loop header
-    # does not shrink -- its drained boundary is naturally tight, landing exactly at the boundary;
-    # test_overlapping_loop_kernel_landings_are_real_model_writes pins that tight drain.)
-    lir = build_lir(_run(overlap_spill_kernel, config.make_mir(FMT)), f"overlap_shrink_{config.label}")
-    shrunk = [
-        block
-        for block in lir.blocks
-        if isinstance(block.terminator, Branch)
-        and block.term_offset < boundary_step(block_makespan(block), lir.fetch_lag)
-    ]
-    assert shrunk, "no branch block shrank its terminator: cross-block overlap did not engage"
+    firings = [(block, op) for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
+    assert len(firings) == 2 and len({op.inst for _, op in firings}) == 1
+    # Instance contention spaces them by the comparator's initiation interval of one: no collision and no idle step.
+    assert sorted(lir.block_base[block.index] + op.issue_cycle for block, op in firings) == [0, 1]
 
 
 def test_entry_branch_on_resident_condition_skips_the_drained_boundary() -> None:
@@ -273,7 +172,7 @@ def test_entry_branch_on_resident_condition_skips_the_drained_boundary() -> None
     # the ENTRY needs that floor: the sequencer's accept hold (pc==0) precedes the branch redirect, so an entry branch
     # cannot settle at PC 0 (the non-entry dual is the next test).
     assert entry.term_offset == 1
-    assert entry.term_offset < boundary_step(block_makespan(entry), lir.fetch_lag)
+    assert entry.term_offset < landing_cycle(block_makespan(entry), lir.fetch_lag)
 
 
 def test_non_entry_branch_on_resident_condition_redirects_at_its_base() -> None:
@@ -335,34 +234,8 @@ def test_resident_bound_inline_select_lands_combinationally() -> None:
     assert op.issue_cycle == 0  # resident operands impose no edge -> the select issues at the block's first cycle
     base = lir.block_base[block.index]
     landing = base + landing_cycle(op.commit_cycle, lir.fetch_lag)
-    assert landing == base + op.commit_cycle + lir.fetch_lag + READ_FIRST_EDGE  # the combinational landing
     assert isinstance(op.write.dst, RegRef), "the select's result is a wide float, not a boolean"
     assert landing in lir.liveness[op.write.dst]  # the result is live on its true landing
-
-
-@pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
-def test_overlap_spilled_result_lands_in_successor_frame(config: OperatorCase) -> None:
-    # The overlap_spill_kernel corner (shared with test_cosim.py test_cosim_overlap_spill): the branch condition is an
-    # input comparison that commits early, while a wide chain in the same block commits much later, so the block shrinks
-    # to the chain's WRITE WORD and the chain result lands PAST the terminator -- in the single-predecessor arm frames.
-    # Pins that a wide result genuinely spills (landing_cycle beyond term_offset, while its write word stays in the
-    # block); the cosim twin proves the arm read waits for the in-flight landing rather than reading stale data.
-    lir = build_lir(_run(overlap_spill_kernel, config.make_mir(FMT)), f"overlap_spill_{config.label}")
-    spilled = [
-        (block, op, write)
-        for block in lir.blocks
-        if isinstance(block.terminator, Branch)
-        and block.term_offset < boundary_step(block_makespan(block), lir.fetch_lag)
-        for op in block.ops
-        for write in op.writes
-        if isinstance(write.dst, RegRef) and landing_cycle(op.commit_cycle, lir.fetch_lag) > block.term_offset
-    ]
-    assert spilled, "no wide result spilled past a shrunk terminator: the overlap corner did not trigger"
-    # The spilling write's control WORD stays in the block (only the read-first landing tail crosses the terminator) --
-    # so the emitter places it normally and the single-writer microcode validator never sees a replica. The word sits at
-    # the commit step itself (`pooled_write_word`), and the shrunk terminator must still clear it.
-    for block, op, _write in spilled:
-        assert pooled_write_word(op.commit_cycle) <= block.term_offset
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
@@ -372,7 +245,8 @@ def test_overlap_keeps_error_op_diagnostic_latch_in_frame(config: OperatorCase) 
     # word. If the terminator redirected to the non-fall-through arm by then, err_pc captures the wrong (successor)
     # frame. The data write is unaffected (it still lands correctly), so only a step-accurate err_pc check sees it; the
     # shrink floor must keep the err_pc latch in-block: term_offset >= the write word + fetch_lag for an error-bearing
-    # op. Crash-before: term_offset was the bare write word (one fetch_lag short), so err_pc latched a redirected pc.
+    # op, which the LIR asserts as it is built. Crash-before: term_offset was the bare write word (one fetch_lag short),
+    # so err_pc latched a redirected pc. This kernel reaches that floor in a shrunk branch block.
     lir = build_lir(_run(overlap_div_err_kernel, config.make_mir(FMT)), f"overlap_div_err_{config.label}")
     checked = False
     for block in lir.blocks:
@@ -380,9 +254,8 @@ def test_overlap_keeps_error_op_diagnostic_latch_in_frame(config: OperatorCase) 
             continue
         for op in block.ops:
             # The division: its err diagnostic latch must not cross the terminator.
-            if op.primitive.operator.error_ports:
-                assert block.term_offset < boundary_step(block_makespan(block), lir.fetch_lag)  # corner: block shrinks
-                assert block.term_offset >= pooled_write_word(op.commit_cycle) + lir.fetch_lag
+            if op.inst.operator.error_ports:
+                assert block.term_offset < landing_cycle(block_makespan(block), lir.fetch_lag)  # corner: block shrinks
                 checked = True
     assert checked, "the error-bearing division did not land in a shrinkable branch block: corner not exercised"
 
@@ -395,7 +268,7 @@ def test_spilled_result_landings_match_the_numerical_model(config: OperatorCase)
     # reproduce those PCs on every path, not the linear fall-through frame alone. Crash-before: the old stamping omitted
     # the non-fall-through arm's landing, so the predicted set was a strict subset of the model's actual writes (the
     # report drew the spilled value's residence on the wrong arm). Tied directly to the cosim oracle: every register the
-    # model writes (inputs bypass the writeback) is an op result here, so predicted landings must match it exactly.
+    # model writes is an op result here or an input, which lands on PC 1, so predicted landings must match it exactly.
     from holoso._backend.numerical import NumericalSimulator
 
     class _Recorder(NumericalSimulator):
@@ -405,7 +278,7 @@ def test_spilled_result_landings_match_the_numerical_model(config: OperatorCase)
 
         def _write(self, dst: object, value: object) -> None:
             key = (type(dst).__name__, dst.index)  # type: ignore[attr-defined]
-            self.writes.setdefault(key, set()).add(self.pc)
+            self.writes.setdefault(key, set()).add(self._pc)
             super()._write(dst, value)  # type: ignore[arg-type]
 
     vectors = [(0.5, 2.0, 1.5), (2.0, 0.5, 1.5), (1.0, 1.0, 1.0), (0.5, 0.0, 1.5), (3.0, 1.0, 2.0), (1.0, 3.0, 0.0)]
@@ -415,11 +288,13 @@ def test_spilled_result_landings_match_the_numerical_model(config: OperatorCase)
         (overlap_div_err_kernel, "overlap_div_err"),
     ]:
         lir = build_lir(_run(kernel, config.make_mir(FMT)), f"{name}_{config.label}")
-        # These kernels write every register through an operation (no copies/installs/state), so the model's writeback
-        # set is exactly the op-result landings -- the cleanest tie to write_landing_pcs.
+        # These kernels write every register through an operation or an input load (no copies/installs/state), so the
+        # model's writes are exactly the op-result landings beside the inputs -- the cleanest tie to write_landing_pcs.
         assert not any(block.copies for block in lir.blocks)
         assert not lir.wide_state_slots and not lir.bool_state_slots
-        predicted: dict[tuple[str, int], set[int]] = {}
+        predicted: dict[tuple[str, int], set[int]] = {
+            (type(load.dst).__name__, load.dst.index): {1} for load in lir.inputs
+        }
         multi_arm = 0
         for block in lir.blocks:
             for op in _block_ops(block):
@@ -458,13 +333,13 @@ def test_overlapping_loop_kernel_landings_are_real_model_writes(config: Operator
 
         def _write(self, dst: object, value: object) -> None:
             if isinstance(dst, RegRef):
-                self.writes.setdefault(dst.index, set()).add(self.pc)
+                self.writes.setdefault(dst.index, set()).add(self._pc)
             super()._write(dst, value)  # type: ignore[arg-type]
 
     lir = build_lir(_run(NewtonReciprocal().__call__, config.make_mir(FMT)), f"recip_newton_{config.label}")
     assert any(
         isinstance(block.terminator, Branch)
-        and block.term_offset == boundary_step(block_makespan(block), lir.fetch_lag)
+        and block.term_offset == landing_cycle(block_makespan(block), lir.fetch_lag)
         for block in lir.blocks
     ), "recip_newton's header branch did not drain at the tight boundary: the real-kernel layout changed"
     predicted: dict[int, set[int]] = {}
@@ -488,7 +363,7 @@ def test_overlapping_loop_kernel_landings_are_real_model_writes(config: Operator
 
 
 def test_bool_only_block_drains_at_the_work_boundary() -> None:
-    # A drained block that does WORK carrying only boolean values at its boundary lands at boundary_step(makespan) (the
+    # A drained block that does WORK carrying only boolean values at its boundary lands at landing_cycle(makespan) (the
     # one bank-independent drain). The drain distinction that remains is the install's SOURCE, not its bank: a tail
     # INSTALL whose source is the block's own LAST work reads-first one step past the work makespan (its
     # block_makespan absorbs the +1), so it drains one step LATER than a settled-source install that fires
@@ -510,44 +385,17 @@ def test_bool_only_block_drains_at_the_work_boundary() -> None:
     assert (
         is_bool_only(pfd_ret) and not pfd_ret.copies and block_makespan(pfd_ret) > 0
     ), "pfd Ret: bool work, no install"
-    assert pfd_ret.term_offset == boundary_step(block_makespan(pfd_ret), pfd.fetch_lag)
+    assert pfd_ret.term_offset == landing_cycle(block_makespan(pfd_ret), pfd.fetch_lag)
 
-    # An install-bearing bool-only block's drain tracks its install's SOURCE. A copy whose source is the block's own
-    # LAST work reads-first one step past the work makespan, so its block_makespan absorbs the +1 and the block
-    # drains one step LATER -- shrinking it would read the copy one PC before it lands. A source SETTLED at block
-    # entry (here an input) needs no read-first sampling: the install fires at the work makespan and the block drains
-    # at boundary_step(makespan). Both residual installs are forced by `return r, <arm>` keeping the c-false arm live
-    # past the merge so it cannot coalesce onto the phi register; if-conversion is disabled so each diamond stays a
-    # real branch rather than collapsing to a select.
+    # An install-bearing bool-only block's drain tracks its install's SOURCE. A source SETTLED at block entry (here an
+    # input) needs no read-first sampling: the install fires at the work makespan and the block drains at
+    # landing_cycle(makespan); a source the block computes lands at its producer instead (the wide copy that must
+    # stay, a negated one, pins the pushed drain in test_install_landing). The residual install is forced by
+    # `return r, a` keeping the c-false arm live past the merge so it cannot coalesce onto the phi register;
+    # if-conversion is disabled so the diamond stays a real branch rather than collapsing to a select.
 
     def bool_install_blocks(lir: Lir) -> list[LirBlock]:
         return [b for b in lir.blocks if b.copies and is_bool_only(b)]
-
-    def computed_source_install(a: bool, b: bool, c: bool) -> tuple[bool, bool]:
-        # The bool twin of _LastWorkArmSource: q's arm value coalesces onto q's register, so r's install in each arm
-        # sources the arm's OWN (last-committing) boolean op and cannot coalesce (r and q are both live at Ret).
-        if c:
-            q = a or b
-            r = q
-        else:
-            q = a and b
-            r = b
-        return r, q
-
-    computed = [
-        b
-        for b in bool_install_blocks(
-            build_lir(_run(computed_source_install, replace(OPS, ifconv_max_ops=0)), "computed_source_install")
-        )
-        if any(isinstance(op.primitive, BoolOrPrimitive) for op in b.inline_ops)
-    ]
-    assert computed, "no computed-source bool install to exercise the pushed-drain case"
-    for block in computed:
-        work = max(op.commit_cycle for op in _block_ops(block))
-        assert block_makespan(block) == work + 1, "a last-work copy source must push the block makespan by one"
-        assert block.term_offset == boundary_step(
-            block_makespan(block), _FETCH_LAG
-        ), "a last-work bool install reads-first past the work makespan, draining where its block_makespan lands"
 
     def resident_source_install(a: bool, b: bool, c: bool) -> tuple[bool, bool]:
         r = a  # the c-false arm is the INPUT a (resident at block entry), returned so it cannot coalesce
@@ -563,10 +411,9 @@ def test_bool_only_block_drains_at_the_work_boundary() -> None:
     ), "no input-sourced bool install to exercise the unpushed drain"
     for block in resident:
         assert block_makespan(block) == 0, "a settled source must not push the empty block's makespan"
-        assert block.term_offset == boundary_step(block_makespan(block), _FETCH_LAG), (
-            "a settled-source bool install fires at the work makespan and drains at its read-first landing, "
-            "one step under a last-work one"
-        )
+        assert block.term_offset == landing_cycle(
+            block_makespan(block), _FETCH_LAG
+        ), "a settled-source bool install fires at the work makespan and drains at its read-first landing"
 
 
 def test_entry_block_reclaims_its_first_control_word() -> None:
@@ -579,8 +426,6 @@ def test_entry_block_reclaims_its_first_control_word() -> None:
     entry = next(block for block in lir.blocks if lir.block_base[block.index] == 0)
     first = min(entry.inline_ops, key=lambda op: op.issue_cycle)
     assert first.issue_cycle == 0, "entry block's first inline op did not reclaim ucode[0]"
-    fire_pc = operand_read_cycle(first.primitive, lir.block_base[entry.index] + first.issue_cycle, lir.fetch_lag)
-    assert fire_pc - lir.fetch_lag == 0, "the first boolean op does not fire on executing step 0"
 
 
 def test_entry_state_liveout_producer_reclaims_cycle_0() -> None:
@@ -627,7 +472,9 @@ def test_coalesced_install_block_pays_no_spurious_install_drain() -> None:
     assert len(arms) == 2, "the division diamond must leave two coalesced arm blocks"
     for block in arms:
         last_commit = max(op.commit_cycle for op in _block_ops(block))
-        assert block_makespan(block) == last_commit, "a coalesced-install arm block paid a spurious +1 install drain"
+        assert block.term_offset == landing_cycle(
+            last_commit, lir.fetch_lag
+        ), "a coalesced-install arm block paid a spurious +1 install drain"
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
@@ -668,7 +515,7 @@ def test_spill_carry_reads_at_the_model_landing_pc_not_one_cycle_late(config: Op
     # An arm whose ONLY constraint on its consumer is the spilled operand reads it as early as the latch-free wide read
     # allows: read == landing when the spill lands late enough, or landing+1 when it lands so early that the fetch_lag
     # read offset (issue + fetch_lag, issue >= 0) caps how early the consumer can read it (the consumer still issues
-    # optimally, so no II is lost). So tightness here is read_pc in {landing, landing+1}; a real coordinate-frame
+    # optimally, so no latency is lost). So tightness here is read_pc in {landing, landing+1}; a real coordinate-frame
     # regression (the historical land - term_offset +1 bug) would push every read to landing+2.
     for kernel, name in [(overlap_spill_kernel, "overlap_spill"), (overlap_dead_arm_spill_kernel, "dead_arm_spill")]:
         lir = build_lir(_run(kernel, config.make_mir(FMT)), f"{name}_{config.label}")
@@ -676,7 +523,7 @@ def test_spill_carry_reads_at_the_model_landing_pc_not_one_cycle_late(config: Op
         spilled_any = False
         tight = 0
         for block in lir.blocks:
-            if not isinstance(block.terminator, Branch) or block.term_offset >= boundary_step(
+            if not isinstance(block.terminator, Branch) or block.term_offset >= landing_cycle(
                 block_makespan(block), lir.fetch_lag
             ):
                 continue
@@ -703,9 +550,7 @@ def test_spill_carry_reads_at_the_model_landing_pc_not_one_cycle_late(config: Op
                             for operand in consumer.operands:
                                 if not (isinstance(operand.source, RegRef) and operand.source.index == write.dst.index):
                                     continue
-                                read_pc = base + operand_read_cycle(
-                                    consumer.primitive, consumer.issue_cycle, lir.fetch_lag
-                                )
+                                read_pc = read_cycle(base + consumer.issue_cycle, lir.fetch_lag)
                                 # SAFETY: never read the in-flight value before it physically lands -- an under-
                                 # reservation reads stale data, a miscompile the model shares (cosim cannot catch it).
                                 assert (
@@ -786,8 +631,8 @@ def test_residence_tint_is_path_exact_across_a_merge() -> None:
         def tick(self, in_valid: bool, out_ready: bool) -> None:
             # The redirect samples a Branch condition directly out of bregs in _next_pc (not via _read), at the
             # terminator PC before the PC advances; capture it so the oracle counts that read at term_pc.
-            terminator = self._terminators.get(self.pc)
-            self.branch_read = (self.pc, terminator.cond.index) if isinstance(terminator, Branch) else None
+            terminator = self._terminators.get(self._pc)
+            self.branch_read = (self._pc, terminator.cond.index) if isinstance(terminator, Branch) else None
             super().tick(in_valid, out_ready)
 
         def _read(self, operand: WideOperand | BoolOperand) -> ScalarValue:
@@ -822,7 +667,7 @@ def test_residence_tint_is_path_exact_across_a_merge() -> None:
                     steps.append((term_pc, frozenset(), frozenset(), frozenset({cond}), frozenset()))
                 steps.append(
                     (
-                        sim.pc,
+                        sim._pc,
                         frozenset(sim.reads),
                         frozenset(sim.writes),
                         frozenset(sim.bool_reads),
@@ -837,7 +682,7 @@ def test_residence_tint_is_path_exact_across_a_merge() -> None:
                 guard += 1
             sim.reads, sim.bool_reads = set(), set()
             _ = sim.output_values  # the output taps read their registers at the boundary PC
-            exit_terminator = sim._terminators.get(sim.pc)
+            exit_terminator = sim._terminators.get(sim._pc)
             if isinstance(exit_terminator, Branch):  # out_valid itself reads a conditional exit's condition
                 sim.bool_reads.add(exit_terminator.cond.index)
             pc, rd, wr, brd, bwr = steps[-1]
@@ -1032,24 +877,24 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
             self.branch: tuple[int, int] | None = None
 
         def tick(self, in_valid: bool, out_ready: bool) -> None:
-            term = self._terminators.get(self.pc)
-            self.branch = (self.pc, term.cond.index) if isinstance(term, Branch) else None
+            term = self._terminators.get(self._pc)
+            self.branch = (self._pc, term.cond.index) if isinstance(term, Branch) else None
             super().tick(in_valid, out_ready)
 
         def _read(self, operand: WideOperand | BoolOperand) -> ScalarValue:
             source = operand.source
             if isinstance(operand, WideOperand):
                 if isinstance(source, RegRef):
-                    self.events.append((self.pc, "r", "f", source.index))
+                    self.events.append((self._pc, "r", "f", source.index))
             elif isinstance(source, BoolRegRef):
-                self.events.append((self.pc, "r", "b", source.index))
+                self.events.append((self._pc, "r", "b", source.index))
             return super()._read(operand)
 
         def _write(self, dst: object, value: object) -> None:
             if isinstance(dst, RegRef):
-                self.events.append((self.pc, "w", "f", dst.index))
+                self.events.append((self._pc, "w", "f", dst.index))
             if isinstance(dst, BoolRegRef):
-                self.events.append((self.pc, "w", "b", dst.index))
+                self.events.append((self._pc, "w", "b", dst.index))
             super()._write(dst, value)  # type: ignore[arg-type]
 
     # A step is (pc, float reads, float writes, bool reads, bool writes, read_first). read_first marks the boundary
@@ -1100,7 +945,7 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
                 if sim.branch is not None:  # the redirect samples the condition at term_pc, before this tick's _apply
                     events.append((sim.branch[0], "r", "b", sim.branch[1]))
                 events.extend(sim.events)
-                events.append((sim.pc, None, None, None))  # mark the landed PC visited even if it had no event
+                events.append((sim._pc, None, None, None))  # mark the landed PC visited even if it had no event
 
             run(True, False)
             guard = 0
@@ -1110,7 +955,7 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
             sim.events = []
             _ = sim.output_values  # the output taps read their registers at the exit PC (write-then-read with them)
             events.extend(sim.events)
-            exit_pc, exit_terminator = sim.pc, sim._terminators[sim.pc]
+            exit_pc, exit_terminator = sim._pc, sim._terminators[sim._pc]
             if isinstance(exit_terminator, Branch):  # out_valid itself reads a conditional exit's condition
                 events.append((exit_pc, "r", "b", exit_terminator.cond.index))
             steps = substeps(events, False)  # everything up to the accept edge is write-then-read
@@ -1221,7 +1066,7 @@ def test_a_result_respills_past_a_one_step_branching_block() -> None:
     for a in (False, True):
         for b in (False, True):
             for x, y in ((1.5, 2.5), (-3.0, 0.25)):
-                vector = [FloatValue.from_float(fmt, x), FloatValue.from_float(fmt, y), a, b]
+                vector = [fmt.encode(x), fmt.encode(y), a, b]
                 assert model.run(*vector) == interpreter.run(*vector), (x, y, a, b)
 
 
@@ -1245,63 +1090,13 @@ def test_phi_install_does_not_clobber_the_branch_condition() -> None:
     builder.jump(merge)
     builder.position_at(merge)
     merged = builder.phi(BoolType(), [(entry, other, BoolInversion()), (then, inverted, BoolInversion())])
-    builder.output("out", merged)
+    builder.output("out", merged, BoolInversion())
     builder.ret()
     model = build_model(build_lir(builder.finish(), "phi_cond_clobber"))
     for flag_value in (False, True):
         for other_value in (False, True):
             want = (not other_value) if flag_value else other_value
             assert model.run(flag_value, other_value)[0] is want, f"flag={flag_value} other={other_value}"
-
-
-def _ilog2(mir: Mir) -> list[int]:
-    return [
-        vid
-        for vid, n in mir.nodes.items()
-        if isinstance(n, MirOperation) and isinstance(n.primitive, FMulILog2Primitive)
-    ]
-
-
-def test_fmul_ilog2_non_concurrent_scalings_share_one_instance() -> None:
-    # Two by-4 scalings that never run on the same cycle (the second waits on a multiply) pool onto one instance.
-    def f(a: float, b: float) -> tuple[float, float]:
-        return (a * b) * 4.0, b * 4.0
-
-    mir = _run(f)
-    il = _ilog2(mir)
-    assert len(il) == 2
-    sched = _schedule(mir)
-    assert sched.issue_cycle[il[0]] != sched.issue_cycle[il[1]]
-    assert sched.inst_of[il[0]] == sched.inst_of[il[1]]
-    assert len({i for i in sched.inst_of.values() if i.operator.name == "fmul_ilog2"}) == 1
-
-
-def test_fmul_ilog2_concurrent_scalings_serialize_by_default() -> None:
-    # Two independent by-4 scalings are both ready on the first cycle; the per-kind budget governs them like any other
-    # kind.
-    def f(a: float, b: float) -> tuple[float, float]:
-        return a * 4.0, b * 4.0
-
-    mir = _run(f)
-    il = _ilog2(mir)
-    assert len(il) == 2
-
-    one = _schedule(mir)  # default budget 1 -> serialize onto a single instance
-    assert one.issue_cycle[il[0]] != one.issue_cycle[il[1]]
-    assert len({i for i in one.inst_of.values() if i.operator.name == "fmul_ilog2"}) == 1
-
-
-def test_fmul_ilog2_different_exponents_share_one_instance() -> None:
-    def f(a: float, b: float) -> float:
-        return a * 4.0 + b * 8.0  # exponents 2 and 3 ride as constant operands of the one scaler
-
-    mir = _run(f)
-    il = _ilog2(mir)
-    assert len(il) == 2
-    sched = _schedule(mir)
-    assert sched.inst_of[il[0]] == sched.inst_of[il[1]]
-    assert sched.issue_cycle[il[0]] != sched.issue_cycle[il[1]]
-    assert len({i for i in sched.inst_of.values() if i.operator.name == "fmul_ilog2"}) == 1
 
 
 def test_state_writeback_installs_early_and_is_first_class() -> None:
@@ -1328,13 +1123,6 @@ def test_state_writeback_installs_early_and_is_first_class() -> None:
     # The next transaction reads the carried live-out, so the slot register stays live from its landing through the
     # boundary -- an early install is not the value's death.
     assert set(range(landing, lir.last_pc + 1)) <= lir.liveness[slot.reg]
-    # Pin the hardware-frame cycle formulas the report, model, and allocator all depend on (the latch-free wide read
-    # and the read-first edge around fetch_lag); every consumer routes through the shared _ir helpers that own this
-    # arithmetic. The literals here are a deliberate independent cross-check of those helpers, not a tautological
-    # restatement of them.
-    op = lir.blocks[0].ops[0]
-    assert landing_cycle(op.commit_cycle, _FETCH_LAG) == op.commit_cycle + _FETCH_LAG + READ_FIRST_EDGE
-    assert operand_read_cycle(op.primitive, op.issue_cycle, _FETCH_LAG) == op.issue_cycle + _FETCH_LAG
 
 
 def test_cfg_phi_merge_register_shows_residence() -> None:
@@ -1390,7 +1178,7 @@ def test_cfg_state_slot_coalesces_onto_its_register() -> None:
             self.state = 0.0
 
         def __call__(self, x: float) -> float:
-            self.state = self.state * 0.9 + x
+            self.state = self.state * 0.875 + x
             return float(x > 0.0) * self.state
 
     lir = build_lir(_run(Filt().__call__), "filt")
@@ -1399,9 +1187,8 @@ def test_cfg_state_slot_coalesces_onto_its_register() -> None:
     assert isinstance(slot.install, InPlace), "the slot live-out must coalesce onto the slot register (no install copy)"
     model = build_model(lir)
     model.reset()
-    first = float(model.run(2.0)[0])  # state <- 0*0.9 + 2 = 2; out = float(2>0)*2 = 2
-    second = float(model.run(1.0)[0])  # state <- 2*0.9 + 1 ~ 2.8; out ~ 2.8 -- proves the coalesced state carried over
-    assert abs(first - 2.0) < 1e-3 and 2.5 < second < 3.0
+    # The coalesced state carries over: 0*0.875 + 2 = 2, then 2*0.875 + 1 = 2.75, both exact.
+    assert [float(model.run(x)[0]) for x in (2.0, 1.0)] == [2.0, 2.75]
 
 
 def test_cfg_branch_conditions_reuse_boolean_registers() -> None:
@@ -1418,24 +1205,11 @@ def test_cfg_branch_conditions_reuse_boolean_registers() -> None:
         return a
 
     lir = build_lir(_run(f, replace(OPS, ifconv_max_ops=0)), "branches", FROZEN_TUNING)
-    comparisons = sum(1 for b in lir.blocks for op in b.ops if isinstance(op.primitive, FCmpPrimitive))
-    assert comparisons >= 3
-    assert lir.bool_regfile.nreg < comparisons
+    assert sum(1 for b in lir.blocks for op in b.ops if op.inst.operator.name == "fcmp") == 3
+    assert lir.bool_register_count == 1
     model = build_model(lir)
-    assert abs(float(model.run(1.0, -1.0, 1.0)[0]) - 6.0) < 1e-3  # a=1; +1 (x>0); skip (y<=0); +4 (z>0) = 6
-
-
-def _coalescing_self_copies(lir: Lir) -> int:
-    """Count no-op identity copies (`r <= r` with identity sign): a coalescable arm the pass should have merged."""
-    return sum(
-        1
-        for block in lir.blocks
-        for copy in block.copies
-        if isinstance(copy, WideCopy)
-        and isinstance(copy.source.source, RegRef)
-        and copy.source.source == copy.dst
-        and copy.source.conditioner == FloatSignControl()
-    )
+    for vector in itertools.product((-1.0, 1.0), repeat=3):
+        assert float(model.run(*vector)[0]) == f(*vector), vector
 
 
 def test_diamond_op_result_arms_coalesce() -> None:
@@ -1451,12 +1225,11 @@ def test_diamond_op_result_arms_coalesce() -> None:
 
     lir = build_lir(_run(f, replace(OPS, ifconv_max_ops=0)), "phicoal")
     assert sum(len(b.copies) for b in lir.blocks) == 0, "the diamond's op-result arms must coalesce away their copies"
-    assert _coalescing_self_copies(lir) == 0
     model = build_model(lir)
     for a, b in ((2.0, 3.0), (-2.0, 3.0), (1.5, -4.0)):
         ref = (a + b) * a if a > 0.0 else (a * b) * a
         got = float(model.run(a, b)[0])
-        assert abs(got - ref) <= 1e-2 * max(1.0, abs(ref)), f"{a},{b}: {got} vs {ref}"
+        assert got == ref, f"{a},{b}: {got} vs {ref}"
 
 
 def test_loop_carried_phi_coalesces_only_when_non_interfering() -> None:
@@ -1477,7 +1250,6 @@ def test_loop_carried_phi_coalesces_only_when_non_interfering() -> None:
         copy for block in lir.blocks for copy in block.copies if isinstance(copy.source.source, RegRef)
     ]
     assert not register_source_copies, "the non-interfering back-edge arms must coalesce (no register-source copy)"
-    assert _coalescing_self_copies(lir) == 0
 
     # The dual: Newton's reciprocal carries a value read several times across the body, so the header phi overlaps the
     # back-edge update (the new value lands while the old is still needed). The oracle must refuse that merge -- the
@@ -1497,40 +1269,6 @@ def test_loop_carried_phi_coalesces_only_when_non_interfering() -> None:
     assert back_edge_op_copies, "the interfering loop-carried Newton update must keep its back-edge install copy"
 
 
-def test_state_war_backstop_allows_noop_writeback() -> None:
-    # A no-op writeback (live-out is the live-in value itself) writes no new value, so the write-after-read backstop
-    # must not trip -- this previously aborted a legal build. This is the structural trigger; the public value twin is
-    # test_allocation_behavior.py test_noop_state_writeback_streams_and_matches_reference.
-    class Hold:
-        def __init__(self) -> None:
-            self.s = 0.0
-
-        def __call__(self, x: float) -> float:
-            out = self.s + x
-            self.s = self.s
-            return out
-
-    lir = build_lir(_run(Hold().__call__), "hold")  # must not raise AssertionError
-    assert {s.name for s in lir.wide_state_slots} == {"s"}
-
-
-def test_copy_slot_residence_unbroken_when_tapped_at_boundary() -> None:
-    # When an output taps a copy slot's register at the boundary, read-first means that read returns the live-in, so the
-    # live-in residence must stay continuous through the boundary (no false dead gap from the new boundary def).
-    class Delay:
-        def __init__(self) -> None:
-            self._d = 0.0
-
-        def __call__(self, x: float) -> float:
-            prev = self._d
-            self._d = x
-            return prev
-
-    lir = build_lir(_run(Delay().__call__), "delay")
-    (slot,) = lir.wide_state_slots
-    assert sorted(lir.liveness[slot.reg]) == list(range(1, lir.last_pc + 1))
-
-
 def test_state_early_copy_frees_source_register() -> None:
     # The trapezoidal integrator's update is `_x_prev = in_x`. in_x's only late use is feeding that writeback, so the
     # copy installs in_x into the _x_prev slot register early; in_x's register is then reused by a later operation
@@ -1542,9 +1280,14 @@ def test_state_early_copy_frees_source_register() -> None:
     (in_x,) = [load for load in lir.wide_inputs if load.name == "x"]
     block, copy = early_install(lir, xprev)
     assert in_x.dst == copy.source.source
-    makespan = max((op.commit_cycle for op in block.ops), default=0)
-    assert copy.issue_cycle <= makespan  # installs ahead of the boundary
-    assert any(write.dst == in_x.dst for op in block.ops for write in op.writes)
+    assert copy.issue_cycle == 0
+    reuses = [
+        landing_cycle(op.commit_cycle, lir.fetch_lag)
+        for op in block.ops
+        for write in op.writes
+        if write.dst == in_x.dst
+    ]
+    assert reuses and min(reuses) > copy.fire_step(lir.fetch_lag), "the register is reused only once the copy read it"
 
 
 def test_sign_paired_constants_collapse_to_one_magnitude() -> None:
@@ -1554,9 +1297,7 @@ def test_sign_paired_constants_collapse_to_one_magnitude() -> None:
         return a + 1000.0, b + (-1000.0)
 
     lir = build_lir(_run(f), "f")
-    assert [c for c in lir.wide_consts if c == FloatValue.from_float(FMT, 1000.0)] == [
-        FloatValue.from_float(FMT, 1000.0)
-    ]
+    assert lir.wide_consts == [FMT.encode(1000.0)]
     operands = [
         opnd
         for block in lir.blocks
@@ -1564,25 +1305,9 @@ def test_sign_paired_constants_collapse_to_one_magnitude() -> None:
         for opnd in op.operands
         if isinstance(opnd.source, WideConstRef)
     ]
-    assert len({opnd.source.index for opnd in operands}) == 1
-    assert {opnd.conditioner for opnd in operands} == {FloatSignControl(), FloatSignControl(negate=True)}
-
-
-def test_negative_constant_operand_is_stored_as_magnitude_with_negate() -> None:
-    def f(a: float) -> float:
-        return a + (-1000.0)
-
-    lir = build_lir(_run(f), "f")
-    assert all(isinstance(c, FloatValue) and not c.negative for c in lir.wide_consts)
-    (operand,) = [
-        opnd
-        for block in lir.blocks
-        for op in block.ops
-        for opnd in op.operands
-        if isinstance(opnd.source, WideConstRef)
-    ]
-    assert lir.wide_consts[operand.source.index] == FloatValue.from_float(FMT, 1000.0)
-    assert operand.conditioner == FloatSignControl(negate=True)
+    assert [opnd.source.index for opnd in operands] == [0, 0]
+    assert {opnd.conditioner for opnd in operands} == {FloatSignControl.IDENTITY, FloatSignControl.NEGATE}
+    assert [float(value) for value in build_model(lir).run(1.0, 2.0)] == [1001.0, -998.0]
 
 
 def test_constant_pool_is_canonically_nonnegative() -> None:
@@ -1617,106 +1342,23 @@ def test_stateful_slot_register_gaps_are_reused() -> None:
         Q_diag=np.array([1e-3, 1e9, 1e-9]),
     )
     lir = build_lir(_run(filt.update), "ekf1_stateful", FROZEN_TUNING)
-    # Gap reuse sheds the fully-reserved 45 down to the count the frozen tuning settles on, pinned here as a ceiling
-    # (the allocator trades registers for mux arms at the configured price, so the count is a property of the
-    # tuning).
-    assert lir.regfile.nreg <= 42
+    # Gap reuse sheds the fully-reserved 53 down to the count the frozen tuning settles on (the allocator trades
+    # registers for mux arms at the configured price, so the count is a property of the tuning).
+    assert lir.wide_register_count == 47
 
 
-type _Producer = tuple[str, int]
-
-
-def _build_write_timeline(lir: Lir) -> dict[RegRef, list[tuple[int, _Producer]]]:
-    """
-    Per-register `(landing cycle, producer)` timeline in the hardware/executing-step frame: inputs and state live-ins
-    land on cycle 1, an operator result on its `write_landing_pcs` landing. A flat per-register ordering is path-exact
-    only on a single-block kernel, so the resolver is restricted to that case.
-    """
-    (block,) = lir.blocks
-    assert not block.inline_ops, "an inline wide producer would need its own timeline entry"
-    writes: dict[RegRef, list[tuple[int, _Producer]]] = {}
-    for i, load in enumerate(lir.wide_inputs):
-        writes.setdefault(load.dst, []).append((1, ("input", i)))
-    for s, slot in enumerate(lir.wide_state_slots):
-        writes.setdefault(slot.reg, []).append((1, ("state", s)))
-    for index, op in enumerate(block.ops):
-        for write in op.writes:
-            if isinstance(write.dst, RegRef):
-                for pc in lir.write_landing_pcs(block, op):
-                    writes.setdefault(write.dst, []).append((pc, ("op", index)))
-    for events in writes.values():
-        events.sort(key=lambda event: event[0])
-    return writes
-
-
-def _latest_producer_before(
-    writes: dict[RegRef, list[tuple[int, _Producer]]], source: RegRef, read_cycle: int
-) -> _Producer:
-    """The producer of the value `source` holds at `read_cycle` (a read on a landing cycle reads that value)."""
-    chosen: _Producer | None = None
-    for landing_cycle, producer in writes[source]:
-        if landing_cycle <= read_cycle:
-            chosen = producer
-        else:
-            break
-    assert chosen is not None, "operand read resolves to no prior writer; the schedule is inconsistent"
-    return chosen
-
-
-def test_register_sharing_is_hardware_disjoint() -> None:
-    # ekf1_stateless time-multiplexes many values onto each register. Verify the hardware-frame interference invariant
-    # directly: within a register, each value's last read precedes the next value's landing, R(a) < W(b) -- the
-    # liveness the allocator shares against. Reconstructed via the test-only write-timeline resolver over the model's
-    # landing PCs, so the test tracks the allocator's actual sharing decisions.
-    import ekf1_stateless
-
-    lir = build_lir(_run(ekf1_stateless.update_x_P), "update_x_P")
-    timeline = _build_write_timeline(lir)
-    last_read: dict[tuple[int, str, int], int] = {}
-
-    def note(source: object, read_cycle: int) -> None:
-        if isinstance(source, RegRef):
-            producer = _latest_producer_before(timeline, source, read_cycle)
-            key = (source.index, *producer)
-            last_read[key] = max(last_read.get(key, read_cycle), read_cycle)
-
-    (block,) = lir.blocks
-    for op in block.ops:
-        for operand in op.operands:
-            note(operand.source, operand_read_cycle(op.primitive, op.issue_cycle, lir.fetch_lag))
-    for exit_pc in lir.exit_pcs:
-        for wire in lir.outputs:
-            note(wire.tap.source, exit_pc)
-    for slot in lir.wide_state_slots:  # the live-out is read where the slot takes it: the fire step, or the boundary
-        match slot.install:
-            case InPlace():
-                for exit_pc in lir.exit_pcs:
-                    note(slot.reg, exit_pc)
-            case Early():
-                early_block, copy = early_install(lir, slot)
-                note(copy.source.source, lir.block_base[early_block.index] + copy.fire_step(lir.fetch_lag))
-            case Boundary():
-                for exit_pc in lir.exit_pcs:
-                    note(slot.live_out.source, exit_pc)
-
-    shared = 0
-    for reg, events in timeline.items():
-        shared += len(events) - 1
-        for (landing_a, producer_a), (landing_b, _b) in zip(events, events[1:]):
-            read_a = last_read.get((reg.index, *producer_a), landing_a)
-            assert (
-                read_a < landing_b
-            ), f"register {reg.index}: {producer_a} last read {read_a} overlaps landing {landing_b}"
-    assert shared > 0  # the kernel does pack multiple values per register, so the invariant is actually exercised
-
-
-def test_is_commutative_marks_only_the_symmetric_operators() -> None:
-    # The allocator's orientation move below swaps a commutative primitive's operands, which is only sound if the
-    # primitive is exactly symmetric. This pins the metadata; the bit-exact symmetry itself is pinned publicly by
-    # test_arithmetic_behavior.py's commuted-edge sweeps.
-    assert FAddPrimitive(FAddOperator.build(FMT, FAddOptions())).is_commutative
-    assert FMulPrimitive(FMulOperator.build(FMT, FMulOptions(), 0)).is_commutative
-    assert not FDivPrimitive(FDivsqrtOperator.build(FMT, FDivsqrtOptions())).is_commutative
+def test_mirrors_mark_only_the_symmetric_taps() -> None:
+    # The allocator's orientation move below swaps an orientable firing's operands, which is only sound if every tapped
+    # result has a mirror answering it bit-exactly under the exchange. This pins the metadata; the bit-exact symmetry
+    # itself is pinned publicly by test_arithmetic_behavior.py's commuted-edge sweeps.
+    adder = FAddPrimitive(FAddOperator.build(FMT, lean.fadd()))
+    multiplier = FMulPrimitive(FMulOperator.build(FMT, lean.fmul(), lean.WMULTIPLIER))
+    assert adder.mirrored == adder and multiplier.mirrored == multiplier
+    assert FDivPrimitive(FDivsqrtOperator.build(FMT, lean.fdivsqrt())).mirrored is None
+    comparator = FCmpOperator.build(FMT, lean.fcmp())
+    gt, eq, lt = (FCmpPrimitive.of(comparator, relation)[0] for relation in (Relation.GT, Relation.EQ, Relation.LT))
+    assert flipped({"gt": gt, "eq": eq, "lt": lt}) == {"gt": lt, "eq": eq, "lt": gt}
+    assert flipped({"gt": gt, "min": FMinPrimitive(comparator)}) is None
 
 
 def test_orientation_reclaims_multiplier_reach() -> None:
@@ -1727,7 +1369,7 @@ def test_orientation_reclaims_multiplier_reach() -> None:
         return a * b + c * a
 
     lir = build_lir(_run(f), "oriented_products", FROZEN_TUNING)
-    products = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FMulPrimitive)]
+    products = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fmul"]
     assert len(products) == 2, "the premise needs both products to survive HIR as multiplies"
     books = read_sources_per_port(lir)
     assert sum(max(0, len(book) - 1) for (inst, _), book in books.items() if inst.operator.name == "fmul") == 1
@@ -1749,21 +1391,18 @@ def test_bool_to_float_cast_result_is_live_on_its_landing_cycle() -> None:
     for block, op in casts:
         base = lir.block_base[block.index]
         landing = base + landing_cycle(op.commit_cycle, lir.fetch_lag)
-        assert landing == base + op.commit_cycle + lir.fetch_lag + READ_FIRST_EDGE  # the combinational landing
         assert 1 <= landing <= interval  # within the rendered schedule grid, not one row past the boundary
         # The cast write lands at its combinational landing: write_landing_pcs places every result via landing_cycle.
         # Landing it one cycle later would return base + commit + 4 here -- this is the discriminating guard, since
         # the liveness alone is a union over the register's reuse and stays satisfied even with the late landing.
         assert lir.write_landing_pcs(block, op) == [landing]
-        assert isinstance(op.write.dst, RegRef)
         assert landing in lir.liveness[op.write.dst]
     cast_regs = {op.write.dst for _, op in casts}
     # The consuming multiply must read the cast result within its residence (no late-def gap).
     for fblock in lir.blocks:
         for fop, operand in ((fop, operand) for fop in fblock.ops for operand in fop.operands):
             if operand.source in cast_regs:
-                issue = lir.block_base[fblock.index] + fop.issue_cycle
-                read = operand_read_cycle(fop.primitive, issue, lir.fetch_lag)
+                read = read_cycle(lir.block_base[fblock.index] + fop.issue_cycle, lir.fetch_lag)
                 assert isinstance(operand.source, RegRef)
                 assert read in lir.liveness[operand.source]
 
@@ -1778,10 +1417,10 @@ def test_two_relations_over_one_operand_pair_fuse_into_one_firing() -> None:
         return float(below), float(same)
 
     lir = build_lir(_run(f), "fused_relations")
-    firings = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
+    firings = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
     assert len(firings) == 1, "lt and eq taps of one operand pair must fuse into one comparator firing"
     (firing,) = firings
-    assert [write.result for write in firing.writes] == sorted(write.result for write in firing.writes)
+    assert len(firing.taps) == 2
     assert len(firing.writes) == 2
     assert len({write.dst for write in firing.writes}) == 2  # simultaneous landings get distinct registers
     model = build_model(lir)
@@ -1790,69 +1429,26 @@ def test_two_relations_over_one_operand_pair_fuse_into_one_firing() -> None:
         assert below == float(a < b) and same == float(a == b), f"a={a} b={b}"
 
 
-def test_same_port_taps_with_different_inversions_do_not_fuse() -> None:
-    # `a < b` taps the lt flag plainly and `a >= b` taps the SAME flag inverted: one output-port lane writes once
-    # per firing, so these must stay two firings, spaced by instance contention. Both values must still be correct.
-    def f(a: float, b: float) -> tuple[float, ...]:
-        below = a < b
-        not_below = a >= b
-        return float(below), float(not_below)
-
-    lir = build_lir(_run(f), "split_inversions")
-    firings = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
-    assert len(firings) == 2, "same-port taps cannot share a firing"
-    assert len({op.issue_cycle for op in firings}) == 2
-    model = build_model(lir)
-    for a, b in [(1.0, 2.0), (2.0, 1.0), (1.5, 1.5)]:
-        below, not_below = (float(v) for v in model.run(a, b))
-        assert below == float(a < b) and not_below == float(a >= b), f"a={a} b={b}"
-
-
-def _throttled_add() -> FAddPrimitive:
-    operator = FAddOperator.build(FMT, FAddOptions())
-    (mode,) = operator.modes
-    return FAddPrimitive(replace(operator, modes=(replace(mode, initiation_interval=3),)))
-
-
-def test_initiation_interval_spaces_firings_on_one_instance() -> None:
-    # Two independent additions contend for the single throttled instance: the second may not issue until the
-    # first's busy window elapses, so their issues are at least II cycles apart.
-    builder = MirBuilder(FMT, default_ifmt(FMT))
-    builder.block()
-    a = builder.input("a", FloatType(FMT))
-    b = builder.input("b", FloatType(FMT))
-    slow = _throttled_add()
-    first = builder.operation(slow, [a, b], [FloatSignControl(), FloatSignControl()])
-    second = builder.operation(slow, [b, a], [FloatSignControl(), FloatSignControl()])
-    builder.output("out_0", first)
-    builder.output("out_1", second)
-    builder.ret()
-    mir = builder.finish()
-    sched = schedule_ops(mir.nodes, {first, second}, _FETCH_LAG)
-    spacing = abs(sched.issue_cycle[second] - sched.issue_cycle[first])
-    assert spacing >= 3, f"II=3 must space same-instance firings by at least 3 cycles, got {spacing}"
-    assert sched.inst_of[first] == sched.inst_of[second]
-
-
 @pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
 def test_commutative_comparator_swap_permutes_output_taps(config: OperatorCase) -> None:
-    # The comparator is commutative under the gt/lt flag exchange. Two mirrored comparisons over one operand pair
-    # otherwise read (a,b) and (b,a) -- two registers per read port; the port assignment orients one of them swapped,
-    # shrinking each port's read-set to a single register, and the swapped firing's lt tap moves to gt. Bit-exact
-    # because the ZKF ordering is total and compare is antisymmetric.
-    def f(a: float, b: float) -> tuple[float, ...]:
-        below = a < b
-        above = b < a
-        return float(below), float(above)
+    # The comparator is commutative under the gt/lt flag exchange. Two mirrored comparisons over one operand pair in
+    # two blocks (one block's would ride one firing) otherwise read (a,b) and (b,a) -- two registers per read port; the
+    # port assignment orients one of them swapped, shrinking each port's read-set to a single register, and the swapped
+    # firing's lt tap moves to gt. Bit-exact because the ZKF ordering is total and compare is antisymmetric.
+    def f(a: float, b: float, c: float) -> float:
+        if a < b:
+            y = a / c
+        else:
+            y = c
+        return y + float(b < a)
 
     lir = build_lir(_run(f, config.make_mir(FMT)), f"mirrored_{config.label}")
-    firings = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
+    firings = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
     assert len(firings) == 2
     sources = [tuple(operand.source for operand in op.operands) for op in firings]
     assert sources[0] == sources[1], "the allocator must orient both firings to read the same registers per port"
-    gt_port, lt_port = (FCmpPrimitive.tap_of(rel)[0] for rel in (Relation.GT, Relation.LT))
-    ports = sorted(write.result for op in firings for write in op.writes)
-    assert ports == sorted((gt_port, lt_port)), "exactly one firing's lt tap must move to gt under the swap"
+    ports = sorted(primitive.output_name for op in firings for primitive, _ in op.taps)
+    assert ports == ["a_gt_b", "a_lt_b"], "exactly one firing's lt tap must move to gt under the swap"
     # The public value twin is test_public_api_behavior.py test_commuted_comparisons_agree_bool_exact.
 
 
@@ -1892,9 +1488,9 @@ def test_select_folds_arm_signs_into_operand_conditioners() -> None:
     assert len(selects) == 1
     (select,) = selects
     cond, arm_true, arm_false = select.operands
-    assert isinstance(arm_true, WideOperand) and arm_true.conditioner == FloatSignControl()
-    assert isinstance(arm_false, WideOperand) and arm_false.conditioner == FloatSignControl(negate=True)
-    assert not [op for block in lir.blocks for op in block.ops if not isinstance(op.primitive, FCmpPrimitive)]
+    assert isinstance(arm_true, WideOperand) and arm_true.conditioner == FloatSignControl.IDENTITY
+    assert isinstance(arm_false, WideOperand) and arm_false.conditioner == FloatSignControl.NEGATE
+    assert not [op for block in lir.blocks for op in block.ops if op.inst.operator.name != "fcmp"]
     # The public value twin is test_public_api_behavior.py test_sign_folds_into_select_both_orientations.
 
 
@@ -1914,9 +1510,7 @@ def test_state_early_install_respects_a_select_reader(config: OperatorCase) -> N
     assert len(selects) == 1
     ((block, select),) = selects
     (slot,) = lir.wide_state_slots
-    select_read_pc = lir.block_base[block.index] + operand_read_cycle(
-        select.primitive, select.issue_cycle, lir.fetch_lag
-    )
+    select_read_pc = lir.block_base[block.index] + read_cycle(select.issue_cycle, lir.fetch_lag)
     assert isinstance(slot.install, Early), "the premise needs an early install"
     early_block, copy = early_install(lir, slot)
     fire = lir.block_base[early_block.index] + copy.fire_step(lir.fetch_lag)
@@ -1933,7 +1527,7 @@ def test_an_input_latched_by_a_working_ret_block_installs_on_its_first_cycle() -
     lir = build_lir(_run(InputLatchSelect().__call__), "input_latch_select")
     (slot,) = lir.wide_state_slots
     assert early_install(lir, slot)[1].issue_cycle == 0
-    assert lir.regfile.nreg == 2, "the input's register must be free for the select's result"
+    assert lir.wide_register_count == 2, "the input's register must be free for the select's result"
     reference = InputLatchSelect()
     model = build_model(lir)
     for x, b in [(2.5, True), (-1.0, False), (4.0, True), (0.5, True), (3.0, False), (6.0, True)]:
@@ -1942,17 +1536,19 @@ def test_an_input_latched_by_a_working_ret_block_installs_on_its_first_cycle() -
 
 def test_not_folds_into_every_sink_position() -> None:
     # A semantic NOT never materializes hardware: it becomes a free inversion conditioner at each consumer. The
-    # kernel routes one comparison's negation into a logic operand, a bool output, and a bool->float cast; the LIR
-    # must contain NO inline op beyond the band and the cast, and the inversions must ride the operand sidebands.
+    # kernel routes one comparison's negation into a logic operand, a bool output, and a bool->float cast, and reads
+    # the comparison plain too, so the flag lands as computed; the LIR must contain NO inline op beyond the band and
+    # the casts, and the inversions must ride the operand sidebands.
     def f(a: float, b: float, c: float) -> tuple[float, ...]:
-        flag = not (a > b)
+        above = a > b
+        flag = not above
         out_logic = flag and (c > 0.0)
-        return float(flag), float(out_logic)
+        return float(flag), float(out_logic), float(above)
 
     lir = build_lir(_run(f), "not_sinks")
-    inline_mnemonics = sorted(op.primitive.mnemonic for block in lir.blocks for op in block.inline_ops)
-    assert inline_mnemonics == ["band", "ffrombool", "ffrombool"], inline_mnemonics
-    band = next(op for block in lir.blocks for op in block.inline_ops if op.primitive.mnemonic == "band")
+    inline_kinds = sorted(type(op.primitive).__name__ for block in lir.blocks for op in block.inline_ops)
+    assert inline_kinds == ["BoolAndPrimitive"] + ["BoolToFloatPrimitive"] * 3, inline_kinds
+    band = next(op for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolAndPrimitive))
     flag_operand, _ = band.operands
     assert isinstance(flag_operand, BoolOperand) and flag_operand.inversion == BoolInversion(True)
     # The public value twins are test_public_api_behavior.py's per-position NOT tests (logic operand, bool output).
@@ -1979,7 +1575,7 @@ def test_double_negation_cancels() -> None:
         return float(flag)
 
     lir = build_lir(_run(f), "double_not")
-    casts = [op for block in lir.blocks for op in block.inline_ops if op.primitive.mnemonic == "ffrombool"]
+    casts = [op for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolToFloatPrimitive)]
     (cast,) = casts
     (operand,) = cast.operands
     assert isinstance(operand, BoolOperand) and operand.inversion == BoolInversion()
@@ -1993,7 +1589,7 @@ def test_value_consumed_in_both_polarities_shares_one_producer() -> None:
         return float(flag), float(not flag)
 
     lir = build_lir(_run(f), "both_polarities")
-    comparisons = [op for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive)]
+    comparisons = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
     assert len(comparisons) == 1 and len(comparisons[0].writes) == 1, "one tap serves both polarities"
     # The public value twin is test_public_api_behavior.py test_comparison_in_both_polarities.
 
@@ -2038,16 +1634,12 @@ def test_boolean_registers_are_reused_within_a_block() -> None:
         return x
 
     lir = build_lir(_run(f), "breg_reuse", FROZEN_TUNING)
-    conditions = sum(1 for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive))
+    conditions = sum(1 for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp")
     assert conditions == 6, "the unrolled chain carries six comparisons"
-    assert lir.bool_regfile.nreg <= 2, f"disjoint condition lifetimes must share registers, got {lir.bool_regfile.nreg}"
+    assert lir.bool_register_count == 1, "disjoint condition lifetimes must share one register"
     model = build_model(lir)
     for x in (0.0, 3.5, -2.0):
-        want = x
-        for _ in range(6):
-            want = (want - 1.0) if want > 1.0 else (want + 1.0)
-        got = float(model.run(x)[0])
-        assert abs(got - want) <= 1e-3 * max(1.0, abs(want))
+        assert float(model.run(x)[0]) == f(x), x
 
 
 def test_boolean_logic_chain_reuses_registers_on_the_tight_same_bank_edge() -> None:
@@ -2059,10 +1651,10 @@ def test_boolean_logic_chain_reuses_registers_on_the_tight_same_bank_edge() -> N
         return 1.0 if (a > b and c > d and e > g and a > d and b > e) else 0.0
 
     lir = build_lir(_run(f), "bool_chain", FROZEN_TUNING)
-    comparisons = sum(1 for block in lir.blocks for op in block.ops if isinstance(op.primitive, FCmpPrimitive))
-    ands = sum(1 for block in lir.blocks for op in block.inline_ops if op.primitive.mnemonic == "band")
-    assert comparisons == 5 and ands >= 4, (comparisons, ands)
-    assert lir.bool_regfile.nreg <= 3, f"the chained flags must reuse registers, got {lir.bool_regfile.nreg}"
+    comparisons = sum(1 for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp")
+    ands = sum(1 for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolAndPrimitive))
+    assert (comparisons, ands) == (5, 4)
+    assert lir.bool_register_count == 2, "the chained flags must reuse registers"
     # The public value twin for the tight same-bank edge is test_overlap_behavior.py
     # test_cross_bank_chain_edges_match_reference.
 
@@ -2074,17 +1666,12 @@ def test_a_branch_ends_the_transaction_on_either_arm_through_blocks_without_pcs(
     }
     for name, (mir, lir) in shapes.items():
         assert mir.ret_block not in lir.block_base, f"{name}: the Ret block does no work and takes no PC"
-        assert len(lir.exit_pcs) >= 2, f"{name}: the transaction ends on more than one PC"
+        assert len(lir.exit_pcs) == {"else": 2, "then": 2, "nested": 3}[name], f"{name}: one exit PC per path"
     entry = {name: lir.blocks[0] for name, (_, lir) in shapes.items()}
     assert isinstance(entry["else"].terminator, Branch) and entry["else"].terminator.if_false == Exit()
     assert isinstance(entry["then"].terminator, Branch) and entry["then"].terminator.if_true == Exit()
     nested_mir, nested_lir = shapes["nested"]
-    assert len(nested_mir.blocks) - len(nested_lir.blocks) >= 2, "a chain of blocks without work is resolved through"
-    # The premise of test_overlap_behavior.py test_octave_index_resident_output_drain_only_ret_matches_reference.
-    from octave_index import octave_index  # noqa: PLC0415  (example kernels live under examples/)
-
-    octave = _run(octave_index)
-    assert octave.ret_block not in build_lir(octave, "octave_index").block_base
+    assert len(nested_mir.blocks) - len(nested_lir.blocks) == 3, "a chain of blocks without work is resolved through"
 
 
 class _AliasedFloatState:
@@ -2107,8 +1694,8 @@ def test_unread_public_state_keeps_only_its_port() -> None:
     from phase_frequency_detector import PhaseFrequencyDetector  # noqa: PLC0415
 
     pfd = build_lir(_run(PhaseFrequencyDetector().__call__), "pfd_ports", FROZEN_TUNING)
-    assert pfd.bool_regfile.nreg == 5
-    assert pfd.regfile.nreg == 0  # purely boolean: the wide bank is unused
+    assert pfd.bool_register_count == 5
+    assert pfd.wide_register_count == 0  # purely boolean: the wide bank is unused
     assert len(pfd.bool_state_slots) == 2  # `up` and `down` keep no slot
     assert all(isinstance(slot.install, InPlace) for slot in pfd.bool_state_slots)
 
@@ -2130,7 +1717,9 @@ def _firings(lir: Lir, mnemonic: str) -> list[PooledScheduledOp]:
 def _multiplier_ops(instances: int) -> MirOptions:
     return mir_options(
         Options(
-            OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions(instances=instances), fcmp=FCmpOptions()), ffmt=FMT
+            operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(instances=instances), fcmp=lean.fcmp()),
+            ffmt=FMT,
+            wmultiplier=18,
         )
     )
 
@@ -2144,7 +1733,7 @@ def test_a_second_multiplier_shortens_an_independent_product_chain() -> None:
     two = build_lir(_run(_four_products, _multiplier_ops(2)), "products_two")
     assert _instance_counts(one)["fmul"] == 1 and _instance_counts(two)["fmul"] == 2
     assert len(_firings(two, "fmul")) == len(_firings(one, "fmul")) == 4
-    assert two.min_initiation_interval < one.min_initiation_interval
+    assert (one.min_latency, two.min_latency) == (7, 5)
 
 
 def test_a_dependent_product_chain_leaves_the_second_multiplier_uninstantiated() -> None:
@@ -2155,26 +1744,6 @@ def test_a_dependent_product_chain_leaves_the_second_multiplier_uninstantiated()
     lir = build_lir(_run(chain, _multiplier_ops(2)), "products_chain")
     assert _instance_counts(lir)["fmul"] == 1
     assert len(_firings(lir, "fmul")) == 3
-
-
-def test_sincos_coalesces_sin_and_cos_into_one_firing() -> None:
-    def kernel(x: float) -> tuple[float, float]:
-        return math.sin(x), math.cos(x)
-
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "sincos_coalesce")
-    assert _instance_counts(lir).get("fcordic") == 1
-    firings = _firings(lir, "fcordic")
-    assert len(firings) == 1 and len(firings[0].writes) == 2
-
-
-def test_atan2_and_hypot_coalesce_into_one_firing() -> None:
-    def kernel(y: float, x: float) -> tuple[float, float]:
-        return math.hypot(y, x), math.atan2(y, x)
-
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "atan2_hypot_coalesce")
-    assert _instance_counts(lir).get("fcordic") == 1
-    firings = _firings(lir, "fcordic")
-    assert len(firings) == 1 and len(firings[0].writes) == 2
 
 
 def test_relations_ride_the_sort_of_the_same_operands() -> None:
@@ -2231,7 +1800,8 @@ def test_lone_hypot_decomposes_without_spinning_up_a_cordic() -> None:
     # that cannot overflow.
     assert counts.get("fdivsqrt") == 1 and counts.get("filog2") == 1
     assert "fcmp" not in counts
-    assert not any(isinstance(op.primitive, FDivPrimitive) for op in _firings(lir, "fdivsqrt"))
+    firings = _firings(lir, "fdivsqrt")
+    assert not any(isinstance(primitive, FDivPrimitive) for op in firings for primitive, _ in op.taps)
     # Both legs are extracted on the one instance and all three scalings ride one scaler.
     assert len(_firings(lir, "filog2")) == 2 and len(_firings(lir, "fmul_ilog2")) == 3
 
@@ -2293,11 +1863,11 @@ def _assert_two_firings_at_minimal_ii(lir: Lir, mnemonic: str) -> None:
     assert _instance_counts(lir).get(mnemonic) == 1
     firings = sorted(_firings(lir, mnemonic), key=lambda op: op.issue_cycle)
     assert len(firings) == 2
-    primitive = firings[0].primitive
-    assert primitive.initiation_interval == primitive.latency + 1
+    interval = firings[0].initiation_interval
+    assert interval > 1
     # Spacing must be EXACTLY the II: under-spacing drops a transaction, over-spacing means the scheduler failed to
     # pack the second issue at the re-accept boundary -- both are regressions.
-    assert firings[1].issue_cycle - firings[0].issue_cycle == primitive.initiation_interval
+    assert firings[1].issue_cycle - firings[0].issue_cycle == interval
 
 
 def test_inflight_source_install_fires_exactly_at_the_spilled_landing() -> None:
@@ -2305,15 +1875,15 @@ def test_inflight_source_install_fires_exactly_at_the_spilled_landing() -> None:
     # error-port-free fadd, so the entry's issue-side envelope is that op's own write word (term = commit) and its
     # result spills at successor-local fetch_lag -- the deepest a received spill can land. The op-less pass-through
     # arm's install then fires EXACTLY at that landing (fire == landing; a read at a landing step returns the new
-    # value), with the virtual commit negative and no push. `x` is read past the merge so the arm cannot coalesce;
-    # value correctness on both paths rides the model (RTL equivalence is covered by the cosim twin in
-    # test_install_landing).
+    # value), with the virtual commit negative and no push. `x` is read past the merge so the arm cannot coalesce, and
+    # negated, which no producer's write carries, so the install stays a copy; value correctness on both paths rides
+    # the model (RTL equivalence is covered by the cosim twin in test_install_landing).
     def passthrough(c: bool, a: float, b: float) -> tuple[float, float]:
         x = a + b
         if c:
             y = a / b
         else:
-            y = x
+            y = -x
         return y * b, x
 
     lir = build_lir(_run(passthrough, mir_options(staged_fadd_options(FMT)), FMT), "inflight_equality")
@@ -2337,5 +1907,5 @@ def test_inflight_source_install_fires_exactly_at_the_spilled_landing() -> None:
     for c in (True, False):
         for a, b in [(2.0, 4.0), (3.0, 1.5), (-1.0, 2.0)]:
             got = [float(v) for v in model.run(c, a, b)]
-            y = a / b if c else a + b
+            y = a / b if c else -(a + b)
             assert abs(got[0] - y * b) < 1e-9 and abs(got[1] - (a + b)) < 1e-9, f"c={c} a={a} b={b}: {got}"

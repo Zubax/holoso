@@ -8,9 +8,9 @@ from .._util import ValueId
 def sign_of(node: Operation) -> FloatSignControl | None:
     match node:
         case Operation(operator=FloatNeg()):
-            return FloatSignControl(negate=True)
+            return FloatSignControl.NEGATE
         case Operation(operator=FloatAbs()):
-            return FloatSignControl(absolute=True)
+            return FloatSignControl.ABSOLUTE
         case _:
             return None
 
@@ -20,7 +20,7 @@ def collapse_signs(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, F
     The base value under a chain of semantic sign operations and the one control they amount to. Peeling runs
     outermost first while composition needs innermost first, which `sign.then(control)` supplies.
     """
-    control = FloatSignControl()
+    control = FloatSignControl.IDENTITY
     node = nodes[vid]
     while isinstance(node, Operation) and (sign := sign_of(node)) is not None:
         control = sign.then(control)
@@ -32,9 +32,8 @@ def collapse_signs(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, F
 def collapse_bool_inversions(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[ValueId, BoolInversion]:
     """
     Peel a chain of semantic NOT operations, returning the base value and the combined inversion -- the boolean dual
-    of collapse_signs. Folding happens on the CONSUMER side only: a NOT over a comparison must never flip
-    the producer's tap conditioner (two taps of one comparator port with different inversions cannot fuse and would
-    serialize two firings), and consumer-side folding keeps one shared producer for both polarities of a value.
+    of collapse_signs. Folding happens on the CONSUMER side only, which keeps one shared producer, and one register,
+    for both polarities of a value.
     """
     invert = False
     node = nodes[vid]
@@ -58,4 +57,4 @@ def collapse_conditioner(nodes: dict[ValueId, Node], vid: ValueId) -> tuple[Valu
             return collapse_signs(nodes, vid)
         case IntType():
             return vid, IntIdentity()
-    raise AssertionError(f"no conditioner for {ty!r}")
+    assert False, f"no conditioner for {ty!r}"

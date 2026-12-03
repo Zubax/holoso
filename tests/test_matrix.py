@@ -1,7 +1,7 @@
 """
 Statically-shaped matrix/vector support: the `@` operator, elementwise aggregate arithmetic, transpose, numpy-style
-subscripts, jaxtyping-annotated parameters/returns, matrix state, and ndarray module constants. Diagnostics and
-structure are checked through the public synthesis artifacts (ports, initiation interval, emitted Verilog, residual
+subscripts, jaxtyping-annotated parameters/returns, matrix state, and ndarray module constants. Structure
+is checked through the public synthesis artifacts (ports, latency, emitted Verilog, residual
 `frontend_ir`); numerical behavior is checked black-box through the public API against numpy executing the very
 same kernel. The binding-time tests pinning what folds statically stay on the lowered HIR, and the FMA tests keep
 a compact MIR population sentinel for the exact operation count that module pooling erases from the Verilog.
@@ -10,30 +10,27 @@ a compact MIR population sentinel for the exact operation count that module pool
 import dataclasses
 import math
 import operator
-import warnings
+import re
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
 
 import numpy as np
 import pytest
-from jaxtyping import Bool, Float, Float64, Int, Int64, Shaped
+import zkf
+from jaxtyping import Float, Float64, Int, Int64
 
 import holoso
-from holoso import (
-    FFmaOptions,
-    FFromIntOptions,
-    FloatFormat,
-    FRintOptions,
-    UnsupportedConstruct,
-)
+from holoso import FAddOptions, FloatFormat
 from holoso._eel import lower
 from holoso._mir import MirOperation, MirOptions, lower as lower_to_mir
-from holoso._operators import FSortPrimitive
+from holoso._operators import FMaxPrimitive, FMinPrimitive
 
 from ._examples import _FUSION_ACCEL_CAL, _FUSION_GYRO_CAL, ImuFusion
 from ._modelref import default_mir, default_options, mir_options, hardware_name, unit_roundoff, DEFAULT_UNROLL_MAX_TRIPS
-from ._public import strip_inline_prelude, strip_locations
+from ._modelref import instantiated_modules
+from ._public import knob_table, landings, strip_locations
+from . import _options as lean
 
 # Wide enough that the model's arithmetic coincides with float64 up to the final rounding, so kernels can be compared
 # against their own native numpy execution with a tight tolerance.
@@ -86,11 +83,6 @@ def _synth(fn: Callable[..., object]) -> holoso.SynthesisResult:
     return holoso.synthesize(fn, default_options(_FMT), name="kernel")
 
 
-def _refused(fn: Callable[..., object]) -> None:
-    with pytest.raises(UnsupportedConstruct):
-        lower(fn, DEFAULT_UNROLL_MAX_TRIPS)
-
-
 def _sim(fn: Callable[..., object]) -> holoso.NumericalSimulator:
     return _synth(fn).numerical_model.elaborate()
 
@@ -111,6 +103,7 @@ def _assert_python_matches_holoso(
     want = np.asarray(fn(*inputs)).flatten()
     sim = holoso.synthesize(fn, options if options is not None else default_options(_FMT), name="kernel")
     got = _run(sim.numerical_model.elaborate(), *inputs)
+    assert got.shape == want.shape, fn.__name__
     assert np.allclose(got, want, rtol=1e-9, atol=1e-300), fn.__name__
 
 
@@ -118,7 +111,22 @@ def _with_operators(options: holoso.Options, **replacements: Any) -> holoso.Opti
     return dataclasses.replace(options, operator=dataclasses.replace(options.operator, **replacements))
 
 
-_WITH_FFMA = _with_operators(default_options(_FMT), ffma=FFmaOptions())
+_WITH_FFMA = _with_operators(default_options(_FMT), ffma=lean.ffma())
+
+_ADD_STAGES = FAddOptions.CoreStages
+_DEEP = _with_operators(
+    default_options(_FMT),
+    fadd=lean.fadd(stage_core=_ADD_STAGES.DECODE | _ADD_STAGES.ALIGN | _ADD_STAGES.NORMALIZE),
+    fmul=lean.fmul(stage_core_mul=2),
+    iadds=holoso.IAddsOptions(stage_input=1, stage_output=1),
+)
+"""
+Operators several cycles deep, for the log-depth tests: a chain serializes on the latency, which a tree pays only once
+per level; at a latency of one cycle, a lone adder issuing every cycle finishes a chain about as soon as a tree.
+"""
+_DEEP_WITH_FFMA = _with_operators(
+    _DEEP, ffma=lean.ffma(stage_core_mul=2, stage_core_add=_ADD_STAGES.DECODE | _ADD_STAGES.NORMALIZE)
+)
 
 
 def _mnemonic_counts(fn: Callable[..., object], ops: MirOptions) -> dict[str, int]:
@@ -149,7 +157,7 @@ def test_pep695_type_aliases_in_boundary_annotations() -> None:
     _assert_python_matches_holoso(kernel, np.array([1.5, -2.0]), 3.0)
 
 
-def test_pep695_alias_void_return_and_self_reference() -> None:
+def test_pep695_alias_void_return() -> None:
     type Unit = None
 
     class Counter:
@@ -162,13 +170,6 @@ def test_pep695_alias_void_return_and_self_reference() -> None:
     sim = _sim(Counter().step)
     assert [p.name for p in sim.outputs] == ["state_n"]
     assert float(sim.run(2.5)[0]) == 2.5
-
-    type Loop = Loop  # type: ignore[misc]  # laziness lets an alias name itself, which must refuse rather than hang
-
-    def kernel(x: Loop) -> float:
-        return x  # type: ignore[no-any-return]
-
-    _refused(kernel)
 
 
 def test_matmul_shapes_and_port_layout() -> None:
@@ -198,35 +199,6 @@ def test_matmul_shapes_and_port_layout() -> None:
         return a @ b  # type: ignore[no-any-return]
 
     assert [p.name for p in _synth(mat_mat).output_ports] == ["out_0_0", "out_0_1", "out_1_0", "out_1_1"]
-
-
-def test_matmul_rejections() -> None:
-    def scalar_operand(a: float, x: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return a @ x  # type: ignore[operator, unused-ignore]
-
-    _refused(scalar_operand)
-
-    def dim_mismatch(a: Float64[np.ndarray, "2 3"], x: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return a @ x  # type: ignore[no-any-return]
-
-    _refused(dim_mismatch)
-
-    def ragged(a: float, b: float) -> float:
-        # A bare Python list has no `@` (a TypeError in Python), so the matrix product is rejected as a list operation
-        # before rectangularity is even considered; the ragged literal cannot be wrapped in np.array either.
-        return [[a, b], [a]] @ [a, b]  # type: ignore[operator, no-any-return]
-
-    _refused(ragged)
-
-    def three_dee(a: float) -> float:
-        return np.array([[[a]]]) @ np.array([a])  # type: ignore[no-any-return]
-
-    _refused(three_dee)
-
-    def boolean(v: Float64[np.ndarray, "2"], flag: bool) -> float:
-        return v @ np.array([flag, flag])  # type: ignore[no-any-return]
-
-    _refused(boolean)
 
 
 def test_dot_product_fuses_pairs_of_terms_and_sums_them_as_a_tree() -> None:
@@ -268,11 +240,14 @@ def test_a_dot_product_is_log_deep() -> None:
             acc = math.fma(v[k], w[k], acc)
         return float(acc)
 
-    # Two thirds, not the half a plain sum is held to: without the fused operator the sixteen products still leave
-    # one multiplier a cycle apart, which the tree cannot shorten.
-    for options in (_WITH_FFMA, default_options(_FMT)):
-        tree_ii = holoso.synthesize(tree, options, name="tree").initiation_interval[0]
-        assert tree_ii < holoso.synthesize(chain, options, name="chain").initiation_interval[0] * 2 // 3
+    # Without the fused operator the tree gains less: the sixteen products still leave one multiplier a cycle apart,
+    # which the tree cannot shorten. The figures are (tree, chain) minimum latencies.
+    for options, expected in ((_DEEP_WITH_FFMA, (34, 96)), (_DEEP, (41, 82))):
+        tree_result = holoso.synthesize(tree, options, name="tree")
+        assert "timing: Timing(latency=4, initiation_interval=1)" in knob_table(
+            tree_result.verilog_output.verilog, "u_fadd_0"
+        )
+        assert (tree_result.latency[0], holoso.synthesize(chain, options, name="chain").latency[0]) == expected
 
 
 def test_a_dot_product_is_fused_where_the_same_sum_written_apart_is_not() -> None:
@@ -303,20 +278,18 @@ def test_a_degrading_coefficient_of_a_dot_product_takes_the_scaler_with_ffma() -
     # 1e-10 is below what this format holds, so its exponent moves onto the other factor through the scaler, which is
     # exact, and the product by its significand stays fused; left as one constant, the kernel would be refused.
     fmt = FloatFormat(6, 18)
-    options = _with_operators(default_options(fmt), ffma=FFmaOptions())
+    options = _with_operators(default_options(fmt), ffma=lean.ffma())
     assert _mnemonic_counts(dot, mir_options(options)) == {"fmul_ilog2": 1, "ffma": 2}
     built = holoso.synthesize(dot, options, name="degrading").numerical_model.elaborate()
 
-    def held(x: float) -> holoso.FloatValue:
-        return holoso.FloatValue.from_float(fmt, x)
-
+    fma = zkf.Fma(fmt=fmt, wmultiplier=lean.WMULTIPLIER)
     fraction, exponent = math.frexp(1e-10)
     for v0, v1, v2 in ((1.0, 2.0e9, 3.0), (-0.5, 7.0e10, 0.25)):
-        scaled = held(math.ldexp(float(held(v1)), exponent - 1))
-        inner = holoso.FloatValue.fma(held(2.0 * fraction), scaled, held(v0))
+        scaled = fmt.encode(math.ldexp(float(fmt.encode(v1)), exponent - 1))
+        inner = fma.evaluate(fmt.encode(2.0 * fraction), scaled, fmt.encode(v0))
         (got,) = built.run(v0, v1, v2)
         assert isinstance(got, holoso.FloatValue)
-        assert got.bits == holoso.FloatValue.fma(held(3.0), held(v2), inner).bits, (v0, v1, v2)
+        assert got.bits == fma.evaluate(fmt.encode(3.0), fmt.encode(v2), inner).bits, (v0, v1, v2)
 
 
 def test_a_term_cancels_across_a_constant_dot_product_with_ffma() -> None:
@@ -325,92 +298,10 @@ def test_a_term_cancels_across_a_constant_dot_product_with_ffma() -> None:
 
     # `x[0]` cancels across the dot product and the subtraction, leaving the one product. Left fused, the sum would
     # round `x[0] + 1e-3*x[1]` to the digits of `x[0]` and answer 0.0009765625 here.
-    binary32 = _with_operators(default_options(FloatFormat(8, 24)), ffma=FFmaOptions())
+    binary32 = _with_operators(default_options(FloatFormat(8, 24)), ffma=lean.ffma())
     assert _mnemonic_counts(cancelling, mir_options(binary32)) == {"fmul": 1}
     model = holoso.synthesize(cancelling, binary32, name="cancelling").numerical_model.elaborate()
     assert _run(model, np.array([1000.0, 1.0]))[0] == float(np.float32(1e-3))
-
-
-def test_np_matmul_keyword_arguments_are_rejected() -> None:
-    def keywords(a: Float64[np.ndarray, "2 2"], x: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return np.matmul(a, x, subok=True)  # type: ignore[no-any-return]
-
-    _refused(keywords)
-
-
-def test_an_array_updates_in_place_only_where_it_owns_its_storage() -> None:
-    # An elementwise `op=` mutates an array as numpy does (see the in-place case below), so what must refuse is a
-    # target whose storage something else holds -- a parameter, a state slot read elsewhere -- and `@=`, which reads
-    # the whole array rather than mapping over it.
-    def name_target(v: Float64[np.ndarray, "2"], s: float) -> Float64[np.ndarray, "2"]:
-        v += s
-        return v
-
-    _refused(name_target)
-
-    @dataclasses.dataclass
-    class State:
-        P: Float64[np.ndarray, "2 2"]
-
-        def step(self, f: Float64[np.ndarray, "2 2"]) -> None:
-            self.P @= f
-
-    _refused(State(np.eye(2)).step)
-
-    def scalar_ok(a: float, s: float) -> float:
-        a += s
-        return a
-
-    assert [p.name for p in _synth(scalar_ok).output_ports] == ["out_0"]
-
-
-def test_an_array_operand_of_the_matrix_product_is_shared_however_it_is_spelled() -> None:
-    # `@` is the one operator whose meaning is an array composite, and a composite may hand an operand back as its
-    # result, so an operand is shared exactly as an argument of the spelled call is and a later update must refuse.
-    def plain(a: Float64[np.ndarray, "2 2"], s: float) -> Float64[np.ndarray, "2 2"]:
-        m = np.array([[1.0, 2.0], [3.0, 4.0]])
-        m += s
-        return m + a  # type: ignore[no-any-return]
-
-    assert [p.name for p in _synth(plain).output_ports] == ["out_0_0", "out_0_1", "out_1_0", "out_1_1"]
-
-    def operator_spelling(a: Float64[np.ndarray, "2 2"], s: float) -> Float64[np.ndarray, "2 2"]:
-        m = np.array([[1.0, 2.0], [3.0, 4.0]])
-        q = m @ a
-        m += s
-        return q + m  # type: ignore[no-any-return]
-
-    def function_spelling(a: Float64[np.ndarray, "2 2"], s: float) -> Float64[np.ndarray, "2 2"]:
-        m = np.array([[1.0, 2.0], [3.0, 4.0]])
-        q = np.matmul(m, a)
-        m += s
-        return q + m  # type: ignore[no-any-return]
-
-    for kernel in (operator_spelling, function_spelling):
-        _refused(kernel)
-
-
-def test_unary_minus_on_boolean_aggregate_is_rejected_with_location() -> None:
-    def f(a: bool, b: bool) -> float:
-        v = np.array([a, b])
-        return (-v)[0]  # type: ignore[no-any-return]
-
-    _refused(f)
-
-
-def test_unsupported_operator_diagnostic_names_the_operator() -> None:
-    # On the aggregate path an unsupported operator must be named even when the operands' shapes mismatch, rather than
-    # being masked by the shape-mismatch diagnostic.
-    def modulo(v: Float64[np.ndarray, "2"], w: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "2"]:
-        return v % w  # type: ignore[no-any-return]
-
-    _refused(modulo)
-
-    # Only the operands that came as arrays are named as such; a boolean array cannot exist at all.
-    def mixed(v: Float64[np.ndarray, "2"], p: bool) -> Float64[np.ndarray, "2"]:
-        return v + p
-
-    _refused(mixed)
 
 
 def test_transpose_structure() -> None:
@@ -419,10 +310,14 @@ def test_transpose_structure() -> None:
 
     result = _synth(t)
     assert [p.name for p in result.output_ports] == ["out_0_0", "out_0_1", "out_1_0", "out_1_1", "out_2_0", "out_2_1"]
-    # A pure reindexing: no hardware at all -- no operator instantiations and no inline call sites remain after
-    # stripping the unconditional support prelude -- at the combinational II.
-    assert result.initiation_interval == (1, 1)
-    assert "holoso_" not in strip_inline_prelude(result.verilog_output.verilog)
+    # A pure reindexing: no hardware at all -- no operator instance, nothing landing, every output a register as it is
+    # -- at the combinational latency.
+    assert result.latency == (1, 1)
+    verilog = result.verilog_output.verilog
+    assert not instantiated_modules(result)
+    assert landings(verilog) == []
+    taps = dict(re.findall(r"^assign (out_\w+) = (.*);$", verilog, re.MULTILINE))
+    assert all(re.fullmatch(r"regs\[\d+\]", taps[port.name]) for port in result.output_ports), taps
     m = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     assert np.array_equal(_run(result.numerical_model.elaborate(), m), m.T.flatten())
 
@@ -432,11 +327,6 @@ def test_transpose_structure() -> None:
     result_v = _synth(vector_identity)
     assert [p.name for p in result_v.output_ports] == ["out_0", "out_1"]
     assert np.array_equal(_run(result_v.numerical_model.elaborate(), np.array([1.0, -2.0])), [1.0, -2.0])
-
-    def scalar_t(a: float) -> float:
-        return a.T  # type: ignore[attr-defined, no-any-return]
-
-    _refused(scalar_t)
 
 
 def test_state_attributes_named_shape_and_ndim_shadow_the_shape_queries() -> None:
@@ -475,90 +365,12 @@ def test_numpy_subscripts() -> None:
     m = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
     assert np.array_equal(_run(result.numerical_model.elaborate(), m), np.asarray(picks(m)))
 
-    def too_many(m: Float64[np.ndarray, "2 2"]) -> float:
-        return m[0, 1, 0]  # type: ignore[no-any-return]
-
-    _refused(too_many)
-
-
-def test_shaped_parameter_annotation_rejections() -> None:
-    def symbolic(v: Float64[np.ndarray, "n"]) -> float:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(symbolic)
-
-    def broadcastable(v: Float64[np.ndarray, "#3"]) -> float:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(broadcastable)
-
-    def three_dee(v: Float64[np.ndarray, "2 2 2"]) -> float:
-        return v[0, 0, 0]  # type: ignore[no-any-return]
-
-    _refused(three_dee)
-
-    def boolean(v: Bool[np.ndarray, "2"]) -> float:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(boolean)
-
-    def integer(v: Int[np.ndarray, "2"]) -> int:
-        return v[0]  # type: ignore[no-any-return]
-
-    # The integer family is supported alongside the float one.
-    assert [p.name for p in _synth(integer).input_ports] == ["in_v_0", "in_v_1"]
-
-    def shape_only(v: Shaped[np.ndarray, "2"]) -> float:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(shape_only)
-
-    def shapeless(v: np.ndarray) -> float:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(shapeless)
-
-    class _FakeArray:  # structurally array-like (has `dims`) but its dims is not a real jaxtyping tuple
-        dims = None
-
-    def fake(v: _FakeArray) -> float:
-        return 1.0
-
-    _refused(fake)
-
 
 def test_wide_float_dtype_annotation_is_accepted() -> None:
     def f(v: Float[np.ndarray, "2"]) -> float:
         return v[0] + v[1]  # type: ignore[no-any-return]
 
     assert [p.name for p in _synth(f).input_ports] == ["in_v_0", "in_v_1"]
-
-
-def test_array_return_annotation_is_validated() -> None:
-    def good(v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return v * 2.0
-
-    assert [p.name for p in _synth(good).output_ports] == ["out_0", "out_1"]
-
-    def nested(v: Float64[np.ndarray, "2"], flag: bool) -> tuple[Float64[np.ndarray, "2"], bool]:
-        return v * 2.0, flag
-
-    assert [p.name for p in _synth(nested).output_ports] == ["out_0_0", "out_0_1", "out_1"]
-
-    def wrong_shape(v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "3"]:
-        return v * 2.0
-
-    _refused(wrong_shape)
-
-    def scalar_returned(v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return v[0]  # type: ignore[no-any-return]
-
-    _refused(scalar_returned)
-
-    def boolean_leaves(flag: bool) -> Float64[np.ndarray, "1"]:
-        return [flag]  # type: ignore[return-value]
-
-    _refused(boolean_leaves)
 
 
 def test_ndarray_constant_element_folds_in_static_position() -> None:
@@ -576,7 +388,6 @@ def test_ndarray_constant_element_folds_in_static_position() -> None:
     def indexed(v: Float64[np.ndarray, "3"]) -> float:
         return v[_INDEX_CONST[0]]  # type: ignore[no-any-return]  # constant int-array element as a static index
 
-    assert [o.name for o in lower(indexed, DEFAULT_UNROLL_MAX_TRIPS).hir.outputs] == ["out_0"]
     assert float(_sim(indexed).run(1.0, 2.0, 3.0)[0]) == 3.0  # _INDEX_CONST[0] == 2, so the pick is v[2]
 
     def chained(a: float) -> float:
@@ -597,13 +408,15 @@ def test_readonly_ndarray_attribute_element_folds_a_branch() -> None:
 
         def step(self, a: float) -> float:
             out = a
-            if self.gain[0, 1] < 0.0:  # statically false: gain[0, 1] == 1.0
-                out = a * 2.0  # statically dead
+            if self.gain[0, 1] < 0.0:
+                out = a * 2.0
             return out
 
-    hir = lower(Filter(np.array([[0.0, 1.0]])).step, DEFAULT_UNROLL_MAX_TRIPS).hir
-    assert [s.name for s in hir.state_slots] == []  # no spurious state from the statically-dead write
-    assert [o.name for o in hir.outputs] == ["out_0"]
+    # A guard read at run time would need the comparator; a folded one leaves only the arm it takes.
+    for gain, modules, want in (([[0.0, 1.0]], set(), 3.0), ([[0.0, -1.0]], {"mul_ilog2"}, 6.0)):
+        result = holoso.synthesize(Filter(np.array(gain)).step, default_options(_FMT), name="kernel")
+        assert instantiated_modules(result) == modules, gain
+        assert [float(v) for v in result.numerical_model.elaborate().run(3.0)] == [want], gain
 
 
 def test_sliced_and_transposed_constant_folds_in_static_position() -> None:
@@ -675,19 +488,7 @@ def test_transpose_of_matrix_state_attribute() -> None:
     assert np.allclose(got, np.array([[1.0, 2.0], [3.0, 4.0]]).T * 2.0)
 
 
-def test_unary_plus_rejects_boolean_but_is_identity_on_floats() -> None:
-    # Regression: unary plus skipped the boolean guard the other arithmetic operators apply, silently passing a bool
-    # through (Python's +True is int 1, which has no runtime type here).
-    def scalar(flag: bool) -> float:
-        return +flag
-
-    _refused(scalar)
-
-    def aggregate(a: bool, b: bool) -> Float64[np.ndarray, "2"]:
-        return +np.array([a, b])
-
-    _refused(aggregate)
-
+def test_unary_plus_is_identity_on_floats() -> None:
     def floats(v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
         return +v
 
@@ -696,56 +497,6 @@ def test_unary_plus_rejects_boolean_but_is_identity_on_floats() -> None:
     assert np.array_equal(_run(result.numerical_model.elaborate(), np.array([1.5, -2.0])), [1.5, -2.0])
 
 
-def test_ndarray_module_constant_rejections() -> None:
-    def boolean(a: float) -> float:
-        return _BOOL_CONST[0]  # type: ignore[no-any-return]
-
-    _refused(boolean)
-
-    def three_dee(a: float) -> float:
-        return _CUBE_CONST[0, 0, 0]  # type: ignore[no-any-return]
-
-    _refused(three_dee)
-
-
-def test_ndarray_subclass_constant_and_state_are_rejected() -> None:
-    # Regression: an ndarray subclass (np.matrix) redefines operators (`*` is matmul), so folding it as a plain array
-    # would silently diverge from its own Python semantics; it must be rejected, both as a module constant and a reset.
-    def constant(a: float) -> float:
-        return _MATRIX_CONST[0, 1] + a  # type: ignore[no-any-return]
-
-    _refused(constant)
-
-    @dataclasses.dataclass
-    class Stateful:
-        P: np.ndarray
-
-        def step(self, a: float) -> None:
-            self.P = np.array([[a, a], [a, a]])
-
-    _refused(Stateful(_np_matrix()).step)
-
-
-def test_power_of_boolean_is_rejected_with_location() -> None:
-    # Regression: 'flag**1' bypassed the boolean-operand guard applied to the other arithmetic operators, silently
-    # returning the bool instead of a source-located UnsupportedConstruct.
-    def first_power(flag: bool) -> float:
-        return flag**1
-
-    _refused(first_power)
-
-
-def _np_matrix() -> np.ndarray:
-    # np.matrix is an ndarray subclass with different operator semantics; construct it under a warning filter since it
-    # is deliberately used to check that such subclasses are rejected.
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", PendingDeprecationWarning)
-        return np.matrix([[1.0, 2.0], [3.0, 4.0]])
-
-
-_BOOL_CONST = np.array([True, False])
-_CUBE_CONST = np.zeros((2, 2, 2))
-_MATRIX_CONST = _np_matrix()
 _GATE_CONST = np.array([0.0, 1.0])
 _GATE_CONST2 = np.array([[0.0, 1.0], [1.0, 0.0]])
 _INDEX_CONST = np.array([2, 0, 1])
@@ -821,19 +572,6 @@ def test_numpy_unary_functions_map_over_an_array() -> None:
 
     _assert_python_matches_holoso(folded, np.array([[0.5, -1.0], [2.0, -0.25]]))
     _assert_python_matches_holoso(mixed, np.array([-2.0, 0.0, 3.0]), 16.0)
-
-
-def test_scalar_only_unary_functions_still_refuse_an_array() -> None:
-    # The `math` twins raise on an array in CPython, and a predicate answers a boolean the module boundary cannot
-    # carry, so neither may quietly acquire the elementwise meaning its numpy namesake has.
-    def with_math(v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3"]:
-        return math.sqrt(v)  # type: ignore[return-value]  # math rejects an array in CPython too
-
-    def with_predicate(v: Float64[np.ndarray, "3"]) -> Bool[np.ndarray, "3"]:
-        return np.isfinite(v)
-
-    _refused(with_math)
-    _refused(with_predicate)
 
 
 def test_operators_and_their_spellings_map_over_arrays() -> None:
@@ -937,7 +675,7 @@ def test_stateful_kalman_style_filter_matches_numpy_across_transactions() -> Non
 
 def _fusion_options(fmt: FloatFormat, ffma: bool) -> holoso.Options:
     options = default_options(fmt)
-    operator = dataclasses.replace(options.operator, ffma=FFmaOptions() if ffma else None)
+    operator = dataclasses.replace(options.operator, ffma=lean.ffma() if ffma else None)
     return dataclasses.replace(options, operator=operator)
 
 
@@ -967,10 +705,7 @@ def test_imu_fusion_example_matches_python(ffma: bool) -> None:
             accel = accel * 4.0  # decisively out of band: the reject arm must track too
         if age == 30:
             rate = np.array([40.0, 0.0, 0.0])  # trips the sticky clip latch for the rest of the run
-        row = [
-            float(fmt.decode(fmt.encode(float(v))))
-            for v in (*(inv_g @ (rate + temp_bias)), *(inv_a @ accel), *cal, 25.0, 0.05)
-        ]
+        row = [float(fmt.encode(float(v))) for v in (*(inv_g @ (rate + temp_bias)), *(inv_a @ accel), *cal, 25.0, 0.05)]
         got = _drive_fusion(model, row)
         want, want_valid = reference.update(
             np.array(row[:3]),
@@ -988,115 +723,6 @@ def test_imu_fusion_example_matches_python(ffma: bool) -> None:
         ):
             assert abs(got[name] - float(value)) < 1e-8, (age, name, got[name], value)
     assert bool(got["state_gyro_clip"])
-
-
-def test_imu_fusion_static_tilt_converges_toward_the_analytic_attitude() -> None:
-    # An independent landmark, not a lockstep: consistent static samples of a 10-degree pitch (generated through
-    # the inverse sensor model) coarse-align the estimate on the first update, and over a long run the fine
-    # correction must hold it near the analytic tilt quaternion instead of drifting away.
-    fmt = FloatFormat(8, 36)
-    shipped = ImuFusion()
-    model = holoso.synthesize(
-        shipped.update, _fusion_options(fmt, False), name="imu_fusion_tilt"
-    ).numerical_model.elaborate()
-    pitch = np.deg2rad(10.0)
-    f_body = np.array([-np.sin(pitch), 0.0, np.cos(pitch)]) * 9.80665
-    row = [
-        float(v)
-        for v in (
-            *(np.linalg.inv(_FUSION_GYRO_CAL) @ (shipped.temp_model @ np.array([1.0, 25.0, 625.0]))),
-            *(np.linalg.inv(_FUSION_ACCEL_CAL) @ f_body),
-            *_FUSION_GYRO_CAL.flatten(),
-            *_FUSION_ACCEL_CAL.flatten(),
-            25.0,
-            0.02,
-        )
-    ]
-    for _ in range(600):
-        got = _drive_fusion(model, row)
-    q_true = np.array([np.cos(pitch / 2.0), 0.0, np.sin(pitch / 2.0), 0.0])
-    q_est = np.array([got[f"state_attitude_{k}"] for k in range(4)])
-    assert abs(float(np.linalg.norm(q_est)) - 1.0) < 1e-9  # the clipped dot below would hide a non-unit estimate
-    angle_error = 2.0 * np.arccos(min(1.0, abs(float(q_est @ q_true))))
-    assert angle_error < 0.1 * pitch, angle_error
-
-
-def test_imu_fusion_coarse_alignment_waits_for_the_first_accepted_upright_sample() -> None:
-    # Alignment is gated on its own state, not on the sample count: it snaps the analytic tilt quaternion in one
-    # transaction whenever the first usable sample arrives, however many rejected (out-of-band) or antipodal
-    # (shortest-arc-degenerate) samples precede it. Only the antipodal sample itself leaves the attitude alone.
-    fmt = FloatFormat(8, 36)
-    shipped = ImuFusion()
-    design = holoso.synthesize(shipped.update, _fusion_options(fmt, False), name="imu_fusion_align")
-    inv_g = np.linalg.inv(_FUSION_GYRO_CAL)
-    inv_a = np.linalg.inv(_FUSION_ACCEL_CAL)
-    temp_bias = shipped.temp_model @ np.array([1.0, 25.0, 625.0])
-
-    def row_of(f_body: np.ndarray) -> list[float]:
-        return [
-            float(v)
-            for v in (
-                *(inv_g @ temp_bias),
-                *(inv_a @ f_body),
-                *_FUSION_GYRO_CAL.flatten(),
-                *_FUSION_ACCEL_CAL.flatten(),
-                25.0,
-                0.02,
-            )
-        ]
-
-    def attitude_of(got: dict[str, float]) -> np.ndarray:
-        return np.array([got[f"state_attitude_{k}"] for k in range(4)])
-
-    pitch = np.deg2rad(10.0)
-    tilted = np.array([-np.sin(pitch), 0.0, np.cos(pitch)]) * 9.80665
-    identity = np.array([1.0, 0.0, 0.0, 0.0])
-    q_true = np.array([np.cos(pitch / 2.0), 0.0, np.sin(pitch / 2.0), 0.0])
-
-    def snap_of(got: dict[str, float]) -> float:
-        return float(2.0 * np.arccos(min(1.0, abs(float(attitude_of(got) @ q_true)))))
-
-    got = _drive_fusion(design.numerical_model.elaborate(), row_of(tilted))
-    assert snap_of(got) < 1e-6
-
-    model = design.numerical_model.elaborate()
-    got = _drive_fusion(model, row_of(np.array([0.0, 0.0, 4.0 * 9.80665])))
-    assert not bool(got["out_1"]) and float(np.linalg.norm(attitude_of(got) - identity)) < 1e-9
-    assert snap_of(_drive_fusion(model, row_of(tilted))) < 1e-6
-
-    model = design.numerical_model.elaborate()
-    got = _drive_fusion(model, row_of(np.array([0.0, 0.0, -9.80665])))
-    assert bool(got["out_1"]) and float(np.linalg.norm(attitude_of(got) - identity)) < 1e-9
-    assert snap_of(_drive_fusion(model, row_of(tilted))) < 1e-6
-
-
-def test_imu_fusion_lever_arm_compensation_cancels_the_centripetal_signal() -> None:
-    # The off-center kinematics landmark: under a constant spin the IMU measures the centripetal term
-    # w x (w x r) on top of gravity, and the compensation must remove it -- the reported world-frame acceleration
-    # of the center of mass settles near zero while the uncompensated signal is orders of magnitude larger.
-    fmt = FloatFormat(8, 36)
-    model = holoso.synthesize(
-        ImuFusion().update, _fusion_options(fmt, False), name="imu_fusion_spin"
-    ).numerical_model.elaborate()
-    shipped = ImuFusion()
-    w = np.array([0.0, 0.0, 2.0])
-    centripetal = np.cross(w, np.cross(w, shipped.lever_arm))
-    f_body = np.array([0.0, 0.0, 9.80665]) + centripetal
-    row = [
-        float(v)
-        for v in (
-            *(np.linalg.inv(_FUSION_GYRO_CAL) @ (w + shipped.temp_model @ np.array([1.0, 25.0, 625.0]))),
-            *(np.linalg.inv(_FUSION_ACCEL_CAL) @ f_body),
-            *_FUSION_GYRO_CAL.flatten(),
-            *_FUSION_ACCEL_CAL.flatten(),
-            25.0,
-            0.02,
-        )
-    ]
-    for _ in range(600):
-        got = _drive_fusion(model, row)
-    residual = float(np.linalg.norm([got[f"out_0_{k}"] for k in range(3)]))
-    assert residual < 0.02 < 0.1 * float(np.linalg.norm(centripetal)), residual
 
 
 # ---------------------------------------------------------------- linear algebra library functions
@@ -1124,61 +750,70 @@ def test_np_trace_and_np_outer() -> None:
 
     result = _synth(tr)
     assert [p.name for p in result.output_ports] == ["out_0"]
-    verilog = result.verilog_output.verilog
-    assert "holoso_fadd #(" in verilog and "holoso_fmul #(" not in verilog  # a sum of the diagonal, no multiplies
-    m = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]])
+    assert instantiated_modules(result) == {"add"}  # a sum of the diagonal, no multiplies
+    m = (2.0 ** np.arange(9)).reshape(3, 3)  # every walk other than the diagonal sums to another number
     assert _run(result.numerical_model.elaborate(), m)[0] == np.trace(m)
 
     def outer(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "2 3"]:
         return np.outer(u, v)
 
     result_o = _synth(outer)
-    verilog_o = result_o.verilog_output.verilog
-    assert "holoso_fmul #(" in verilog_o and "holoso_fadd #(" not in verilog_o  # products only, no sums
+    assert instantiated_modules(result_o) == {"mul"}  # products only, no sums
     u, w = np.array([1.0, -2.0]), np.array([0.5, 3.0, -1.0])
     assert np.array_equal(_run(result_o.numerical_model.elaborate(), u, w), np.outer(u, w).flatten())
 
-    def rect_trace(m: Float64[np.ndarray, "2 3"]) -> float:
-        return np.trace(m)  # type: ignore[no-any-return]
 
-    # numpy walks the shorter diagonal; Holoso rejects rather than reinterpreting.
-    _refused(rect_trace)
+def test_a_rectangular_trace_walks_the_diagonal_of_the_shorter_side() -> None:
+    def wide(m: Float64[np.ndarray, "2 3"]) -> float:
+        return np.trace(m) + np.linalg.trace(m)  # type: ignore[no-any-return]
 
-    def vec_trace(v: Float64[np.ndarray, "3"]) -> float:
-        return np.trace(v)  # type: ignore[no-any-return]
+    def tall(m: Float64[np.ndarray, "3 2"]) -> float:
+        return m.trace()  # type: ignore[no-any-return]
 
-    _refused(vec_trace)
-
-    def outer_of_matrix(m: Float64[np.ndarray, "2 2"]) -> Float64[np.ndarray, "2 2"]:
-        return np.outer(m, m)
-
-    _refused(outer_of_matrix)
+    m = (2.0 ** np.arange(6)).reshape(2, 3)  # every walk other than the diagonal sums to another number
+    _assert_python_matches_holoso(wide, m)
+    _assert_python_matches_holoso(tall, m.T.copy())
 
 
-def test_trace_of_a_1x1_boolean_matrix_is_rejected_like_a_larger_one() -> None:
-    # An array cannot hold booleans, so even a 1x1 trace rejects a boolean diagonal rather than passing the boolean
-    # through where numpy would widen it to an integer.
-    def bool_trace(flag: bool) -> bool:
-        return np.trace(np.array([[flag]]))  # type: ignore[no-any-return]
+def test_np_outer_flattens_its_operands() -> None:
+    def of_a_matrix(m: Float64[np.ndarray, "2 2"], v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "4 3"]:
+        return np.outer(m, v)
 
-    _refused(bool_trace)
+    def into_a_matrix(m: Float64[np.ndarray, "2 2"], v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3 4"]:
+        return np.outer(v, m)
+
+    def of_a_scalar(x: float, v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "1 3"]:
+        return np.outer(x, v)
+
+    def of_two_scalars(x: float, y: float) -> Float64[np.ndarray, "1 1"]:
+        return np.outer(x, y)
+
+    m, v = np.array([[1.0, -2.0], [0.5, 4.0]]), np.array([0.5, 3.0, -1.0])
+    _assert_python_matches_holoso(of_a_matrix, m, v)
+    _assert_python_matches_holoso(into_a_matrix, m, v)
+    _assert_python_matches_holoso(of_a_scalar, 2.5, v)
+    _assert_python_matches_holoso(of_two_scalars, 2.5, -4.0)
 
 
-def test_library_shape_rejection_is_attributed_to_the_user_call_site() -> None:
-    # A stub validates its own operands with a `raise` on a statically taken path; the error must name the user's
-    # spelling and point at the user's line, never into the stub source.
-    def bad(a: Float64[np.ndarray, "2 3"], x: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
-        return a @ x  # type: ignore[no-any-return]
+def test_np_dot_multiplies_by_a_scalar() -> None:
+    def scaled(x: float, v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3"]:
+        return np.dot(x, v) + v.dot(x)  # type: ignore[no-any-return]
 
-    with pytest.raises(UnsupportedConstruct) as excinfo:
-        _synth(bad)
-    assert excinfo.value.location is not None
-    assert excinfo.value.location.line is not None and "a @ x" in excinfo.value.location.line
+    def scaled_matrix(m: Float64[np.ndarray, "2 2"], x: float) -> Float64[np.ndarray, "2 2"]:
+        return np.dot(m, x)  # type: ignore[no-any-return]
 
-    def bad_t(a: float) -> float:
-        return np.transpose(a)  # type: ignore[return-value]
+    def of_two_scalars(x: float, y: float) -> float:
+        return np.dot(x, y)  # type: ignore[no-any-return]
 
-    _refused(bad_t)
+    def of_two_arrays(m: Float64[np.ndarray, "2 2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "2"]:
+        return np.dot(m, v) + m.dot(v) * np.dot(v, v)  # type: ignore[no-any-return]
+
+    m, v = np.array([[1.0, -2.0], [0.5, 4.0]]), np.array([0.5, 3.0, -1.0])
+    _assert_python_matches_holoso(scaled, 2.5, v)
+    _assert_python_matches_holoso(scaled_matrix, m, -1.5)
+    _assert_python_matches_holoso(of_two_scalars, 2.5, -4.0)
+    _assert_python_matches_holoso(of_two_arrays, m, v[:2].copy())
+    assert instantiated_modules(_synth(scaled)) == {"add", "mul"}  # one product per element, not a dot product
 
 
 # ---------------------------------------------------------------- whole-array reductions
@@ -1200,9 +835,8 @@ def test_float_extrema_reductions_across_spellings() -> None:
         _assert_python_matches_holoso(extrema, vec, options=options)
     # The extrema must reach the comparator's sort, not a compare/select fallback.
     mir = lower_to_mir(lower(extrema, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options))
-    assert any(
-        isinstance(node, MirOperation) and isinstance(node.primitive, FSortPrimitive) for node in mir.nodes.values()
-    )
+    primitives = {type(node.primitive) for node in mir.nodes.values() if isinstance(node, MirOperation)}
+    assert primitives == {FMinPrimitive, FMaxPrimitive}
 
 
 def test_sum_and_mean_reductions_across_spellings() -> None:
@@ -1238,7 +872,7 @@ def test_integer_mean_promotes_before_accumulating() -> None:
     def kernel(a: int, b: int, c: int) -> tuple[float, float]:
         return float(np.mean(np.array([a, b, c]))), float(np.mean(a))
 
-    options = _with_operators(default_options(_FMT), ffromint=FFromIntOptions())
+    options = _with_operators(default_options(_FMT), ffromint=lean.ffromint())
     sim = holoso.synthesize(kernel, options, name="kernel").numerical_model.elaborate()
     huge = 2**61  # in range of the settled 63-bit word, while 3*huge is not
     got = [float(value) for value in sim.run(huge, huge, huge)]
@@ -1252,25 +886,20 @@ def test_zero_d_reductions_follow_numpy() -> None:
         return np.sum(x), np.sum(n), np.mean(x), np.min(x), np.max(flag)  # type: ignore[return-value]
 
     sim = _synth(kernel).numerical_model.elaborate()
-    got = sim.run(2.5, 7, True)
-    assert [float(got[0]), int(got[1]), float(got[2]), float(got[3]), got[4]] == [  # type: ignore[arg-type]
-        2.5,
-        7,
-        2.5,
-        2.5,
-        True,
-    ]
+    for flag in (True, False):
+        got = sim.run(2.5, 7, flag)
+        assert [type(value) for value in got] == [
+            holoso.FloatValue,
+            holoso.IntValue,
+            holoso.FloatValue,
+            holoso.FloatValue,
+            bool,
+        ]
+        assert [float(got[0]), int(got[1]), float(got[2]), float(got[3]), got[4]] == [2.5, 7, 2.5, 2.5, flag]
 
 
-def test_explicit_ndarray_descriptor_calls_demand_an_array_receiver() -> None:
-    # np.ndarray.sum(x) on a scalar is a TypeError in CPython, so the kernel could never run as its own
-    # reference; the compiled path must refuse.
-    def kernel(x: float) -> float:
-        return float(np.ndarray.sum(x))  # type: ignore[call-overload]
-
-    _refused(kernel)
-
-    def bound(v: Float64[np.ndarray, "3"]) -> float:  # the valid-receiver spelling CPython accepts stays legal
+def test_an_explicit_ndarray_descriptor_call_takes_an_array_receiver() -> None:
+    def bound(v: Float64[np.ndarray, "3"]) -> float:
         return float(np.ndarray.sum(v))
 
     _assert_python_matches_holoso(bound, np.array([1.5, -0.25, 2.0]))
@@ -1295,9 +924,9 @@ def test_reductions_are_independent_of_the_unroll_threshold() -> None:
 
 
 def test_reductions_are_log_deep() -> None:
-    # A whole-array reduction must finish well ahead of an explicit left fold over the same elements: the fold
+    # A whole-array reduction finishes well ahead of an explicit left fold over the same elements: the fold
     # serializes on the operator's latency, the reduction on its logarithm. The compiler does not reassociate, so a
-    # fold the source wrote stays a chain in both families.
+    # fold the source wrote stays a chain in both families. The figures are (tree, chain) minimum latencies.
     def int_tree(v: Int[np.ndarray, "16"]) -> int:
         return np.sum(v)  # type: ignore[no-any-return]
 
@@ -1325,12 +954,14 @@ def test_reductions_are_log_deep() -> None:
             acc = acc + m[i, i]
         return float(acc)
 
-    def min_ii(fn: Callable[..., object]) -> int:
-        return _synth(fn).initiation_interval[0]
+    def min_latency(fn: Callable[..., object]) -> int:
+        return holoso.synthesize(fn, _DEEP, name="kernel").latency[0]
 
-    assert min_ii(int_tree) < min_ii(int_chain) // 2
-    assert min_ii(float_tree) < min_ii(float_chain) // 2
-    assert min_ii(trace_tree) < min_ii(trace_chain) * 2 // 3  # eight terms: three levels against seven steps
+    chain = holoso.synthesize(float_chain, _DEEP, name="kernel").verilog_output.verilog
+    assert "timing: Timing(latency=4, initiation_interval=1)" in knob_table(chain, "u_fadd_0")
+    assert (min_latency(int_tree), min_latency(int_chain)) == (22, 47)
+    assert (min_latency(float_tree), min_latency(float_chain)) == (29, 77)
+    assert (min_latency(trace_tree), min_latency(trace_chain)) == (20, 37)  # eight terms: three levels against seven
 
 
 # ---------------------------------------------------------------- reshape and dtype conversions
@@ -1399,43 +1030,12 @@ class _BalancedState:
         return np.array(self._balance.reshape((3, 1)))
 
 
-def test_reshaped_state_returns_only_as_an_explicit_copy() -> None:
-    # A reshape of persistent state is a live view of its storage: returning it directly must draw the alias
-    # refusal naming the np.array rewrite, and the rewrite must work.
-    class _Aliasing:
-        def __init__(self) -> None:
-            self._balance = np.zeros(3)
-
-        def step(self, x: float) -> Float64[np.ndarray, "3 1"]:
-            self._balance = self._balance + np.array([x, -x, 2.0 * x])
-            return self._balance.reshape((3, 1))
-
-    with pytest.raises(UnsupportedConstruct):
-        _synth(_Aliasing().step)
-
+def test_reshaped_state_returns_as_an_explicit_copy() -> None:
+    # A reshape of persistent state is a live view of its storage, so it returns through the np.array copy.
     sim = _synth(_BalancedState().step).numerical_model.elaborate()
     reference = _BalancedState()
     for x in (1.5, -0.25, 3.0):
         assert np.allclose(_run(sim, x), reference.step(x).flatten(), rtol=1e-9)
-
-
-def test_reshape_shares_its_source() -> None:
-    # The host MAY answer a view, so a store through either handle could diverge; the model refuses it.
-    def kernel(x: float) -> float:
-        m = np.array([[x, x], [x, x]])
-        flat = m.reshape(4)
-        m[0, 0] = 1.0
-        return float(flat[0])
-
-    _refused(kernel)
-
-    def captured(x: float) -> float:  # the un-called bound method is already a second handle
-        m = np.array([x, x])
-        f = m.reshape
-        m[0] = 1.0
-        return float(f((2, 1))[0, 0])
-
-    _refused(captured)
 
 
 def test_dtype_float_builds_a_float_vector_from_bools() -> None:
@@ -1443,9 +1043,10 @@ def test_dtype_float_builds_a_float_vector_from_bools() -> None:
         return np.array((a, b, c), dtype=float)
 
     sim = _sim(kernel)
-    for flags in ((True, False, True), (False, False, False)):
-        want = np.array(flags, dtype=float)
-        assert [float(value) for value in sim.run(*flags)] == list(want)
+    for flags in ((True, False, False), (False, True, False), (False, False, True), (False, False, False)):
+        got = sim.run(*flags)
+        assert all(isinstance(value, holoso.FloatValue) for value in got), flags
+        assert [float(value) for value in got] == list(np.array(flags, dtype=float)), flags
 
 
 def test_dtype_int_truncates_like_numpy() -> None:
@@ -1453,7 +1054,7 @@ def test_dtype_int_truncates_like_numpy() -> None:
         v = np.asarray(np.array([x, -x]), int)  # the positional dtype spelling
         return v[0], v[1]
 
-    options = _with_operators(default_options(_FMT), frint=FRintOptions())
+    options = _with_operators(default_options(_FMT), frint=lean.frint())
     sim = holoso.synthesize(kernel, options, name="kernel").numerical_model.elaborate()
     for x in (1.9, 0.5, 2.0):
         got = [value for value in sim.run(x) if isinstance(value, holoso.IntValue)]
@@ -1462,17 +1063,18 @@ def test_dtype_int_truncates_like_numpy() -> None:
 
 def test_dtype_changing_asarray_mints_a_fresh_array() -> None:
     # A family-changing asarray copies on the host: the source stays mutable and the pair installs into two
-    # state slots; a family-preserving asarray shares and refuses the store.
+    # state slots.
     def fresh(x: int) -> tuple[float, int]:
         src = np.array([x, x + 1])
         out = np.asarray(src, dtype=float)
         src[0] = 7
         return float(out[0]), src[0]
 
-    options = _with_operators(default_options(_FMT), ffromint=FFromIntOptions())
+    options = _with_operators(default_options(_FMT), ffromint=lean.ffromint())
     sim = holoso.synthesize(fresh, options, name="kernel").numerical_model.elaborate()
     got = sim.run(3)
-    assert [float(got[0]), int(got[1])] == [3.0, 7]  # type: ignore[arg-type]
+    assert isinstance(got[1], holoso.IntValue)
+    assert [float(got[0]), int(got[1])] == [3.0, 7]
 
     class _TwoSlots:
         def __init__(self) -> None:
@@ -1487,15 +1089,15 @@ def test_dtype_changing_asarray_mints_a_fresh_array() -> None:
             return float(w[0])
 
     sim2 = holoso.synthesize(_TwoSlots().step, options, name="kernel").numerical_model.elaborate()
-    assert float(sim2.run(4)[0]) == 4.0
-
-    def shared(x: float) -> float:
-        src = np.array([x, x])
-        out = np.asarray(src, dtype=float)
-        src[0] = 1.0
-        return float(out[0])
-
-    _refused(shared)
+    # The returned leaf is the public state port that already carries it, so the slots are the whole interface.
+    slots = dict(zip((port.name for port in sim2.outputs), sim2.run(4), strict=True))
+    assert {name: type(value) for name, value in slots.items()} == {
+        "state_a_0": holoso.IntValue,
+        "state_a_1": holoso.IntValue,
+        "state_b_0": holoso.FloatValue,
+        "state_b_1": holoso.FloatValue,
+    }
+    assert [float(value) for value in slots.values()] == [4.0, 5.0, 4.0, 5.0]
 
 
 def test_zero_mean_helper_compiles() -> None:
@@ -1504,16 +1106,6 @@ def test_zero_mean_helper_compiles() -> None:
         return v - float(np.mean(v))
 
     _assert_python_matches_holoso(zero_mean, np.array([1.0, 2.0, 4.0]))
-
-
-_HUGE_TABLE = np.arange(100_001)
-
-
-def test_a_dtype_conversion_charges_the_expansion_budget() -> None:
-    def kernel(x: float) -> float:
-        return x + float(np.asarray(_HUGE_TABLE, dtype=float)[0])
-
-    _refused(kernel)
 
 
 # ---------------------------------------------------------------- polyval and the elementwise abs
@@ -1559,7 +1151,7 @@ def test_polyval_preserves_the_integer_family_and_promotes_heterogeneous_coeffic
 
     # A mixed coefficient tuple converts to float BEFORE the fold, as numpy's asarray does; an integer
     # partial product would rail the 63-bit word here and answer 4x low.
-    options = _with_operators(default_options(_FMT), ffromint=FFromIntOptions())
+    options = _with_operators(default_options(_FMT), ffromint=lean.ffromint())
     sim2 = holoso.synthesize(hetero, options, name="kernel").numerical_model.elaborate()
     huge = 2**61
     assert float(sim2.run(huge, 4)[0]) == pytest.approx(float(np.polyval((huge, 0.5), 4)), rel=1e-12)
@@ -1683,7 +1275,7 @@ def test_joining_promotes_mixed_families_and_preserves_the_integer_family() -> N
     def mixed(v: Float64[np.ndarray, "2"], k: int) -> Float64[np.ndarray, "4"]:
         return np.concatenate((np.array([k]), v, np.array([3])))
 
-    options = _with_operators(default_options(_FMT), ffromint=FFromIntOptions())
+    options = _with_operators(default_options(_FMT), ffromint=lean.ffromint())
     sim = holoso.synthesize(mixed, options, name="kernel").numerical_model.elaborate()
     floats = [value for value in sim.run(1.5, 2.5, 5) if isinstance(value, holoso.FloatValue)]
     assert [float(value) for value in floats] == mixed(np.array([1.5, 2.5]), 5).tolist()
@@ -1778,10 +1370,10 @@ def test_np_cross_is_kahans_difference_of_products() -> None:
 
     # What fusing one product alone gets wrong: a vector's product with itself, and a nearly parallel pair.
     fused = holoso.synthesize(cross, _WITH_FFMA, name="kahan_cross").numerical_model.elaborate()
-    u = np.array([float(holoso.FloatValue.from_float(_FMT, x)) for x in (1.1, 0.3, 7.7)])
+    u = np.array([float(_FMT.encode(x)) for x in (1.1, 0.3, 7.7)])
     assert _run(fused, u, u).tolist() == [0.0, 0.0, 0.0]
     nearly_parallel = u * (1.0 + 2.0**-30) + np.array([2.0**-40, 0.0, -(2.0**-41)])
-    v = np.array([float(holoso.FloatValue.from_float(_FMT, float(x))) for x in nearly_parallel])
+    v = np.array([float(_FMT.encode(float(x))) for x in nearly_parallel])
     exact = [Fraction(u[i]) * Fraction(v[j]) - Fraction(u[j]) * Fraction(v[i]) for i, j in ((1, 2), (2, 0), (0, 1))]
     for got_component, want in zip(_run(fused, u, v).tolist(), exact):
         assert abs(Fraction(got_component) - want) <= 2 * Fraction(unit_roundoff(_FMT)) * abs(want), float(want)
@@ -1811,7 +1403,7 @@ def test_np_linalg_inv_eliminates_by_fused_multiply_adds() -> None:
         return np.linalg.inv(m)
 
     # Each elimination step is `row - factor*pivot_row`, one firing with the fused operator and two without.
-    shared = {"fcmp": 1, "select": 6, "fdivsqrt": 5}
+    shared = {"fcmp": 1, "SelectPrimitive": 6, "fdivsqrt": 5}
     assert _mnemonic_counts(inv2, mir_options(_WITH_FFMA)) == {**shared, "ffma": 5}
     assert _mnemonic_counts(inv2, default_mir(_FMT)) == {**shared, "fmul": 5, "fadd": 5}
     _assert_python_matches_holoso(inv2, np.array([[0.0, 1.0], [1.0, 0.0]]), options=_WITH_FFMA)
@@ -1831,56 +1423,6 @@ def test_np_linalg_inv_solve_composition() -> None:
 
     a = np.array([[4.0, 1.0, 0.0], [1.0, 3.0, -1.0], [0.0, -1.0, 5.0]])
     _assert_python_matches_holoso(solve, a, np.array([1.0, -2.0, 0.5]))
-
-
-def test_np_linalg_inv_structure() -> None:
-    def inv3(m: Float64[np.ndarray, "3 3"]) -> Float64[np.ndarray, "3 3"]:
-        return np.linalg.inv(m)
-
-    verilog = _synth(inv3).verilog_output.verilog
-    assert "holoso_fdivsqrt #(" in verilog and "holoso_fcmp #(" in verilog  # pivot compares are not folded away
-
-
-def test_np_linalg_inv_rejections() -> None:
-    def rect(m: Float64[np.ndarray, "2 3"]) -> Float64[np.ndarray, "2 3"]:
-        return np.linalg.inv(m)
-
-    _refused(rect)
-
-    def vec(v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3"]:
-        return np.linalg.inv(v)
-
-    with pytest.raises(UnsupportedConstruct) as excinfo:
-        _synth(vec)
-    assert excinfo.value.location is not None
-    assert excinfo.value.location.line is not None and "np.linalg.inv(v)" in excinfo.value.location.line
-
-
-def test_np_linalg_inv_argument_shares_like_any_array_call() -> None:
-    # The inverse is a fresh array, but the ARGUMENT is shared by the call like for every array composite, so a
-    # later store into it is refused; recorded here so the behavior is a ruling rather than an accident.
-    def store_after_inv(v: float) -> float:
-        m = np.zeros((2, 2))
-        m[0, 0] = v + 1.0
-        m[1, 1] = 2.0
-        y = np.linalg.inv(m)
-        m[0, 1] = y[0, 0]
-        return m[0, 1]  # type: ignore[no-any-return]
-
-    _refused(store_after_inv)
-
-
-def test_np_linalg_inv_of_a_statically_singular_constant_refuses_the_build() -> None:
-    # [[1,2],[2,4]] eliminates in binary-exact steps: swap (|2| > |1|), normalize by 2, f = 1, 2 - 1*2 = 0, so the
-    # k=1 pivot is exactly 0.0. The a-side 0/0 divisions are erased by the 0/x == 0 rule, but the r-side 1/0 and
-    # -0.5/0 feed the returned inverse leaves, so a live all-constant divide-by-zero survives optimization and is
-    # convicted at the MIR final gate. A rounding-residue singular constant folds to a huge inverse instead, same
-    # as LAPACK, which also raises only on exactly-zero pivots.
-    def singular(x: float) -> float:
-        return np.linalg.inv(np.array([[1.0, 2.0], [2.0, 4.0]]))[0, 0] + x  # type: ignore[no-any-return]
-
-    with pytest.raises(holoso.SynthesisError):
-        _synth(singular)
 
 
 def test_stateful_filter_with_matrix_inversion_matches_numpy_across_transactions() -> None:

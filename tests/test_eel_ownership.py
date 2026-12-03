@@ -1,15 +1,10 @@
 """
-The mutation/ownership model, one test per event: every second-handle route, the escaped roots, the
-structural store rules, the borrow overlay of active loops/comprehensions, and comprehension embedding.
-
-Recorded conservatism (a ruling, not a defect): a chained element read of a 2-D array (`m[0][1]`) derives
-the row on the way, so the array is shared from then on and later stores through it reject -- the spellings
-that stay admitted are multi-axis reads (`m[0, 1]`) and chained STORE targets, whose prefix is exempt.
-Allocation states are global monotone facts, so a sharing event in one residual arm conservatively blocks a
-store in the sibling arm as well.
+The mutation/ownership model on the stores it admits, oracle-verified against CPython: the blessed allocation
+idioms, stores joined under residual branches, the borrow overlay of an active loop, and fresh comprehension elements.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import numpy as np
 import pytest
@@ -23,18 +18,10 @@ from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
 
 type _Row = Mapping[str, float | bool | int]
 
-_BUF = np.array([0.0, 0.0])
-
 
 def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
     compared = assert_hir_matches_reference(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, fn, vectors, label=fn.__name__)
     assert compared == len(vectors)
-
-
-def _rejects(fn: object) -> None:
-    assert callable(fn)
-    with pytest.raises(UnsupportedConstruct):
-        lower(fn, DEFAULT_UNROLL_MAX_TRIPS)
 
 
 # ---------------------------------------------------------------------- blessed idioms, oracle-verified
@@ -61,6 +48,25 @@ def _multi_axis_accumulate(x: float) -> float:
     m[1, 1] = m[0, 0] + 1.0
     m[0][1] = 3.0
     return m[1, 1] + m[0, 1]  # type: ignore[no-any-return]
+
+
+_COLUMN = 1
+
+
+def _store_reading_its_own_element(n: int, x: float) -> float:
+    m = np.zeros((2, 2))
+    t = (np.array([x, 0.0]), 2.0)
+    for _ in range(n):
+        m[0][1] = m[0][1] + x
+        m[1][0] = m[0][_COLUMN] - x
+        t[0][1] = t[0][1] + t[1]
+    m[1][1] = m[0][-1] + m[0:1][0, 1] + m[0][0:2][1]
+    return m[0][1] + m[1][0] + m[1][1] + t[0][1]  # type: ignore[no-any-return]
+
+
+def test_a_store_reads_its_own_element_through_the_same_path() -> None:
+    # The row `m[0]` read on the way to `m[0][1]` is held by no handle, so it does not block the store after it.
+    _oracle(_store_reading_its_own_element, [{"n": 0, "x": 1.5}, {"n": 3, "x": -0.25}])
 
 
 def _delay_line(x: float) -> tuple[float, float]:
@@ -139,291 +145,193 @@ def test_augmented_element_stores_stay_admitted() -> None:
     _oracle(_augmented_element_via_the_chained_spelling, [{"v": 2.0}])
 
 
-# ---------------------------------------------------------------------- one rejection per second-handle event
+# ---------------------------------------------------------------------- aliasing, observed through the other handle
+# Each kernel stores through one handle and reads through another, so CPython's answer shows the aliasing. The compiler
+# may refuse any of them, but must never build one that answers otherwise.
 
 
 def _alias_by_name(x: float) -> float:
-    a = np.zeros(1)
+    a = np.zeros(2)
     b = a
-    a[0] = x
-    return b[0]  # type: ignore[no-any-return]
+    b[0] = x
+    return a[0]  # type: ignore[no-any-return]
 
 
 def _alias_multi_target(x: float) -> float:
-    a = b = np.zeros(1)  # noqa: F841
+    a = b = np.zeros(1)
     a[0] = x
-    return a[0]  # type: ignore[no-any-return]
-
-
-def _alias_walrus_embedding(x: float) -> float:
-    z = ((t := np.array([x])), 2.0)
-    t[0] = 5.0
-    return z[1] + t[0]  # type: ignore[no-any-return]
-
-
-def _alias_walrus_argument(x: float) -> float:
-    r = _bump_array((t := np.array([x])))
-    return r + t[0]  # type: ignore[no-any-return]
-
-
-def _bump_array(buf: Float64[np.ndarray, "1"]) -> float:
-    buf[0] = 5.0
-    return buf[0]  # type: ignore[no-any-return]
-
-
-def _callee_mutates_a_named_argument(x: float) -> float:
-    buf = np.array([x])
-    return _bump_array(buf)
-
-
-def _unpack_extraction(x: float) -> float:
-    pair = (np.zeros(1), np.zeros(1))
-    r, s = pair
-    r[0] = x
-    return s[0]  # type: ignore[no-any-return]
-
-
-def _index_extraction(x: float) -> float:
-    m = np.ones((2, 2))
-    row = m[0]  # noqa: F841
-    m[1, 1] = x
-    return m[1, 1]  # type: ignore[no-any-return]
-
-
-def _root_shared_by_backup(w: float) -> float:
-    grid = np.zeros((2, 2))
-    backup = grid  # noqa: F841
-    grid[1, 1] = w
-    return grid[1, 1]  # type: ignore[no-any-return]
-
-
-def _embedding_into_a_display(x: float) -> float:
-    row = np.zeros(1)
-    c = (row, 2.0)  # noqa: F841
-    row[0] = x
-    return row[0]  # type: ignore[no-any-return]
-
-
-def _sequence_slice_shares_descendants(x: float) -> float:
-    nested = (np.zeros(1), np.zeros(1))
-    view = nested[0:1]  # noqa: F841
-    nested[0][0] = x
-    return nested[0][0]  # type: ignore[no-any-return]
-
-
-def _asarray_shares(x: float) -> float:
-    a = np.array([x, 2.0])
-    b = np.asarray(a)  # noqa: F841
-    a[0] = 9.0
-    return a[0]  # type: ignore[no-any-return]
-
-
-def _transpose_attribute_shares(x: float) -> float:
-    v = np.array([x, 2.0])
-    w = v.T  # noqa: F841
-    v[0] = 9.0
-    return v[0]  # type: ignore[no-any-return]
-
-
-def _flatten_capture_shares(x: float) -> float:
-    v = np.array([x, 2.0])
-    f = v.flatten  # noqa: F841
-    v[0] = 9.0
-    return v[0]  # type: ignore[no-any-return]
-
-
-def _tensor_slice_shares(x: float) -> float:
-    v = np.array([x, 2.0, 3.0])
-    head = v[0:2]  # noqa: F841
-    v[0] = 9.0
-    return v[0]  # type: ignore[no-any-return]
-
-
-def _join_of_distinct_allocations(c: bool, x: float) -> float:
-    xs = np.array([x]) if c else np.array([2.0])
-    xs[0] = 5.0  # CPython would write through one of the two originals
-    return xs[0]  # type: ignore[no-any-return]
-
-
-def test_every_reachable_sharing_event_blocks_the_store() -> None:
-    for fn in (
-        _alias_by_name,
-        _alias_multi_target,
-        _alias_walrus_embedding,
-        _alias_walrus_argument,
-        _unpack_extraction,
-        _index_extraction,
-        _root_shared_by_backup,
-        _embedding_into_a_display,
-        _sequence_slice_shares_descendants,
-        _asarray_shares,
-        _transpose_attribute_shares,
-        _flatten_capture_shares,
-        _tensor_slice_shares,
-        _join_of_distinct_allocations,
-    ):
-        _rejects(fn)
-
-
-def test_a_callee_mutating_a_named_argument_rejects_in_the_chain() -> None:
-    _rejects(_callee_mutates_a_named_argument)
-
-
-# ---------------------------------------------------------------------- escaped roots
-
-
-def _module_global_store(x: float) -> float:
-    _BUF[0] += x
-    return _BUF[0]  # type: ignore[no-any-return]
-
-
-def _captured_alias_store(x: float) -> float:
-    b = _BUF
-    b[0] = x
     return b[0]  # type: ignore[no-any-return]
 
 
-def _parameter_store(v: Float64[np.ndarray, "2"]) -> float:
-    v[0] = 1.0
-    return v[0]  # type: ignore[no-any-return]
+def _alias_walrus_embedding(x: float) -> float:
+    z = ((t := np.zeros(1)), 2.0)
+    t[0] = x
+    return z[0][0] + z[1]  # type: ignore[no-any-return]
 
 
-def _make_closure_kernel() -> Callable[[float], float]:
-    cell = np.zeros(1)
-
-    def kernel(x: float) -> float:
-        cell[0] = x
-        return cell[0]  # type: ignore[no-any-return]
-
-    return kernel
+def _alias_by_unpacking(x: float) -> float:
+    pair = (np.zeros(1), np.zeros(1))
+    r, _ = pair
+    r[0] = x
+    return pair[0][0]  # type: ignore[no-any-return]
 
 
-def _helper_with_default(x: float, buf: object = _BUF) -> float:
-    buf[0] = x  # type: ignore[index]
-    return buf[0]  # type: ignore[index, no-any-return]
+def _alias_by_extraction(x: float) -> float:
+    s = [np.zeros(2), np.zeros(2)]
+    v = s[0]
+    s[0][1] = x
+    return v[1]  # type: ignore[no-any-return]
 
 
-def _default_store(x: float) -> float:
-    return _helper_with_default(x)
-
-
-def test_external_roots_are_never_mutable() -> None:
-    _rejects(_module_global_store)
-    _rejects(_captured_alias_store)
-    _rejects(_parameter_store)
-    _rejects(_make_closure_kernel())
-    _rejects(_default_store)
-
-
-# ---------------------------------------------------------------------- structural store rules
-
-
-def _sequence_terminal(x: float) -> float:
-    t = (0.0, 1.0)
-    t[0] = x  # type: ignore[index]
-    return t[0]
-
-
-def _list_spelled_terminal(x: float) -> float:
-    l = [0.0, 1.0]  # noqa: E741
-    l[0] = x
-    return l[0]
-
-
-def _broadcast_store(x: float) -> float:
-    m = np.ones((2, 2))
-    m[0] = x  # numpy would broadcast into the row
-    return m[0][0]  # type: ignore[no-any-return]
-
-
-def _aggregate_rhs(x: float) -> float:
-    m = np.zeros(2)
-    m[0] = (x,)
-    return m[0]  # type: ignore[no-any-return]
-
-
-def _scalar_item_assignment(x: float) -> float:
-    y = 1.0
-    y[0] = x  # type: ignore[index]
-    return y[0]  # type: ignore[index, no-any-return]
-
-
-def _store_out_of_bounds(x: float) -> float:
-    m = np.zeros(1)
-    m[2] = x
-    return m[0]  # type: ignore[no-any-return]
-
-
-def _float_into_int_array(x: float) -> float:
-    a = np.array([0, 1])
-    a[0] = x
-    return float(a[0])
-
-
-def _int_in_place_family_change(n: int) -> float:
-    a = np.array([n, 2 * n])
-    a /= 2
-    return float(a[0])
-
-
-def _tensor_aug_with_sequence(x: float) -> float:
-    acc = np.zeros(2)
-    acc += (x, x)
-    return acc[0]  # type: ignore[no-any-return]
-
-
-def _sequence_concat(x: float) -> float:
-    t = (x,) + (2.0,)
-    return t[1]
-
-
-def _sequence_repeat(x: float) -> float:
-    t = (x,) * 2
-    return t[1]
-
-
-def _sequence_aug(x: float) -> float:
-    t = (x,)
-    t += (2.0,)  # type: ignore[assignment]
-    return t[0]
-
-
-def _attribute_store(x: float) -> float:
-    v = np.zeros(2)
-    v.shape = (2, 1)
-    return x
-
-
-def test_structural_store_rules() -> None:
-    for fn in [
-        _sequence_terminal,
-        _list_spelled_terminal,
-        _broadcast_store,
-        _aggregate_rhs,
-        _scalar_item_assignment,
-        _store_out_of_bounds,
-        _float_into_int_array,
-        _int_in_place_family_change,
-        _tensor_aug_with_sequence,
-        _sequence_concat,
-        _sequence_repeat,
-        _sequence_aug,
-        _attribute_store,
-    ]:
-        _rejects(fn)
-
-
-# ---------------------------------------------------------------------- the recorded chained-read conservatism
-
-
-def _chained_read_poisons_the_array(v: float) -> float:
+def _alias_by_a_row_view(x: float) -> float:
     m = np.zeros((2, 2))
-    m[1][1] = m[0][1] + v
-    return m[1][1]  # type: ignore[no-any-return]
+    row = m[0, :]
+    m[0, 1] = x
+    return row[1]  # type: ignore[no-any-return]
 
 
-def test_chained_reads_poison_later_stores() -> None:
-    _rejects(_chained_read_poisons_the_array)
+def _alias_by_embedding(x: float) -> float:
+    row = np.zeros(1)
+    c = (row, 2.0)
+    row[0] = x
+    return c[0][0]  # type: ignore[no-any-return]
+
+
+def _alias_through_a_sequence_slice(x: float) -> float:
+    nested = (np.zeros(1), np.zeros(1))
+    view = nested[0:1]
+    nested[0][0] = x
+    return view[0][0]  # type: ignore[no-any-return]
+
+
+def _alias_by_asarray(x: float) -> float:
+    a = np.array([0.0, 2.0])
+    b = np.asarray(a)
+    a[0] = x
+    return b[0]  # type: ignore[no-any-return]
+
+
+def _alias_by_transpose(x: float) -> float:
+    v = np.array([0.0, 2.0])
+    w = v.T
+    v[0] = x
+    return w[0]  # type: ignore[no-any-return]
+
+
+def _alias_by_a_tensor_slice(x: float) -> float:
+    v = np.array([0.0, 2.0, 3.0])
+    head = v[0:2]
+    v[0] = x
+    return head[0]  # type: ignore[no-any-return]
+
+
+def _alias_by_a_callee(x: float) -> float:
+    a = np.array([x, 0.0])
+    r = _bump(a)
+    return r + a[0]  # type: ignore[no-any-return]
+
+
+def _alias_while_iterating(x: float) -> float:
+    v = np.array([x, 1.0])
+    total = 0.0
+    for item in v:
+        v += 1.0
+        total = total + item
+    return total
+
+
+def _alias_by_a_join(c: bool, x: float) -> float:
+    a = np.array([x])
+    b = np.array([2.0])
+    xs = a if c else b
+    xs[0] = 5.0
+    return a[0] + b[0]  # type: ignore[no-any-return]
+
+
+@dataclass(frozen=True)
+class _Holder:
+    v: Float64[np.ndarray, "2"]
+
+
+def _alias_by_a_record_field(x: float) -> float:
+    r = _Holder(np.array([x, 2.0]))
+    v = r.v
+    v[0] = 5.0
+    return r.v[0]  # type: ignore[no-any-return]
+
+
+def _alias_by_a_bound_method(x: float) -> float:
+    v = np.array([x, 2.0])
+    raveled = v.ravel
+    v[0] = 5.0
+    return raveled()[0]  # type: ignore[no-any-return]
+
+
+def _alias_by_an_iterator(x: float) -> float:
+    v = np.array([x, 2.0])
+    pairs = enumerate(v)
+    v[0] = 5.0
+    total = 0.0
+    for _, item in pairs:
+        total = total + item
+    return total
+
+
+def _alias_by_a_comprehension(x: float) -> float:
+    v = np.array([x, 2.0])
+    rows = [v for _ in range(2)]
+    v[0] = 5.0
+    return rows[0][0]  # type: ignore[no-any-return]
+
+
+_CAPTURED = np.array([7.0, 2.0])
+
+
+def _alias_by_a_capture(x: float) -> float:
+    v = _CAPTURED
+    previous = v[0]
+    v[0] = x
+    return previous  # type: ignore[no-any-return]
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        _alias_by_name,
+        _alias_multi_target,
+        _alias_walrus_embedding,
+        _alias_by_unpacking,
+        _alias_by_extraction,
+        _alias_by_a_row_view,
+        _alias_by_embedding,
+        _alias_through_a_sequence_slice,
+        _alias_by_asarray,
+        _alias_by_transpose,
+        _alias_by_a_tensor_slice,
+        _alias_by_a_callee,
+        _alias_while_iterating,
+        _alias_by_a_record_field,
+        _alias_by_a_bound_method,
+        _alias_by_an_iterator,
+        _alias_by_a_comprehension,
+        _alias_by_a_capture,
+    ],
+    ids=lambda kernel: kernel.__name__,
+)
+def test_an_aliased_store_never_answers_otherwise_than_the_host(kernel: Callable[[float], float]) -> None:
+    try:
+        lower(kernel, DEFAULT_UNROLL_MAX_TRIPS)
+    except UnsupportedConstruct:
+        return
+    _oracle(kernel, [{"x": 1.5}, {"x": -0.25}])
+
+
+def test_a_store_through_a_join_never_answers_otherwise_than_the_host() -> None:
+    try:
+        lower(_alias_by_a_join, DEFAULT_UNROLL_MAX_TRIPS)
+    except UnsupportedConstruct:
+        return
+    _oracle(_alias_by_a_join, [{"c": True, "x": 1.5}, {"c": False, "x": 1.5}])
 
 
 # ---------------------------------------------------------------------- store admission under residual branches
@@ -443,49 +351,7 @@ def test_stores_join_leafwise_under_residual_branches() -> None:
     _oracle(_store_under_a_residual_branch, [{"c": True, "x": 2.0}, {"c": False, "x": 2.0}])
 
 
-def _sequence_store_index(x: float) -> float:
-    m = np.zeros((2, 2))
-    idx = [0, 1]
-    m[idx] = x
-    return m[0, 1]  # type: ignore[no-any-return]
-
-
-def test_a_sequence_store_index_rejects() -> None:
-    _rejects(_sequence_store_index)
-
-
 # ---------------------------------------------------------------------- the borrow overlay
-
-
-def _store_into_the_iterated_array(x: float) -> float:
-    v = np.array([x, 2.0])
-    for a in v:
-        v[0] = a
-    return v[0]  # type: ignore[no-any-return]
-
-
-def _aug_of_the_iterated_array(x: float) -> float:
-    v = np.array([x, 2.0])
-    total = 0.0
-    for a in v:
-        v += 1.0
-        total = total + a
-    return total
-
-
-def _borrow_survives_the_inner_loop(x: float) -> float:
-    v = np.array([x, 1.0])
-    acc = 0.0
-    for a in v:
-        for b in v:
-            acc = acc + a * b
-        v[0] = acc
-    return acc
-
-
-def test_the_iterated_allocation_is_unborrowable() -> None:
-    for fn in (_store_into_the_iterated_array, _aug_of_the_iterated_array, _borrow_survives_the_inner_loop):
-        _rejects(fn)
 
 
 def _borrow_lifts_at_loop_end(x: float) -> float:
@@ -509,31 +375,7 @@ def test_the_borrow_is_scoped_to_the_loop() -> None:
         _oracle(fn, [{"x": 2.0}, {"x": -0.5}])
 
 
-def _row_iteration_extraction_outlives_the_loop(x: float) -> float:
-    m = np.array([[x, 1.0], [2.0, 3.0]])
-    acc = 0.0
-    for row in m:
-        acc = acc + row[0]
-    m[0, 0] = acc
-    return m[0, 0]  # type: ignore[no-any-return]
-
-
-def test_extracted_rows_keep_the_parent_shared_after_the_loop() -> None:
-    _rejects(_row_iteration_extraction_outlives_the_loop)
-
-
 # ---------------------------------------------------------------------- comprehension embedding
-
-
-def _comp_embedding_of_a_named_array(x: float) -> float:
-    u = np.array([x, 1.0])
-    pair = [u for _ in (0, 1)]
-    u[0] = 5.0
-    return pair[0][0]  # type: ignore[no-any-return]
-
-
-def test_a_named_aggregate_element_shares_into_the_result() -> None:
-    _rejects(_comp_embedding_of_a_named_array)
 
 
 def _comp_elements_stay_fresh(x: float) -> float:

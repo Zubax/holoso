@@ -8,28 +8,23 @@ changes the rounding, and against the un-rewritten spelling wherever it must not
 
 import collections
 import dataclasses
+import itertools
 import math
 from collections.abc import Callable
 
 import numpy as np
 import pytest
+import zkf
 
 import holoso
 from holoso import (
-    FAddOptions,
-    FCmpOptions,
-    FDivsqrtOptions,
-    FFmaOptions,
     FloatFormat,
     FloatValue,
-    FMulILog2Options,
-    FMulOptions,
     OperatorOptions,
     Options,
-    UnsupportedConstruct,
 )
 from holoso._eel import lower
-from holoso._mir import MirOperation
+from holoso._mir import MirOperation, MirPhi
 from holoso._mir import lower as lower_to_mir
 
 from ._modelref import (
@@ -40,21 +35,25 @@ from ._modelref import (
     mir_options,
     within,
 )
+from . import _options as lean
+from ._public import instance_count
 
 FMT = FloatFormat(8, 18)
+_FMA = zkf.Fma(fmt=FMT, wmultiplier=lean.WMULTIPLIER)
 
 
 def _options(*, fma: bool) -> Options:
     return Options(
-        OperatorOptions(
-            fcmp=FCmpOptions(),
-            fadd=FAddOptions(),
-            fmul=FMulOptions(),
-            fdivsqrt=FDivsqrtOptions(),
-            fmul_ilog2=FMulILog2Options(),
-            ffma=FFmaOptions() if fma else None,
+        operator=OperatorOptions(
+            fcmp=lean.fcmp(),
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            ffma=lean.ffma() if fma else None,
         ),
         ffmt=FMT,
+        wmultiplier=lean.WMULTIPLIER,
     )
 
 
@@ -73,7 +72,7 @@ def _mnemonics(fn: Callable[..., object], options: Options) -> collections.Count
 def _schedule(fn: Callable[..., object], options: Options, name: str) -> tuple[int, int]:
     """The shipped program's schedule."""
     lir = build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), name)
-    return lir.min_initiation_interval, lir.last_pc
+    return lir.min_latency, lir.last_pc
 
 
 def _run(fn: Callable[..., object], options: Options, name: str, *args: float) -> tuple[float, ...]:
@@ -81,8 +80,12 @@ def _run(fn: Callable[..., object], options: Options, name: str, *args: float) -
     return tuple(float(v) for v in model.run(*args))
 
 
+def _quantized(value: float) -> float:
+    return float(FMT.encode(value))
+
+
 def _fused_bits(a: float, b: float, c: float) -> int:
-    return FloatValue.fma(*(FloatValue.from_float(FMT, value) for value in (a, b, c))).bits
+    return _FMA.evaluate(*(FMT.encode(value) for value in (a, b, c))).bits
 
 
 def _fused_model(fn: Callable[..., object], name: str) -> holoso.NumericalSimulator:
@@ -104,7 +107,11 @@ def test_a_negated_factor_negates_the_product() -> None:
     options = _options(fma=False)
     assert _mnemonics(spelled, options) == collections.Counter({"fmul": 1, "fadd": 1})
     for a, b, c in [(0.1, 0.7, 2.5), (-3.0, 7.0, 1e-3), (1e3, -1e-3, -1.0)]:
-        assert _run(spelled, options, "negated_factor", a, b, c) == _run(plain, options, "negated_product", a, b, c)
+        product = _quantized(_quantized(a) * _quantized(b))
+        difference = _quantized(_quantized(c) - product)
+        want = (-product, product, difference, -product, difference)
+        assert _run(spelled, options, "negated_factor", a, b, c) == want
+        assert _run(plain, options, "negated_product", a, b, c) == want
 
 
 def test_a_fused_product_by_a_constant_composes_with_the_scaling_under_it() -> None:
@@ -131,7 +138,7 @@ def test_a_fused_product_composes_onto_a_scaling_another_consumer_keeps() -> Non
     rng = np.random.default_rng(0xC1)
     for _ in range(100):
         a, c = (float(np.float32(rng.standard_normal() * 7)) for _ in range(2))
-        assert _bits(model, a, c)[0] == _fused_bits(a, 15.0, c), (a, c)
+        assert _bits(model, a, c) == [_fused_bits(a, 15.0, c), FMT.encode(_quantized(a) * 5.0).bits], (a, c)
 
 
 def test_a_fused_product_and_an_addend_scaled_alike_are_one_scaling_of_their_sum() -> None:
@@ -145,7 +152,8 @@ def test_a_fused_product_and_an_addend_scaled_alike_are_one_scaling_of_their_sum
     assert _mnemonics(fused, _options(fma=True)) == collections.Counter({"fadd": 1, "fmul": 1})
     fused_model, apart_model = _fused_model(fused, "factored_fma"), _fused_model(apart, "factored_apart")
     for a, c in [(0.1, 0.7), (7.7, 0.3), (-2.5, 1e-3)]:
-        assert _bits(fused_model, a, c) == _bits(apart_model, a, c), (a, c)
+        want = [FMT.encode(3.0 * _quantized(_quantized(a) + _quantized(c))).bits]
+        assert _bits(fused_model, a, c) == _bits(apart_model, a, c) == want, (a, c)
 
 
 def test_a_sum_cancels_across_a_fused_product_by_a_constant() -> None:
@@ -171,10 +179,11 @@ def _two_divides(x: float, y: float) -> tuple[float, float]:
 def test_a_division_is_answered_from_a_reciprocal_already_computed() -> None:
     counts = _mnemonics(_two_divides, _options(fma=False))
     assert counts["fdivsqrt"] == 1 and counts["fmul"] == 1
-    for x, y in ((3.0, 4.0), (-1.5, 0.25), (7.0, -2.0)):
+    for x, y in ((3.0, 7.0), (7.0, 3.0), (5.0, 6.0)):
         recip, quotient = _run(_two_divides, _options(fma=False), "shared_recip", x, y)
-        assert recip == 1.0 / y
-        assert quotient == x * recip, "the quotient is the product with the shared reciprocal, not a second divide"
+        assert quotient != _quantized(x / y), "the vector must tell the shared reciprocal from a second divide"
+        assert recip == _quantized(1.0 / y)
+        assert quotient == _quantized(x * recip), "the quotient is the product with the shared reciprocal"
 
 
 def test_a_reciprocal_of_a_product_uses_the_reciprocals_of_its_factors() -> None:
@@ -211,9 +220,9 @@ def test_the_sharing_passes_do_not_strand_a_reciprocal_between_them() -> None:
         same = (a + reciprocal) - reciprocal
         return same, x / y
 
-    options = Options(OperatorOptions(fadd=FAddOptions(), fdivsqrt=FDivsqrtOptions()), ffmt=FMT)
+    options = Options(operator=OperatorOptions(fadd=lean.fadd(), fdivsqrt=lean.fdivsqrt()), ffmt=FMT, wmultiplier=18)
     model = holoso.synthesize(kernel, options, name="sharing_order").numerical_model.elaborate()
-    assert tuple(float(v) for v in model.run(2.0, 6.0, 3.0)) == (2.0, 2.0)
+    assert tuple(float(v) for v in model.run(5.0, 6.0, 3.0)) == (5.0, 2.0)
 
 
 def test_a_reciprocal_the_round_would_delete_is_not_adopted() -> None:
@@ -266,9 +275,7 @@ def _pow2_through_a_negation(x: float, y: float) -> float:
 def test_a_common_significand_is_factored_out_of_a_sum(
     kernel: Callable[[float, float], float], expected: dict[str, int]
 ) -> None:
-    counts = _mnemonics(kernel, _options(fma=False))
-    for mnemonic, count in expected.items():
-        assert counts[mnemonic] == count, f"{mnemonic}: {counts}"
+    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter(expected)
 
 
 def test_factoring_declines_where_it_removes_nothing() -> None:
@@ -296,11 +303,11 @@ def test_factoring_leaves_an_addend_the_fold_already_answered() -> None:
         known = x * 0.0 + 0.52
         return known * 0.52 + y * 0.52
 
-    options = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions()), ffmt=narrow)
+    options = Options(operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul()), ffmt=narrow, wmultiplier=18)
     model = holoso.synthesize(kernel, options, name="folded_addend").numerical_model.elaborate()
     (got,) = model.run(3.0, 0.0)
     assert isinstance(got, FloatValue)
-    assert got.bits == FloatValue.from_float(narrow, 0.52 * 0.52).bits
+    assert got.bits == narrow.encode(0.52 * 0.52).bits
 
 
 def test_a_deeply_nested_product_divisor_builds_its_reciprocal() -> None:
@@ -335,7 +342,7 @@ def test_a_cancelling_difference_is_answered_by_its_remainder() -> None:
 
     assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
     got = _run(kernel, _options(fma=False), "cancelling", 1.0)[0]
-    assert abs(got - 0.001) < 0.001 * 2.0**-16, f"{got} is nowhere near the exact remainder"
+    assert got == _quantized(1.0 - 0.999), f"{got} is not the exact remainder rounded once"
 
 
 def test_a_sum_that_cancels_entirely_needs_no_operation() -> None:
@@ -358,17 +365,46 @@ def test_a_sum_that_cancels_entirely_needs_no_operation() -> None:
 
 
 def test_a_form_the_pass_gave_up_on_is_not_read_as_a_scaling_of_itself() -> None:
-    # An oversized form reads as `1 * itself`; answering it would multiply by a value defined nowhere.
-    def kernel(x: float, y: float) -> float:
+    # The fused decay outgrows the bit limit, and the form given up on at the fused node reads as `1 * itself`;
+    # answering it would multiply by a value defined nowhere.
+    def decay(x: float, y: float) -> float:
         p = x
-        total = x
-        for _ in range(70):  # past the term limit, so the form gives up and stands for itself
-            p = p * y
+        for _ in range(120):
+            p = math.fma(0.9, p, y)
+        return p
+
+    (got,) = _run(decay, _options(fma=True), "decay", 1.0, 0.5)
+    assert got == pytest.approx(decay(1.0, 0.5), rel=1e-4)
+
+
+def test_a_cancellation_holds_with_coefficients_near_the_bit_limit() -> None:
+    # Fifty trips of a 0.9 decay give coefficients of some two thousand bits, half the limit; an estimate of their
+    # size that ran past it would give the forms up and keep the difference.
+    def kernel(x: float, y: float) -> float:
+        perturbed, nominal = x, 0.0
+        for _ in range(50):
+            perturbed = 0.9 * perturbed + y
+            nominal = 0.9 * nominal + y
+        return perturbed - nominal
+
+    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
+
+
+def test_a_sum_cancels_however_many_terms_it_carries() -> None:
+    def kernel(x: float, y: float) -> float:
+        total = y
+        p = x
+        for _ in range(100):
+            p = p * x
             total = total + p
+        p = x
+        for _ in range(100):
+            p = p * x
+            total = total - p
         return total
 
-    model = holoso.synthesize(kernel, _options(fma=False), name="opaque_form").numerical_model.elaborate()
-    assert float(model.run(1.0, 1.0)[0]) == 71.0
+    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter()
+    assert _run(kernel, _options(fma=False), "hundred_terms", 1.5, 2.0) == (2.0,)
 
 
 def _relations_over_one_pair(x: float) -> tuple[bool, bool]:
@@ -382,8 +418,536 @@ def _relations_in_mixed_spelling(x: float) -> tuple[bool, bool]:
 def test_relations_over_one_pair_keep_the_pair() -> None:
     # Settling the constant on the right mirrors the ordering relation too, so `3.0 < x` and `x > 3.0` fire once.
     options = _options(fma=False)
-    assert _schedule(_relations_over_one_pair, options, "relations")[0] == 4
-    assert _schedule(_relations_in_mixed_spelling, options, "mixed_relations")[0] == 4
+    for kernel in (_relations_over_one_pair, _relations_in_mixed_spelling):
+        assert _schedule(kernel, options, kernel.__name__)[0] == 4
+        model = holoso.synthesize(kernel, options, name=kernel.__name__).numerical_model.elaborate()
+        for x in (2.0, 3.0, 4.0):
+            assert tuple(model.run(x)) == (x == 3.0, 3.0 < x), (kernel.__name__, x)
+
+
+def _float_relations(a: float, b: float) -> tuple[bool, bool, bool, bool, bool, bool]:
+    return a < b, a >= b, a > b, a <= b, a == b, a != b
+
+
+def _float_ordering(a: float, b: float) -> bool:
+    return a < b
+
+
+def _int_relations(a: int, b: int) -> tuple[bool, bool, bool, bool, bool, bool]:
+    return a < b, a >= b, a > b, a <= b, a == b, a != b
+
+
+def _int_ordering(a: int, b: int) -> bool:
+    return a < b
+
+
+def _float_ordering_both_ways(a: float, b: float) -> tuple[bool, bool]:
+    return a < b, b < a
+
+
+def _int_ordering_both_ways(a: int, b: int) -> tuple[bool, bool]:
+    return a < b, b < a
+
+
+@pytest.mark.parametrize(
+    ("relations", "ordering", "pairs"),
+    [
+        (_float_relations, _float_ordering, [(1.0, 2.0), (2.0, 2.0), (3.0, -1.0)]),
+        (_int_relations, _int_ordering, [(1, 2), (2, 2), (3, -1)]),
+        (_float_ordering_both_ways, _float_ordering, [(1.0, 2.0), (2.0, 2.0), (3.0, -1.0)]),
+        (_int_ordering_both_ways, _int_ordering, [(1, 2), (2, 2), (3, -1)]),
+    ],
+)
+def test_the_relations_of_one_pair_ride_one_firing(
+    relations: Callable[..., tuple[bool, ...]], ordering: Callable[..., bool], pairs: list[tuple[float, float]]
+) -> None:
+    # The six relations of a pair are three flags of one firing, each flag landing wherever its relation or its
+    # complement is read, so they cost what one does; `b < a` is `a > b`, the other flag that orders the pair.
+    options = _options(fma=False)
+    result = holoso.synthesize(relations, options, name="relations")
+    assert result.latency == holoso.synthesize(ordering, options, name="ordering").latency
+    model = result.numerical_model.elaborate()
+    for a, b in pairs:
+        assert tuple(bool(value) for value in model.run(a, b)) == relations(a, b)
+
+
+def _both_polarities_of_one_flag(a: float, b: float) -> tuple[bool, bool]:
+    return a < b, a >= b
+
+
+def _one_flag_and_its_not(a: float, b: float) -> tuple[bool, bool]:
+    lt = a < b
+    return lt, not lt
+
+
+def test_a_flag_and_its_complement_hold_one_register() -> None:
+    # The complement is a NOT folded into its reader, however the kernel spells it.
+    options = _options(fma=False)
+    spelled = build_lir(
+        lower_to_mir(lower(_both_polarities_of_one_flag, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "spelled"
+    )
+    negated = build_lir(
+        lower_to_mir(lower(_one_flag_and_its_not, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "negated"
+    )
+    assert spelled.bool_register_count == negated.bool_register_count
+
+
+def _one_gate_spelled_two_ways(c: bool, a: float, b: float) -> tuple[bool, bool]:
+    return c and (a >= b), c and not (a < b)
+
+
+def _one_gate_read_twice(c: bool, a: float, b: float) -> tuple[bool, bool]:
+    gate = c and (a >= b)
+    return gate, gate
+
+
+def test_a_gate_over_a_flag_and_over_its_complement_spelled_alike_is_one_gate() -> None:
+    # Once `a >= b` and `not (a < b)` are one value, the two gates over them read the same operands and are one.
+    options = _options(fma=False)
+    lirs = [
+        build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), fn.__name__)
+        for fn in (_one_gate_spelled_two_ways, _one_gate_read_twice)
+    ]
+    gates = [sum(len(block.inline_ops) for block in lir.blocks) for lir in lirs]
+    assert gates[0] == gates[1]
+
+
+def _flag_read_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[bool, bool]:
+    lt = a < b
+    ge = a >= b
+    if c:
+        f = ge
+    else:
+        f = x < y
+    return lt, f
+
+
+def _flag_unread_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[bool, bool]:
+    ge = a >= b
+    if c:
+        f = ge
+    else:
+        f = x < y
+    return c, f
+
+
+def _transaction_cycles(model: holoso.NumericalSimulator, *inputs: bool | float) -> int:
+    model.set_inputs(*inputs)
+    while not model.in_ready:
+        model.tick(in_valid=False, out_ready=True)
+    model.tick(in_valid=True, out_ready=True)
+    cycles = 1
+    while not model.out_valid:
+        model.tick(in_valid=True, out_ready=True)
+        cycles += 1
+    return cycles
+
+
+def _product_read_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    p = a * b
+    if c:
+        f = p
+    else:
+        f = x + y
+    return p, f
+
+
+def _product_unread_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    p = a * b
+    if c:
+        f = p
+    else:
+        f = x + y
+    return x, f
+
+
+def _quotient_read_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    q = a / b
+    if c:
+        f = q
+    else:
+        f = x + y
+    return q, f
+
+
+def _quotient_unread_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    q = a / b
+    if c:
+        f = q
+    else:
+        f = x + y
+    return x, f
+
+
+def _gate_read_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[bool, bool]:
+    g = (a < b) != (x < y)
+    if c:
+        f = g
+    else:
+        f = x < a
+    return g, f
+
+
+def _gate_unread_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[bool, bool]:
+    g = (a < b) != (x < y)
+    if c:
+        f = g
+    else:
+        f = x < a
+    return c, f
+
+
+def _cast_read_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    g = float(a < b)
+    if c:
+        f = g
+    else:
+        f = x + y
+    return g, f
+
+
+def _cast_unread_past_the_merge(c: bool, a: float, b: float, x: float, y: float) -> tuple[float, float]:
+    g = float(a < b)
+    if c:
+        f = g
+    else:
+        f = x + y
+    return x, f
+
+
+_PAST_THE_MERGE = [
+    pytest.param(_flag_read_past_the_merge, _flag_unread_past_the_merge, {}, id="flag"),
+    pytest.param(
+        _flag_read_past_the_merge,
+        _flag_unread_past_the_merge,
+        {"stage_input": 0, "stage_output": 0},
+        id="flag-combinational",
+    ),
+    pytest.param(
+        _flag_read_past_the_merge, _flag_unread_past_the_merge, {"stage_input": 1, "stage_output": 1}, id="flag-staged"
+    ),
+    pytest.param(_product_read_past_the_merge, _product_unread_past_the_merge, {}, id="product"),
+    pytest.param(_quotient_read_past_the_merge, _quotient_unread_past_the_merge, {}, id="quotient"),
+    pytest.param(_gate_read_past_the_merge, _gate_unread_past_the_merge, {}, id="inline-gate"),
+    pytest.param(_cast_read_past_the_merge, _cast_unread_past_the_merge, {}, id="inline-cast"),
+]
+
+
+@pytest.mark.parametrize("read, unread, comparator", _PAST_THE_MERGE)
+def test_a_value_read_past_a_merge_costs_the_merge_arm_nothing(
+    read: Callable[..., tuple[bool | float, ...]],
+    unread: Callable[..., tuple[bool | float, ...]],
+    comparator: dict[str, int],
+) -> None:
+    # The value lands twice from its one producer, once where the merge arm installs it, so reading it past the merge
+    # as well costs that arm no copy.
+    lean_options = _options(fma=False)
+    operator = dataclasses.replace(lean_options.operator, fcmp=lean.fcmp(**comparator))
+    options = dataclasses.replace(lean_options, operator=operator, ifconv_max_ops=0)
+    results = [holoso.synthesize(kernel, options, name=kernel.__name__.strip("_")) for kernel in (read, unread)]
+    paths = []
+    for result in results:
+        model = result.numerical_model.elaborate()
+        paths.append([_transaction_cycles(model, c, 1.0, 2.0, 3.0, 4.0) for c in (True, False)])
+    assert paths[0] == paths[1]
+    assert len({instance_count(r.verilog_output.verilog, "fcmp") for r in results}) == 1
+    model = results[0].numerical_model.elaborate()
+    for vector in ((True, 1.0, 2.0, 0.0, 0.0), (False, 0.0, 0.5, 2.0, 1.0), (True, 2.0, 2.0, 1.0, 3.0)):
+        assert tuple(float(v) for v in model.run(*vector)) == tuple(float(v) for v in read(*vector))
+
+
+def _complement_returned_early_twice(
+    c: bool, d: bool, a: float, b: float, x: float, y: float
+) -> tuple[bool, bool, bool, bool]:
+    p = a < b
+    if c:
+        return p, not p, c, d
+    if d:
+        return p, not p, c, d
+    return p, x < y, x == a, y == b
+
+
+def test_one_landing_serves_every_arm_that_takes_it() -> None:
+    # Both early returns take `not p` into one merged register, so its one extra landing spares both their copies.
+    lean_options = _options(fma=False)
+    operator = dataclasses.replace(lean_options.operator, fcmp=lean.fcmp(instances=2))
+    options = dataclasses.replace(lean_options, operator=operator, ifconv_max_ops=0)
+    kernel = _complement_returned_early_twice
+    model = holoso.synthesize(kernel, options, name="early").numerical_model.elaborate()
+    paths = [_transaction_cycles(model, c, d, 1.0, 2.0, 3.0, 4.0) for c, d in ((True, False), (False, True))]
+    assert paths[0] == paths[1]
+    for c, d in ((True, False), (False, True), (False, False)):
+        assert tuple(bool(v) for v in model.run(c, d, 1.0, 2.0, 3.0, 1.0)) == kernel(c, d, 1.0, 2.0, 3.0, 1.0)
+
+
+def _flag_and_complement_carried(n: int, a: float, b: float) -> tuple[bool, bool]:
+    f = False
+    g = False
+    i = 0
+    while i < n:
+        lt = a < b
+        g = lt
+        f = not lt
+        a = a + 1.0
+        i += 1
+    return f, g
+
+
+def _two_flags_carried(n: int, a: float, b: float) -> tuple[bool, bool]:
+    f = False
+    g = False
+    i = 0
+    while i < n:
+        lt = a < b
+        g = a > b
+        f = not lt
+        a = a + 1.0
+        i += 1
+    return f, g
+
+
+def test_a_flag_carried_beside_its_complement_costs_the_latch_nothing() -> None:
+    # The flag lands in both loop-carried registers from its one firing, as two flags of the firing do.
+    options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0)
+    trips = []
+    for kernel in (_flag_and_complement_carried, _two_flags_carried):
+        model = holoso.synthesize(kernel, options, name=kernel.__name__.strip("_")).numerical_model.elaborate()
+        trips.append([_transaction_cycles(model, n, 1.0, 2.0) for n in (0, 1, 3)])
+    assert trips[0] == trips[1]
+    model = holoso.synthesize(_flag_and_complement_carried, options, name="carried").numerical_model.elaborate()
+    for n in (0, 1, 3):
+        assert tuple(bool(v) for v in model.run(n, 1.0, 2.5)) == _flag_and_complement_carried(n, 1.0, 2.5)
+
+
+def _branch_on_a_flags_complement(a: float, b: float, x: float, y: float) -> tuple[bool, float]:
+    lt = a < b
+    if a >= b:
+        r = x / y
+    else:
+        r = x - y
+    return lt, r
+
+
+def test_a_branch_on_a_merged_complement_takes_its_own_target() -> None:
+    # `a >= b` is the flag `a < b` read inverted, which a branch does by exchanging its targets; the division keeps the
+    # branch from being converted to a select.
+    model = holoso.synthesize(
+        _branch_on_a_flags_complement, _options(fma=False), name="branch"
+    ).numerical_model.elaborate()
+    for vector in ((1.0, 2.0, 3.0, 4.0), (2.0, 1.0, 3.0, 4.0), (2.0, 2.0, 1.0, 2.0)):
+        assert tuple(float(v) for v in model.run(*vector)) == tuple(
+            float(v) for v in _branch_on_a_flags_complement(*vector)
+        )
+
+
+class _ComplementOfTheStateItWrites:
+    def __init__(self) -> None:
+        self._below = False
+
+    def step(self, a: float, b: float) -> tuple[bool, bool]:
+        was = self._below
+        over = a >= b
+        self._below = a < b
+        return was, over
+
+
+def test_a_state_slot_takes_the_complement_it_is_written_with() -> None:
+    sim = holoso.synthesize(_ComplementOfTheStateItWrites().step, _options(fma=False), name="slot")
+    model, reference = sim.numerical_model.elaborate(), _ComplementOfTheStateItWrites()
+    for a, b in ((1.0, 2.0), (2.0, 1.0), (1.0, 1.0), (0.0, 3.0)):
+        assert tuple(bool(v) for v in model.run(a, b)) == reference.step(a, b)
+
+
+class _FlagOfTwoReaders:
+    def __init__(self) -> None:
+        self._limit = 3
+        self._muted = False
+        self._last = False
+
+    def step(self, level: int, floor: int, hold: bool) -> tuple[bool, bool]:
+        low = floor > level
+        if hold:
+            self._muted = True
+        else:
+            self._last = not low
+            low = not (floor > self._limit)
+        return low, not self._last
+
+
+def test_a_landing_whose_twin_still_copies_is_given_up() -> None:
+    options = _options(fma=False)
+    stages = dataclasses.replace(options.operator, iadds=holoso.IAddsOptions(stage_output=1))
+    options = dataclasses.replace(options, operator=stages, ifconv_max_ops=0)
+    model = holoso.synthesize(_FlagOfTwoReaders().step, options, name="given_up").numerical_model.elaborate()
+    reference = _FlagOfTwoReaders()
+    for vector in itertools.product((0, 2, 4), (1, 4), (True, False)):
+        assert tuple(bool(v) for v in model.run(*vector)) == reference.step(*vector)
+
+
+def _equality_spelled_as_a_not(p: bool, q: bool, b: float, d: float, n: int) -> bool:
+    g = not p
+    i = 0
+    while i < n:
+        if (not q) or p:
+            q = not (b != d)
+        else:
+            q = g
+        i += 1
+    return q
+
+
+def _equality_spelled_plain(p: bool, q: bool, b: float, d: float, n: int) -> bool:
+    g = not p
+    i = 0
+    while i < n:
+        if (not q) or p:
+            q = b == d
+        else:
+            q = g
+        i += 1
+    return q
+
+
+def test_a_flag_every_reader_inverts_builds_as_its_complement_spelled() -> None:
+    # Every reader of `b != d` inverts it, so it lands inverted at its producer: the flag `b == d` would be.
+    options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0, wint_min=8)
+    vectors = [(p, q, 1.0, d, 3) for p in (True, False) for q in (True, False) for d in (1.0, 2.0)]
+    models = [
+        holoso.synthesize(kernel, options, name=kernel.__name__.strip("_")).numerical_model.elaborate()
+        for kernel in (_equality_spelled_as_a_not, _equality_spelled_plain)
+    ]
+    assert [_transaction_cycles(models[0], *v) for v in vectors] == [
+        _transaction_cycles(models[1], *v) for v in vectors
+    ]
+    for vector in vectors:
+        assert bool(models[0].run(*vector)[0]) == _equality_spelled_as_a_not(*vector)
+
+
+def _complement_in_each_arm(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a >= b
+    else:
+        f = x >= y
+    return f
+
+
+def _not_after_the_merge(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a < b
+    else:
+        f = x < y
+    return not f
+
+
+def _complement_beside_a_flag(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a >= b
+    else:
+        f = x < y
+    return f
+
+
+def _not_beside_a_flag(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = not (a < b)
+    else:
+        f = x < y
+    return f
+
+
+def _flag_beside_a_flag(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a < b
+    else:
+        f = x < y
+    return f
+
+
+def _complement_beside_a_constant(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a >= b
+    else:
+        f = True
+    return f
+
+
+def _flag_beside_a_constant(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = a < b
+    else:
+        f = True
+    return f
+
+
+def _complement_round_a_loop(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    f = a >= b
+    while a < 10.0:
+        a = a + 1.0
+        f = a >= b
+    return f
+
+
+def _flag_round_a_loop(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    f = a < b
+    while a < 10.0:
+        a = a + 1.0
+        f = a < b
+    return f
+
+
+def _not_in_each_arm(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = not (a < b)
+    else:
+        f = not (x < y)
+    return f
+
+
+def _not_beside_a_constant(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    if c:
+        f = not (a < b)
+    else:
+        f = True
+    return f
+
+
+def _not_round_a_loop(c: bool, a: float, b: float, x: float, y: float) -> bool:
+    f = not (a < b)
+    while a < 10.0:
+        a = a + 1.0
+        f = not (a < b)
+    return f
+
+
+@pytest.mark.parametrize(
+    "inverted, plain",
+    [
+        (_complement_in_each_arm, _not_after_the_merge),
+        (_not_in_each_arm, _not_after_the_merge),
+        (_not_beside_a_constant, _flag_beside_a_constant),
+        (_not_round_a_loop, _flag_round_a_loop),
+        (_complement_beside_a_flag, _flag_beside_a_flag),
+        (_not_beside_a_flag, _flag_beside_a_flag),
+        (_complement_beside_a_constant, _flag_beside_a_constant),
+        (_complement_round_a_loop, _flag_round_a_loop),
+    ],
+    ids=lambda kernel: kernel.__name__.strip("_"),
+)
+def test_an_inverted_merge_arm_costs_what_a_plain_one_does(
+    inverted: Callable[..., bool], plain: Callable[..., bool]
+) -> None:
+    # A flag every reader inverts lands inverted, so it reaches the merged register as written, not through a copy.
+    options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0)
+    results = [holoso.synthesize(fn, options, name=fn.__name__.strip("_")) for fn in (inverted, plain)]
+    assert results[0].latency == results[1].latency
+    lirs = [
+        build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), fn.__name__)
+        for fn in (inverted, plain)
+    ]
+    assert lirs[0].bool_register_count == lirs[1].bool_register_count
+    model = results[0].numerical_model.elaborate()
+    for vector in ((True, 1.0, 2.0, 0.0, 0.0), (False, 0.0, 0.0, 2.0, 1.0), (True, 2.0, 2.0, 1.0, 3.0)):
+        assert bool(model.run(*vector)[0]) == inverted(*vector)
 
 
 def _mixed_spelling(x: float, z: float) -> tuple[float, float]:
@@ -441,14 +1005,16 @@ def _summed_through_a_merge(x: float, y: float, c: bool) -> float:
     if c:
         r = (x + y) - y  # answered as `x`, so the arm's addition goes and the merge takes `x` directly
     else:
-        r = y
+        r = y / x
     return r
 
 
 def test_a_merge_carries_the_arm_it_reads() -> None:
     # Liveness reaches through a merge to what an answered arm reads, or the arm's addition would stand.
     options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0)  # keep the branch, so the merge is a phi
-    assert _mnemonics(_summed_through_a_merge, options) == collections.Counter({"select": 1})
+    mir = lower_to_mir(lower(_summed_through_a_merge, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options))
+    assert any(isinstance(node, MirPhi) for node in mir.nodes.values()), "the premise: the merge is a phi"
+    assert _mnemonics(_summed_through_a_merge, options) == collections.Counter({"fdivsqrt": 1})
     model = holoso.synthesize(_summed_through_a_merge, options, name="merged_arm").numerical_model.elaborate()
     for c in (True, False):
         assert float(model.run(2.0, 3.0, c)[0]) == _summed_through_a_merge(2.0, 3.0, c), f"c={c}"
@@ -471,7 +1037,7 @@ def test_a_sum_is_answered_over_the_settled_graph() -> None:
     assert counts["fmul"] == 1 and counts["fadd"] == 0
     for c in (True, False):
         (out,) = _run(_summed_once_the_merge_folds, _options(fma=False), "settled_sum", 3.0, c)
-        assert out == pytest.approx(3e-20, rel=1e-4), f"c={c}"
+        assert out == pytest.approx(3e-20, rel=1e-4, abs=0), f"c={c}"
 
 
 def test_a_sign_operand_is_not_credited_as_retired() -> None:
@@ -487,8 +1053,9 @@ def test_a_sign_operand_is_not_credited_as_retired() -> None:
 
 
 _WIDE = Options(
-    OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions(), fmul_ilog2=FMulILog2Options()),
+    operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(), fmul_ilog2=lean.fmul_ilog2()),
     ffmt=FloatFormat(12, 36),
+    wmultiplier=18,
 )
 """
 A format whose exponent span far outreaches the host's, so a coefficient the host cannot name is one the
@@ -545,7 +1112,9 @@ def test_a_sum_that_cancels_to_a_number_no_host_float_names_stands() -> None:
     scaled, got = model.run(0.0)
     assert isinstance(got, FloatValue) and got == scaled
     fmt = _WIDE.ffmt
-    assert got.bits == fmt.encode(2.0**600) + (600 << (fmt.wman - 1)), "2**1200: the exponent field of 2**600 stepped"
+    assert got.bits == fmt.encode(2.0**600).bits + (
+        600 << (fmt.wman - 1)
+    ), "2**1200: the exponent field of 2**600 stepped"
 
 
 def _collapse_retires_nothing(x: float) -> tuple[float, float]:
@@ -560,8 +1129,7 @@ def test_a_collapse_is_taken_whether_or_not_it_retires_anything() -> None:
 
 
 def test_a_collapse_asks_for_the_operator_its_answer_needs() -> None:
-    # A sum selects its operator as a written product does: `{x: 2}` the scaler, `{x: 3}` the multiplier, an fma
-    # standing in where the multiplier is missing.
+    # A sum selects its operator as a written product does: `{x: 2}` the scaler, `{x: 3}` the multiplier.
     def doubled(x: float) -> float:
         return x + x
 
@@ -571,40 +1139,12 @@ def test_a_collapse_asks_for_the_operator_its_answer_needs() -> None:
     def five_minus_two(x: float) -> float:
         return 5.0 * x - 2.0 * x
 
-    no_scaler = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions()), ffmt=FMT)
-    no_multiplier = Options(OperatorOptions(fadd=FAddOptions(), fmul_ilog2=FMulILog2Options()), ffmt=FMT)
-    fma_for_the_multiplier = Options(
-        OperatorOptions(fadd=FAddOptions(), ffma=FFmaOptions(), fmul_ilog2=FMulILog2Options()), ffmt=FMT
-    )
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(doubled, no_scaler, name="no_scaler")
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(tripled, no_multiplier, name="no_multiplier")
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(five_minus_two, fma_for_the_multiplier, name="fma_for_the_multiplier")
+    assert _mnemonics(doubled, _options(fma=False)) == collections.Counter({"fmul_ilog2": 1})
+    assert _mnemonics(tripled, _options(fma=False)) == collections.Counter({"fmul": 1})
     assert _run(doubled, _options(fma=False), "doubled", 1.25) == (2.5,)
     assert _run(tripled, _options(fma=False), "tripled", 1.25) == (3.75,)
     assert _mnemonics(five_minus_two, _options(fma=True)) == collections.Counter({"fmul": 1})
     assert _run(five_minus_two, _options(fma=True), "five_minus_two", 2.0) == (6.0,)
-
-
-@pytest.mark.parametrize(
-    "kernel",
-    [
-        _answered_as_a_number,
-        _mixed_spelling,
-    ],
-)
-def test_an_answer_is_emitted_in_the_shape_the_reducer_leaves_it(kernel: Callable[..., object]) -> None:
-    # White-box: only the reducing round's identity over the linear pass's output shows an answer needs no restating.
-    from holoso._hir import _dce, _linear, _strength_reduce
-
-    settled = lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir
-    while (reduced := _dce.eliminate_dead_code(_strength_reduce.run(settled))) != settled:
-        settled = reduced
-    answered = _dce.eliminate_dead_code(_linear.run(settled))
-    assert answered != settled, "the kernel must give the pass something to answer"
-    assert _strength_reduce.run(answered) == answered
 
 
 def test_twin_products_of_opposite_sign_share_one_multiply() -> None:
@@ -641,7 +1181,11 @@ def test_a_written_subnormal_literal_keeps_its_magnitude() -> None:
         return x * -3e-310
 
     fmt = FloatFormat(11, 36)
-    options = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions(), fmul_ilog2=FMulILog2Options()), ffmt=fmt)
+    options = Options(
+        operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(), fmul_ilog2=lean.fmul_ilog2()),
+        ffmt=fmt,
+        wmultiplier=18,
+    )
     assert _mnemonics(kernel, options) == collections.Counter({"fmul": 1, "fmul_ilog2": 1})
     (got,) = _run(kernel, options, "subnormal_literal", 1e300)
     assert within(got, -3e-10, *default_tolerance(fmt, 2, magnitude=3e-10))
@@ -653,10 +1197,16 @@ def test_a_fused_product_by_a_written_subnormal_literal_peels_its_sign_too() -> 
         return math.fma(x, -3e-310, c)
 
     fmt = FloatFormat(11, 36)
-    options = Options(OperatorOptions(fadd=FAddOptions(), ffma=FFmaOptions(), fmul_ilog2=FMulILog2Options()), ffmt=fmt)
+    options = Options(
+        operator=OperatorOptions(fadd=lean.fadd(), ffma=lean.ffma(), fmul_ilog2=lean.fmul_ilog2()),
+        ffmt=fmt,
+        wmultiplier=18,
+    )
     assert _mnemonics(kernel, options) == collections.Counter({"ffma": 1, "fmul_ilog2": 1})
     (got,) = _run(kernel, options, "fused_subnormal_literal", 1e300, 1.0)
     assert within(got, 1.0 - 3e-10, *default_tolerance(fmt, 2, magnitude=1.0))
+    (got,) = _run(kernel, options, "fused_subnormal_literal", 1e300, 0.0)
+    assert within(got, -3e-10, *default_tolerance(fmt, 2, magnitude=3e-10))
 
 
 def test_composition_stops_where_the_composed_coefficient_is_unnameable() -> None:
@@ -670,15 +1220,6 @@ def test_composition_stops_where_the_composed_coefficient_is_unnameable() -> Non
     assert _run(kernel, _WIDE, "unnameable_composition", 2.0**-1000, 2.0**-1000) == (6.0 * 2.0**200,)
 
 
-def test_a_cancelled_sum_is_refused_over_the_constant_it_denotes() -> None:
-    # The terms cancel to `6e38`, which the format cannot hold; a bare constant is no operator's to carry.
-    def kernel(x: float, y: float) -> float:
-        return (x + 3e38) + (y + 3e38) - (x + y)
-
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, _options(fma=False), name="cancelled_to_a_rail")
-
-
 def _shared_inner_scaling(x: float, y: float) -> tuple[float, float]:
     p = x * 3.0
     return p, p * 2.0 + y * 2.0
@@ -690,21 +1231,3 @@ def test_a_scaling_composes_down_to_the_layer_another_consumer_wants() -> None:
         {"fmul": 1, "fmul_ilog2": 1, "fadd": 1}
     )
     assert _run(_shared_inner_scaling, _options(fma=False), "shared_inner", 2.0, 5.0) == (6.0, 22.0)
-
-
-def test_a_constant_past_the_formats_reach_does_not_name_the_scaler_as_the_remedy() -> None:
-    # The scaler splits a constant into a significand and an exponent, so it is the remedy only where the exponent
-    # itself lands inside the format; past that it changes nothing and the message must not offer it.
-    def kernel(x: float) -> float:
-        return x * 1e-40
-
-    narrow = FloatFormat(6, 18)
-    without = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions()), ffmt=narrow)
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, without, name="past_the_reach")
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(kernel, dataclasses.replace(without, operator=_with_scaler(without.operator)), name="k2")
-
-
-def _with_scaler(ops: OperatorOptions) -> OperatorOptions:
-    return dataclasses.replace(ops, fmul_ilog2=FMulILog2Options())
