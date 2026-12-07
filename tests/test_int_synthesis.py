@@ -488,6 +488,11 @@ def order_beside_reversed_difference(a: int, b: int) -> tuple[int, bool, bool]:
     return b - a, a < b, a != b
 
 
+def order_ahead_of_reversed_difference(a: int, b: int) -> tuple[bool, int]:
+    less = a < b
+    return less, b - a
+
+
 def order_beside_unrelated_difference(a: int, b: int, c: int) -> tuple[int, bool, bool, bool]:
     return a - c, a < b, a == b, a > b
 
@@ -504,14 +509,35 @@ def test_a_comparison_rides_the_subtraction_of_its_own_operands() -> None:
     assert holoso.synthesize(difference_only, _INT16, name="DifferenceAlone").latency == (3, 3)
     fused = holoso.synthesize(difference_and_order, _INT16, name="DifferenceAndOrder")
     mirrored = holoso.synthesize(order_beside_reversed_difference, _INT16, name="ReversedDifference")
+    ahead = holoso.synthesize(order_ahead_of_reversed_difference, _INT16, name="OrderAheadOfDifference")
     apart = holoso.synthesize(order_beside_unrelated_difference, _INT16, name="UnrelatedDifference")
-    assert fused.latency == mirrored.latency == (3, 3)
+    assert fused.latency == mirrored.latency == ahead.latency == (3, 3)
     assert apart.latency == (4, 4)
-    fused_sim, mirrored_sim, apart_sim = (result.numerical_model.elaborate() for result in (fused, mirrored, apart))
+    fused_sim, mirrored_sim, ahead_sim, apart_sim = (
+        result.numerical_model.elaborate() for result in (fused, mirrored, ahead, apart)
+    )
     for a, b in [*_ADDER_PAIRS, *(pair for pair, _ in _ADDER_RAILS)]:
         assert _run(fused_sim, a, b) == [_clamp(a - b), a < b, a == b, a > b], (a, b)
         assert _run(mirrored_sim, a, b) == [_clamp(b - a), a < b, a != b], (a, b)
+        assert _run(ahead_sim, a, b) == [a < b, _clamp(b - a)], (a, b)
         assert _run(apart_sim, a, b, 5) == [_clamp(a - 5), a < b, a == b, a > b], (a, b)
+
+
+def distance(a: int, b: int) -> int:
+    return abs(a - b)
+
+
+def distance_both_ways(a: int, b: int) -> tuple[int, int]:
+    d = a - b
+    return abs(d), abs(-d)
+
+
+def test_an_absolute_value_ignores_a_negation_beneath_it() -> None:
+    both = holoso.synthesize(distance_both_ways, _INT16, name="DistanceBothWays")
+    assert both.latency == holoso.synthesize(distance, _INT16, name="Distance").latency
+    sim = both.numerical_model.elaborate()
+    for a, b in _ADDER_PAIRS:
+        assert _run(sim, a, b) == [_clamp(abs(a - b))] * 2, (a, b)
 
 
 def test_every_relation_reads_a_reversed_subtraction_mirrored() -> None:

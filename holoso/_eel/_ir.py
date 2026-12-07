@@ -21,16 +21,14 @@ evaluator can reject it with the escaped-root diagnostic instead of a syntax err
 
 Residual-only forms (never produced by the desugarer, introduced by the partial evaluator, consumed by emit):
 IntrinsicCall (a resolved HIR operator riding opaquely — also the spelling of every inserted conversion),
-SlotRead/SlotWrite over flattened state-slot paths, ResidualWhile with its explicit loop-carried phis and the
-ResidualBreak/ResidualContinue terminators of its body, ResidualFrame with its result rows and the
-ResidualFrameReturn terminators of its sites, ResidualReturn against the OutputDecl table, and the mandatory
-ScalarType annotations on residual Assign/Param.
-Residual Eel is fully scalar: no TupleExpr survives
-partial evaluation; a multi-output kernel returns one typed atom per OutputDecl row. A ResidualReturn is a
-TERMINATOR — one per return path, each preceded by the per-leaf SlotWrite commits of that path — and emission
-joins all sites in a single exit block, so HIR's sole Ret invariant holds. A returned leaf whose value matches
-the same public state slot's live-out at every site is elided from the table. A bare scalar return flattens
-to leaf path (0,), matching the existing out_0 port convention.
+SlotRead/SlotWrite over flattened state-slot paths, ResidualWhile with its explicit loop-carried phis, ResidualRegion,
+the ResidualExit terminator that leaves a region by its label, ResidualReturn against the OutputDecl table, and the
+mandatory ScalarType annotations on residual Assign/Param. Residual Eel is fully scalar: no TupleExpr survives partial
+evaluation; a multi-output kernel returns one typed atom per OutputDecl row. A ResidualReturn is a TERMINATOR — one per
+return path, each preceded by the per-leaf SlotWrite commits of that path — and emission joins all sites in a single
+exit block, so HIR's sole Ret invariant holds. A returned leaf whose value matches the same public state slot's live-out
+at every site is elided from the table. A bare scalar return flattens to leaf path (0,), matching the existing out_0
+port convention.
 """
 
 from dataclasses import dataclass
@@ -487,52 +485,26 @@ class Continue:
 
 
 @dataclass(frozen=True, slots=True)
-class ResidualBreak:
+class ResidualRegion:
     """
-    Residual-only terminator: the edge from a `ResidualWhile` body to the loop exit. Values leaving on this
-    edge ride ordinary join temps the partial evaluator assigns in the break arm and at header end, so the
-    emitter's loop-exit join stays mechanical.
-    """
-
-    origin: Origin
-
-
-@dataclass(frozen=True, slots=True)
-class ResidualContinue:
-    """Residual-only terminator: the edge from a `ResidualWhile` body to the back edge (the next test)."""
-
-    origin: Origin
-
-
-@dataclass(frozen=True, slots=True)
-class FrameRow:
-    """One residual result column of a `ResidualFrame`; `index` is the temp the caller reads."""
-
-    origin: Origin
-    index: int
-    stype: ScalarType
-
-
-@dataclass(frozen=True, slots=True)
-class ResidualFrame:
-    """
-    Residual-only: an inlined callee whose return sites include one inside the callee's own residual loop,
-    so the sites cannot rejoin as sibling arms and instead converge at the frame exit. Each
-    `ResidualFrameReturn` carries one atom per row, in row order; statically uniform result leaves never
-    enter the rows -- they stay in the caller's value model.
+    Residual-only: statements some path leaves early, every such path rejoining the body's end at the region's. A
+    `break` leaves the one around its loop, a `continue` the one around its trip, and a callee's `return` the one around
+    the callee's body. Every arriving path binds the temps in `results`, the ones read past the end that the region
+    itself defines.
     """
 
     origin: Origin
-    rows: tuple[FrameRow, ...]
+    label: int
+    results: tuple[int, ...]
     body: Block
 
 
 @dataclass(frozen=True, slots=True)
-class ResidualFrameReturn:
-    """Residual-only terminator: one return site of a `ResidualFrame`, one atom per frame row."""
+class ResidualExit:
+    """Residual-only terminator: the edge to the end of the enclosing region that the label names."""
 
     origin: Origin
-    values: tuple[Atom, ...]
+    label: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,10 +535,8 @@ type Stmt = (
     | SlotWrite
     | Break
     | Continue
-    | ResidualBreak
-    | ResidualContinue
-    | ResidualFrame
-    | ResidualFrameReturn
+    | ResidualRegion
+    | ResidualExit
     | Raise
 )
 

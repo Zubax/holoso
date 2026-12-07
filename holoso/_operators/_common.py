@@ -375,6 +375,15 @@ class PooledPrimitive[B: zkf.Block = Any](Primitive, ABC):
         """
         return self if self._commutative else None
 
+    @property
+    def exchanged(self) -> PooledPrimitive | None:
+        """
+        What answers this primitive's value, within the license of the fastmath charter, once the two operands are
+        exchanged: its mirror, unless the primitive may answer either of two operands that compare equal. Selection
+        brings operations to a common order by it; register allocation keeps to the mirror, whose bits are this one's.
+        """
+        return self.mirrored
+
     @cached_property
     def drive(self) -> Drive:
         """

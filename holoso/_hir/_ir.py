@@ -325,11 +325,13 @@ class HirBuilder:
         operand_types = tuple(self.type_of(operand) for operand in operands)
         assert operand_types == signature.operand_types, f"{operator.mnemonic} over {operand_types}"
         node = Operation(operator, tuple(operands))
-        key = (self.current_block, node)
-        vid = self._block_intern.get(key)
+        vid = self._block_intern.get((self.current_block, node))
         if vid is None:
             vid = self._fresh(node)
-            self._block_intern[key] = vid
+            self._block_intern[(self.current_block, node)] = vid
+            if operator.mirror is not None:
+                a, b, *rest = node.operands
+                self._block_intern[(self.current_block, Operation(operator.mirror, (b, a, *rest)))] = vid
             self._blocks[self.current_block].operations.append(vid)
         return vid
 

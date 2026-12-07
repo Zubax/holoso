@@ -143,7 +143,7 @@ from .._type import (
     ScalarType,
 )
 from ._ir import Mir, MirBuilder, MirOperation
-from ._mirrored_comparisons import plan_mirrored_comparisons
+from ._operand_order import align_operand_orders
 from ._polarity import settle_polarity
 from ._hypot import count as hypot_count, expand_unfused, plan_magnitude_fusions
 from ._options import MirOptions
@@ -195,7 +195,7 @@ class _LoweringContext:
         self._lowerers: dict[type[HirType], _FamilyLowerer] = {
             HirFloatType: _FloatLowerer(hir, ops, self._builder, self._remap, fused_hypots),
             HirIntType: _IntLowerer(hir, ops, self._builder, self._remap),
-            HirBoolType: _BoolLowerer(hir, ops, self._builder, self._remap, plan_mirrored_comparisons(hir)),
+            HirBoolType: _BoolLowerer(hir, ops, self._builder, self._remap),
         }
 
     def _scalar_type(self, hir_type: HirType) -> ScalarType:
@@ -494,33 +494,16 @@ class _IntLowerer(_FamilyLowerer):
 
 
 class _BoolLowerer(_FamilyLowerer):
-    def __init__(
-        self,
-        hir: Hir,
-        ops: OpConfig,
-        builder: MirBuilder,
-        remap: dict[ValueId, ValueId],
-        mirrored_comparisons: dict[ValueId, ValueId],
-    ) -> None:
-        super().__init__(hir, ops, builder, remap)
-        self._mirrored_comparisons = mirrored_comparisons
-
     def lower_operation(self, old_id: ValueId, node: Operation) -> ValueId:
         match node:
             case Operation(operator=FloatComparison() | IntComparison() as semantic, operands=operands):
                 # A relation is one order flag with an optional inversion (both orderings are total and the flags
                 # one-hot), so the relations over one operand pair tap the firing that orders it, beside a min, a max
-                # or a difference of the pair, or an earlier comparison of it. A comparison reading its host's
-                # operands the other way round takes their order and asks for the mirrored relation.
-                relation, host = semantic.relation, self._mirrored_comparisons.get(old_id)
-                if host is not None:
-                    host_node = self._hir.nodes[host]
-                    assert isinstance(host_node, Operation)
-                    relation, operands = relation.mirror, host_node.operands
+                # or a difference of the pair.
                 flag, inversion = (
-                    FCmpPrimitive.of(self._ops.fcmp, relation)
+                    FCmpPrimitive.of(self._ops.fcmp, semantic.relation)
                     if isinstance(semantic, FloatComparison)
-                    else ICmpPrimitive.of(self._ops.iadds, relation)
+                    else ICmpPrimitive.of(self._ops.iadds, semantic.relation)
                 )
                 return self._emit(flag, operands, output_inversion=inversion)
             case Operation(operator=IntToBool(), operands=operands):
@@ -621,4 +604,4 @@ def lower(hir: Hir, options: MirOptions) -> Mir:
         len(hir.blocks),
     )
     refuse(hir)
-    return settle_polarity(_LoweringContext(hir, ops).run())
+    return settle_polarity(align_operand_orders(_LoweringContext(hir, ops).run()))

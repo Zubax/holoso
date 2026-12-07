@@ -142,7 +142,7 @@ def main() -> None:
                 stage_input=1,
                 stage_core_kernel_level=5,
                 stage_core_mul=3,
-                stage_core=holoso.FLog2Options.CoreStages.ALIGN,
+                stage_core=holoso.FLog2Options.CoreStages.NONE,
                 stage_output=1,
                 fast=True,
             ),

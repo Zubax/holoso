@@ -141,8 +141,9 @@ def test_an_arm_whose_predecessor_overlaps_keeps_its_frame() -> None:
 def test_an_arm_whose_threading_would_cost_another_path_keeps_its_frame() -> None:
     # Threading the constant arm leaves its predecessor's frame alone, but the merge phi then occupies its register
     # across that frame's boundary, where `x` is still live toward the other arms: the `z = x` arm could no longer
-    # coalesce onto the phi, and would take a frame of its own.
-    assert _paths(three_way, [(2.0, 4.0, True), (0.5, 4.0, True), (0.5, 4.0, False)]) == [13, 10, 19]
+    # coalesce onto the phi, and would take a frame of its own. Without a budget for the test of `x`, the two tests do
+    # not fold into one.
+    assert _paths(three_way, [(2.0, 4.0, True), (0.5, 4.0, True), (0.5, 4.0, False)], ifconv_max_ops=0) == [13, 10, 19]
 
 
 def test_a_latch_arm_is_never_threaded() -> None:

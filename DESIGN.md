@@ -118,9 +118,10 @@ Each entry relies only on the entries above it.
   comparison `a < b` are pooled primitives. An inline primitive needs no operator: it is combinational logic emitted as
   a single expression, such as boolean logic, a select or a conversion to or from a boolean. A MIR operation is one use
   of a primitive.
-- Mirror: the primitive (or, in HIR, the operator) that produces the same value when its two operands are swapped. A
-  commutative primitive is its own mirror, and `a > b` is the mirror of `a < b`. A minimum, a maximum and a difference
-  have no mirror.
+- Mirror: the primitive (or, in HIR, the operator) that produces the same value when its first two operands are swapped.
+  A commutative primitive is its own mirror, and `a > b` is the mirror of `a < b`. A difference has no mirror. A minimum
+  or a maximum of two floats is its own mirror in HIR, where either operand may answer a tie (see the Fastmath charter),
+  but has none as a primitive, whose results are exact to the bit.
 - Error output: an output of an operator block that flags a failure caused by the input data, such as a division by zero
   or an argument outside a function's domain.
 - Step: one word of the microcode. A microcode word is a pre-decoded control word that drives every operator and every
@@ -196,7 +197,8 @@ Each entry relies only on the entries above it.
 
 We depart from IEEE 754 wherever that makes sense for numerical control and signal processing. For example, Holoso has
 no NaN and no subnormal numbers, and the sign of a zero carries no meaning: folding and the algebraic identities may
-give a zero of either sign where IEEE 754 prescribes one.
+give a zero of either sign where IEEE 754 prescribes one. For the same reason, the minimum or the maximum of two
+operands that compare equal may be either of them, whatever the order in which the source names them.
 
 The optimizer does not model the hardware. This rule is the easiest one to break, because breaking it looks like
 diligence. Constant folding and constant evaluation use the compiler's own arithmetic, with integers of unlimited range
@@ -380,14 +382,16 @@ produces both the angle and the magnitude. An integer subtraction produces the d
 how its operands compare, and the comparator produces its flags together with the minimum and the maximum. Therefore,
 when several operations in one basic block use the same drive and read the same operands, in the same order and with the
 same conditioners, they become a single firing when LIR is built, regardless of how lowering produced them. The order of
-the operands matters here. HIR moves a constant operand to the right wherever the operation has a mirror, and selection
-brings a few operations to a common order, such as a comparison by way of its mirror or a magnitude to the operand order
-of an atan2 of the same pair, but no other rewrite brings two operations to a common operand order before firings form,
-so `min(a, b)` next to `max(b, a)`, or `a + b` next to `b + a`, still needs two firings. Within that limit, the
-following results cost no hardware of their own. The relations, the minimum and the maximum of one pair of float
-operands share one comparator firing. The relations between two integers that are also subtracted come from the
-subtraction. A rounding and the integer conversion of the same rounding share one firing of the rounder, and the
-quotient and the remainder share one firing of the divider. Chains of negations and inversions fold into the
+the operands matters here, so operations that read one pair in opposite orders are brought to a common order first. HIR
+interns an operation together with its mirror, which makes `a + b` and `b + a`, or `a < b` and `b > a`, a single value,
+and likewise two fused multiply-adds that differ only in the order of their factors, or two magnitudes whose first two
+legs are swapped. Different results of one pair are left to MIR: once selection has settled what each port reads, it
+exchanges the operands of an operation to let it join the firing of another, provided the operation has a mirror or is a
+float minimum or maximum. A difference keeps the order in which it was written, and the comparisons of the same pair
+follow it. The following results therefore cost no hardware of their own. The relations, the minimum and the maximum of
+one pair of float operands share one comparator firing. The relations between two integers that are also subtracted come
+from the subtraction. A rounding and the integer conversion of the same rounding share one firing of the rounder, and
+the quotient and the remainder share one firing of the divider. Chains of negations and inversions fold into the
 conditioners of the operations that read them.
 
 A primitive also has an initiation interval of its own, distinct from the machine's, which the Glossary defines: the
@@ -461,9 +465,9 @@ assumption it started from was wrong, such as which attributes are state or what
 starts over rather than patching its result. Partial evaluation folds an operation only when all of its operands are
 known, using the same lowering and the same operator evaluation as HIR. Algebraic identities over values left for run
 time belong to the HIR optimizer, in line with the fastmath charter. The residual program consists of typed scalars.
-Early returns and loop exits become real control-flow edges rather than predicated code, which leaves HIR emission
-mechanical. Three policies limit what the evaluation attempts. First, the compiler does not try to predict whether
-running the kernel on the host would raise an exception; it reports such a failure only for an operation it must
+Early returns and loop exits become real control-flow edges rather than predicated code, which leaves no semantic
+decision to HIR emission. Three policies limit what the evaluation attempts. First, the compiler does not try to predict
+whether running the kernel on the host would raise an exception; it reports such a failure only for an operation it must
 evaluate itself at compile time. The code and data given to the compiler are trusted, and hardening against hostile
 inputs is rejected as a matter of policy. Second, caution may cost a diagnostic but never a wrong value. Third, every
 expansion the program causes, whether a materialized range, an unrolled loop iteration, an array it builds or an inlined
@@ -472,6 +476,18 @@ instead of hanging the compiler. Two kinds of expansion are exempt from the budg
 the plain-Python implementation of a library function, because it is the lowering of an operation rather than structure
 that the program asked for; what the stub builds still counts. The other is flattening the aggregates that arrive from
 the environment, the module ports or the state.
+
+An exit that does not end the transaction, that is, a `break`, a `continue` or the `return` of an inlined function,
+leaves for the end of a region that the front end wraps around the loop, around a single iteration of it, or around the
+function's body. The paths that left rejoin the others there, each supplying the values it brings. A loop that remains a
+loop is no different: its body is one iteration, and it has a single back edge. Whatever follows a branch that contains
+such an exit is therefore emitted once, no matter how many arms of the branch go on. The alternative is to continue
+every surviving path separately, which needs no regions and gives each path its own copy of the rest of the code, but
+the copies double with every exit that a path goes around. The paths into the end of a region meet two at a time,
+following the nesting of the branches they left from, because if-conversion collapses only a branch whose two arms meet
+by themselves (see HIR). For the same reason, a region behind which nothing is left to compute shares the end of the
+region around it: in the last iteration of an unrolled loop, for example, a `continue` and a `break` lead to the same
+place.
 
 The scalar types are the `bool`, `int` and `float` of Types, all without a width; hardware formats are bound in MIR and
 below. The front end deliberately departs from Python in these ways:
@@ -650,6 +666,17 @@ lowering collapses is overcounted, and a magnitude, which later expands into abo
 Either error can cost cycles but never produces a wrong answer, so the budget remains a count of the operations present
 rather than a prediction of what the machine will contain.
 
+Nested tests become one test before if-conversion looks at them. Where an `if` holds nothing but another `if`, and the
+two lead to the same place when their conditions fail, `if x: if y:` is `if x and y:`, and the same holds for the `or`
+spellings. The inner block's operations are then computed on every path through the outer test, so they must be safe to
+execute speculatively, and the test that the two make together must fit the if-conversion budget, counting the inner
+block's operations and those of the outer block that its test depends on. That count grows as tests fold into a chain,
+so the budget also bounds the work that the shortest path through the chain does in vain. Where the two failing paths
+bring different values to the place they share, a select picks the one that the outer condition chose. The result is one
+branch with two arms where there were two branches with three, which if-conversion can then collapse. This matters most
+for an early exit: a `return` under two nested conditions, with code after it, otherwise leaves a shape that no diamond
+covers (see Front end).
+
 A `for` loop over a `range` with a trip count known at compile time is fully unrolled if the trip count does not exceed
 the unroll threshold (`unroll_max_trips`). Above that threshold, or when the trip count is known only at run time, it
 becomes a counted loop with a back edge; its step must still be a nonzero constant. A `for` loop over any other iterable
@@ -674,23 +701,22 @@ changing, so every identity and every guard gets a chance to erase an expression
 survivor-based refusal of the fastmath charter requires. A refusal reached through an inlined library composite may
 point at an expression that the kernel never wrote. This is an accepted limitation of the composites, not of the rule.
 
-Strength reduction treats all three scalar types with the same set of rules. Each binary operator that has a mirror
-declares it, so that a constant operand can be moved to the right, and a product or a relation with a constant becomes
-the same node whichever side the constant was written on. The mirror is declared rather than inferred because the
-question concerns exact bits: `fmin` and `fmax`, for example, break ties, such as between a zero and a negative zero,
-according to operand position. Negation and the bitwise complement are involutions (applying one twice gives back the
-original value), so every spelling of a negation becomes the same node and `-(-x)` costs nothing; folds that rely on two
-operands being equal, or being complements of each other, use the same fastmath license as `x/x == 1`. A constant power
-of two turns a product into a saturating power-of-two scaling, a floor division into a right shift (which is exactly
-floor division, including for negative dividends), and a remainder into a two's-complement mask. No rule may create a
-left shift, however: MIR feeds the machine word to the graph and reruns the optimizer in a loop that ends only because
-every round removes a left shift or a magnitude and no pass creates either (see MIR). Constant float scalings compose by
-adding their exponents rather than by multiplying the numbers, and a power-of-two scaling stores only its exponent, as
-an integer saturated to the word. A float expression `x * 2**40` therefore builds at any width, and composing two
-scalings of one value cannot itself fail. An integer scaling is built as the multiplication it is, so the machine word
-must be able to hold its factor. An infinity test combined by `and` with a sign test of the same value is a test for
-infinity of one sign, so `isinf(x) and x > 0` becomes a single test for positive infinity; this rewrite is made only
-where it removes a test that nothing else reads.
+Strength reduction treats all three scalar types with the same set of rules. Each operator that has a mirror declares
+it, so that a constant operand can be moved to the right, and a product or a relation with a constant becomes the same
+node whichever side the constant was written on. Negation and the bitwise complement are involutions (applying one twice
+gives back the original value), so every spelling of a negation becomes the same node and `-(-x)` costs nothing; an
+absolute value ignores every sign beneath it, so `abs(-x)` is `abs(x)`; folds that rely on two operands being equal, or
+being complements of each other, use the same fastmath license as `x/x == 1`. A constant power of two turns a product
+into a saturating power-of-two scaling, a floor division into a right shift (which is exactly floor division, including
+for negative dividends), and a remainder into a two's-complement mask. No rule may create a left shift, however: MIR
+feeds the machine word to the graph and reruns the optimizer in a loop that ends only because every round removes a left
+shift or a magnitude and no pass creates either (see MIR). Constant float scalings compose by adding their exponents
+rather than by multiplying the numbers, and a power-of-two scaling stores only its exponent, as an integer saturated to
+the word. A float expression `x * 2**40` therefore builds at any width, and composing two scalings of one value cannot
+itself fail. An integer scaling is built as the multiplication it is, so the machine word must be able to hold its
+factor. An infinity test combined by `and` with a sign test of the same value is a test for infinity of one sign, so
+`isinf(x) and x > 0` becomes a single test for positive infinity; this rewrite is made only where it removes a test that
+nothing else reads.
 
 A constant scaling of a float value has one canonical HIR form: the value itself, a scaling by a power of two, or a
 product by the constant's magnitude, with a negation around it when the constant is negative. Thus `x*3.0` and `x*-3.0`
@@ -784,18 +810,18 @@ the rounder as the integer result of a rounding. A kernel can therefore be refus
 explicitly used.
 
 The minimum and the maximum of one pair, the sine and the cosine of one angle, and a rounding and its integer conversion
-are each selected onto a drive they share, so they become one firing when LIR is built. Only two selections consult
-their neighbors, in MIR, the first layer that knows the semantics of the hardware. One is a comparison read from the
-flags of an operation in the same block that already orders the same two operands: an integer subtraction, a float
-minimum or maximum, or an earlier comparison of the same pair, so that `b < a`, for example, reuses `a < b` as its
-mirror. The other is a magnitude fused into an atan2 of the same pair. The polarity of a boolean value, that is, whether
-it is stored as itself or inverted, is settled once selection has seen all of its readers. Inversion is free on either
-side of a register, except on a phi arm, where reading through an inversion requires either a copy into the phi's
-register or a second landing at the producer (see Control flow). A relation and its complement over the same operands in
-one block, such as `a < b` next to `a >= b`, are a single flag of a single firing: the flag is held in one register, and
-the complement is read through an inversion. An operation whose every reader would invert it stores its result inverted
-instead. A value that some reader reads as written keeps the polarity that the kernel wrote; a branch is such a reader,
-because it reads its condition as written and swaps its targets rather than inverting it.
+are each selected onto a drive they share, so they become one firing when LIR is built. Only two decisions consult the
+neighbors of an operation, and both belong to MIR, the first layer that knows the semantics of the hardware. One gives
+operations of one block that read the same pair in opposite orders a common order (see Operators), so that `b <= a`, for
+example, is read from the flags of a firing that computes `a < b`, `min(a, b)` or `a - b`. The other fuses a magnitude
+into an atan2 of the same pair. The polarity of a boolean value, that is, whether it is stored as itself or inverted, is
+settled once selection has seen all of its readers. Inversion is free on either side of a register, except on a phi arm,
+where reading through an inversion requires either a copy into the phi's register or a second landing at the producer
+(see Control flow). A relation and its complement over the same operands in one block, such as `a < b` next to `a >= b`,
+are a single flag of a single firing: the flag is held in one register, and the complement is read through an inversion.
+An operation whose every reader would invert it stores its result inverted instead. A value that some reader reads as
+written keeps the polarity that the kernel wrote; a branch is such a reader, because it reads its condition as written
+and swaps its targets rather than inverting it.
 
 ## LIR
 
@@ -816,14 +842,16 @@ conventional CPU, was tried and abandoned, because its read and write multiplexe
 
 The LIR scheduler performs pipelined list scheduling within each block. Ready operations are issued in the order of
 their critical paths, each on the earliest cycle at which its operands are ready and an operator instance is free.
-Operator latencies are fully static and independent of the data. A latency may depend on the firing's immediate, but the
-immediate comes from the microcode, not from the data. The whole schedule is therefore computed at compile time, and the
-backend replays it with a cycle counter and needs no scoreboard, the hardware that tracks which results are ready. The
-latency model is load-bearing, not advisory: the backend commits each result at its issue cycle plus its latency without
-looking at the operator's `out_valid`, so an inaccurate latency is a correctness bug. A primitive's latency is the
-timing of the operator block that an instance running only that primitive would render. As ZKF guarantees, every
-specialized operator block from which the RTL is rendered keeps that timing, so the two cannot drift apart (see
-Operators).
+Operations with critical paths of equal length are common, and when they compete for an instance, the order among them
+can decide how long the block takes. No single rule is best for every block, so the build tries a few of them on each
+block and keeps another where the program as a whole gains (see Control flow). Operator latencies are fully static and
+independent of the data. A latency may depend on the firing's immediate, but the immediate comes from the microcode, not
+from the data. The whole schedule is therefore computed at compile time, and the backend replays it with a cycle counter
+and needs no scoreboard, the hardware that tracks which results are ready. The latency model is load-bearing, not
+advisory: the backend commits each result at its issue cycle plus its latency without looking at the operator's
+`out_valid`, so an inaccurate latency is a correctness bug. A primitive's latency is the timing of the operator block
+that an instance running only that primitive would render. As ZKF guarantees, every specialized operator block from
+which the RTL is rendered keeps that timing, so the two cannot drift apart (see Operators).
 
 Every kind of result, pooled or inline, on either register bank, follows one cycle-accurate timing model built from two
 named quantities: the fetch lag and the read-first cycle (see issue, commit and landing in the Glossary). The two banks
@@ -911,12 +939,18 @@ landing of a pooled firing's output port, or as a second write of an inline expr
 it has one. The sign of a float arm is never written by its producer, so that copy stays. When a later second landing
 makes an earlier one useless because the copy is needed anyway, the earlier one is abandoned.
 
-Both rewrites are tried on the installs that remain after coalescing, which is cheap compared with register coloring,
-and the length of a path is the sum of the PC spans of its blocks. A rewrite is kept if it shortens some block and
-lengthens none, because a rewrite that lengthens a block trades latency between paths. Bypassing an arm block behind a
-predecessor that overlaps its successor does exactly that, by forcing the predecessor to drain into the merge. The
-registers, multiplexer arms and operator instances (within each operator's configured count) that a rewrite may cost are
-not weighed against the cycles it saves: speed comes first, and an operator's configured instance count is the user's
+A third rewrite is independent of merges: it schedules a block anew under another rule for choosing among operations
+with critical paths of equal length, preferring either the operation written first, or the one that the most other
+operations wait for and then the one written first or last. It is proposed for each block that would end sooner, but a
+shorter block is not always a shorter path, because the block may hand its last results over to its successor later than
+before.
+
+The rewrites are tried on the installs that remain after coalescing, which is cheap compared with register coloring, and
+the length of a path is the sum of the PC spans of its blocks. A rewrite is kept if it shortens some block and lengthens
+none, because a rewrite that lengthens a block trades latency between paths. Bypassing an arm block behind a predecessor
+that overlaps its successor does exactly that, by forcing the predecessor to drain into the merge. The registers,
+multiplexer arms and operator instances (within each operator's configured count) that a rewrite may cost are not
+weighed against the cycles it saves: speed comes first, and an operator's configured instance count is the user's
 permission to use every one of those instances.
 
 ## Backend (VLIW/ZISC)

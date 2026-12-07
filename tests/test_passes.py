@@ -43,7 +43,9 @@ from holoso._hir import (
     Operator,
     optimize,
 )
-from holoso._hir import NoNumber
+from holoso._hir import FloatComparison, NoNumber
+from holoso._hir._evaluate import HirEvaluator
+from holoso._util import Relation
 from holoso._hir._const import BoolConst
 from holoso._hir import Branch, BoolSelect, FloatDiv as HirFloatDiv, Phi, FloatSelect
 from holoso._hir import (
@@ -519,6 +521,16 @@ def _hir_of(target: object, ifconv_max_ops: int = DEFAULT_IFCONV_MAX_OPS) -> Hir
 # a surviving real branch makes the latency data-dependent and latency[1] is None.
 
 
+def test_an_absolute_value_ignores_the_signs_beneath_it() -> None:
+    def kernel(x: float, y: float) -> float:
+        return abs(-x) - abs(x) + y
+
+    def passthrough(x: float, y: float) -> float:
+        return y
+
+    assert _synth(kernel, name="abs_signs").latency == _synth(passthrough, name="passthrough").latency
+
+
 def test_if_conversion_collapses_a_pure_diamond() -> None:
     def f(a: float, b: float) -> float:
         if a > b:
@@ -814,6 +826,141 @@ def test_if_conversion_collapses_nested_chains_to_one_block() -> None:
     sim = result.numerical_model.elaborate()
     for x, y in [(1.0, 2.0), (-1.0, 2.0), (1.0, -2.0), (-1.5, -0.5)]:
         assert float(sim.run(x, y)[0]) == f(x, y)
+
+
+def _returns_under_two_tests(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+    return a - b
+
+
+def _returns_under_one_conjunction(a: float, b: float) -> float:
+    if a > 0.0 and b > 0.0:
+        return a + b
+    return a - b
+
+
+def _returns_under_two_failing_tests(a: float, b: float) -> float:
+    if a <= 0.0:
+        pass
+    else:
+        if b <= 0.0:
+            pass
+        else:
+            return a + b
+    return a - b
+
+
+@pytest.mark.parametrize(
+    "nested, flat",
+    [
+        (_returns_under_two_tests, _returns_under_one_conjunction),
+        (_returns_under_two_failing_tests, _returns_under_one_conjunction),
+    ],
+)
+def test_nested_ifs_cost_what_one_compound_test_does(
+    nested: Callable[[float, float], float], flat: Callable[[float, float], float]
+) -> None:
+    def kernel(a: float, b: float) -> float:
+        return nested(a, b) * 2.0
+
+    def reference(a: float, b: float) -> float:
+        return flat(a, b) * 2.0
+
+    result = _synth(kernel, name="nested_ifs")
+    assert result.latency == _synth(reference, name="compound_test").latency
+    sim = result.numerical_model.elaborate()
+    for a, b in itertools.product((-1.5, 0.5, 1.5, 4.0), repeat=2):
+        assert float(sim.run(a, b)[0]) == kernel(a, b), (a, b)
+
+
+def test_nested_ifs_failing_with_different_values_meet_in_a_select() -> None:
+    def helper(a: float, b: float) -> float:
+        r = a
+        if a > 0.0:
+            r = a * 2.0
+            if b > r:
+                return r + b
+        return r - b
+
+    def kernel(a: float, b: float) -> float:
+        return helper(a, b) * 2.0
+
+    result = _synth(kernel, name="nested_ifs_select")
+    assert result.latency[1] is not None
+    sim = result.numerical_model.elaborate()
+    for a, b in itertools.product((-1.5, 0.5, 1.5, 4.0), repeat=2):
+        assert float(sim.run(a, b)[0]) == kernel(a, b), (a, b)
+
+
+def test_a_chain_of_folded_tests_stays_within_the_budget() -> None:
+    # Each break's test folds into the one before it, which the first trip's break then computes too, until the test
+    # they make together is as large as the budget allows: a longer chain leaves the shortest path where it was.
+    def breaks_within(trips: int) -> Callable[[float], float]:
+        def kernel(x: float) -> float:
+            for _ in range(trips):
+                if x < 0.5:
+                    break
+                x = x - 1.0
+            return x
+
+        return kernel
+
+    shortest = [_synth(breaks_within(trips), name=f"breaks_{trips}").latency[0] for trips in (16, 32)]
+    assert shortest[0] == shortest[1]
+
+
+def test_a_fold_leaves_a_merge_with_one_predecessor_for_pruning() -> None:
+    # The first fold leaves the shared block with one predecessor and a phi, which must not be folded next as an inner
+    # test, losing the phi. Built directly: the front end leaves no branch into a block with several predecessors.
+    builder = HirBuilder()
+    entry, test, shared, high, low, end = (builder.block() for _ in range(6))
+    builder.position_at(entry)
+    a, b = builder.input("a", HirFloatType()), builder.input("b", HirFloatType())
+    zero, one, two = builder.float_const(0.0), builder.float_const(1.0), builder.float_const(2.0)
+    builder.branch(builder.operation(FloatComparison(Relation.GT), [a, zero]), test, shared)
+    builder.position_at(test)
+    builder.branch(builder.operation(FloatComparison(Relation.GT), [b, zero]), low, shared)
+    builder.position_at(shared)
+    v = builder.phi(HirFloatType(), [(entry, a), (test, b)])
+    builder.branch(builder.operation(FloatComparison(Relation.GT), [v, one]), high, low)
+    builder.position_at(high)
+    doubled = builder.operation(FloatMul(), [v, two])
+    builder.jump(end)
+    builder.position_at(low)
+    g = builder.phi(HirFloatType(), [(test, a), (shared, v)])
+    incremented = builder.operation(FloatAdd(), [g, one])
+    builder.jump(end)
+    builder.position_at(end)
+    builder.output("out_0", builder.phi(HirFloatType(), [(high, doubled), (low, incremented)]))
+    builder.ret()
+
+    def reference(a: float, b: float) -> float:
+        if a > 0.0 and b > 0.0:
+            return a + 1.0
+        v = b if a > 0.0 else a
+        return v * 2.0 if v > 1.0 else v + 1.0
+
+    hir = optimize(builder.finish(), DEFAULT_IFCONV_MAX_OPS)
+    for a_, b_ in [(1.0, 2.0), (1.0, -1.0), (2.0, -1.0), (-1.0, 5.0), (-3.0, 0.0), (0.5, 0.5), (1.0, 3.0)]:
+        assert HirEvaluator(hir).run(a_, b_) == [reference(a_, b_)], (a_, b_)
+
+
+def test_nested_ifs_do_not_speculate_an_inner_division() -> None:
+    # A division hoisted out of the inner test would run, and could raise the error output, on the path the outer test
+    # rejects. That error is not visible to the numerical model, and the branch survives on the quotient below either
+    # way, so the public latency is blind too: white-box.
+    def f(a: float, b: float) -> float:
+        if b > 0.0:
+            if a / b > 1.0:
+                return a / (b - 1.0)
+        return b
+
+    hir = _hir_of(f)
+    entry = next(block for block in hir.blocks if block.id == hir.entry)
+    operators = [node.operator for vid in entry.operations if isinstance(node := hir.nodes[vid], Operation)]
+    assert not any(isinstance(operator, HirFloatDiv) for operator in operators)
 
 
 def test_if_conversion_repoints_loop_header_phi_arms() -> None:
@@ -1396,8 +1543,8 @@ def test_a_state_slot_live_out_follows_a_merge_pruning_collapses() -> None:
 
 def test_a_proven_break_kills_the_back_edge_and_collapses_the_carried_merges() -> None:
     # The latch becomes unreachable, so the header's loop-carried phis lose their latch arm and collapse. Distinct
-    # from a loop deleted whole, where no merge has to be repaired at all. The outer runtime loop keeps the public
-    # latency data-dependent whether or not the break is decided, so the discriminator is blind here: white-box.
+    # from a loop deleted whole, where no merge has to be repaired at all, which the public latency cannot tell:
+    # white-box.
     def breaks_on_the_first_trip(x: float, n: float) -> float:
         y = x
         t = n
@@ -1408,7 +1555,8 @@ def test_a_proven_break_kills_the_back_edge_and_collapses_the_carried_merges() -
             t = t - 1.0
         return y
 
-    hir = optimize(lower(breaks_on_the_first_trip, DEFAULT_UNROLL_MAX_TRIPS).hir, DEFAULT_IFCONV_MAX_OPS)
+    # A zero budget keeps the loop's own test a real branch, so a phi remains to look at.
+    hir = optimize(lower(breaks_on_the_first_trip, DEFAULT_UNROLL_MAX_TRIPS).hir, 0)
     assert (
         len([block for block in hir.blocks if isinstance(block.terminator, Branch)]) == 1
     ), "only the loop's own runtime test may survive; the break's guard is decided"

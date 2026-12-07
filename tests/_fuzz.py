@@ -134,6 +134,7 @@ class Shape(Enum):
     RELATION_PAIR = auto()  # two comparator taps over the same ordered operand pair
     EXACT_WIRING = auto()  # exact non-commutative arithmetic that exposes operand transposition
     REDUCTION = auto()  # an unrolled `for` reduction over a literal range
+    EXITS = auto()  # breaks, continues and returns under nested branches of nested loops, inside a callee
     STATE = auto()  # persistent private slots (a stateful class), including the chained-slot pattern
     FMA = auto()  # a spelled fused multiply-add, which is what sends the kernel through the machines with the operator
 
@@ -325,6 +326,7 @@ class _Emitter:
         self._bools: list[str] = []
         self._counter = 0
         self._lines: list[_Line] = []
+        self.helpers: list[str] = []  # functions the kernel calls, its twin with it
         self.return_line = ""  # set by the assembly step before rendering
         self.return_annotation = "float"  # a multi-lane return overrides this to a tuple[...]
 
@@ -740,6 +742,51 @@ def _emit_reduction(em: _Emitter) -> _Fragment:
     return _fragment(acc, Mode.CONTINUOUS, frozenset({Shape.REDUCTION}))
 
 
+def _emit_exits(em: _Emitter) -> _Fragment:
+    """
+    A callee whose loops, unrolled and data-dependent, leave early wherever the branches of their bodies say so. Every
+    path tallies small integers and compares inputs, so the answer is exact and tells the paths apart.
+    """
+    name = em.fresh("exits")
+    inputs = em.pick_floats(2)
+    lines = [_body("tally = 0.0")]
+
+    def condition() -> str:
+        if em.chance(0.3):
+            return f"tally {em.choice(['<', '>'])} {em.randint(1, 9)}.0"
+        return f"{em.choice(['p', 'q'])} {em.choice(['<', '>='])} {em.choice(['0.0', '1.0', '-2.0', 'p', 'q'])}"
+
+    def suite(indent: int, depth: int, leaves: bool) -> None:
+        lines.append(_body(f"tally = tally + {em.randint(1, 5)}.0", indent))
+        for _ in range(em.randint(1, 2) if depth else 0):
+            lines.append(_body(f"if {condition()}:", indent))
+            then_leaves = em.chance(0.6)
+            suite(indent + 1, depth - 1, then_leaves)
+            if em.chance(0.4):
+                lines.append(_body("else:", indent))
+                # One arm goes on, or no path might be left to go round a data-dependent loop.
+                suite(indent + 1, depth - 1, not then_leaves and em.chance(0.5))
+            lines.append(_body(f"tally = tally {em.choice(['+', '-'])} {em.randint(1, 9)}.0", indent))
+        if leaves:
+            lines.append(_body(em.choice(["break", "continue", "return tally", "return tally - 500.0"]), indent))
+
+    for _ in range(em.randint(1, 2)):
+        residual = em.chance(0.4)
+        if residual:
+            lines += [_body("n = 2.0 if p < q else 3.0"), _body("while n > 0.0:"), _body("n = n - 1.0", 1)]
+        else:
+            lines.append(_body(f"for _ in range({em.randint(2, 3)}):"))
+        if em.chance(0.3):
+            lines.append(_body("for _ in range(2):", 1))
+            suite(2, 2, False)
+        suite(1, 2, False)
+    body = "\n".join("    " * (indent + 1) + line for indent, line in [*lines, _body("return tally")])
+    em.helpers.append(f"def {name}(p: float, q: float) -> float:\n{body}\n")
+    result = em.fresh("r")
+    em.emit(f"{result} = {name}({', '.join(inputs)})")
+    return _fragment(result, shapes=frozenset({Shape.EXITS}))
+
+
 def _emit_bool_logic(em: _Emitter) -> _Fragment:
     """Cross-domain bool/float logic, exact because the float cast of a boolean is 0.0 or 1.0."""
     a, b = em.pick_floats(2)
@@ -876,6 +923,7 @@ _STATELESS_TEMPLATES: list[Callable[[_Emitter], _Fragment]] = [
     _emit_bounded_loop,
     _emit_diamond_then_loop,
     _emit_reduction,
+    _emit_exits,
     _emit_bool_logic,
     _emit_exact_select,
     _emit_exact_clamp,
@@ -891,6 +939,7 @@ _DIRECTED_TEMPLATES: list[Callable[[_Emitter], _Fragment]] = [
     # `_assert_danger_survived` enforces the two-forward-branch nested invariant on every run.
     lambda em: _emit_diamond(em, nested=True),
     _emit_fused_arm_branch,
+    _emit_exits,
 ]
 
 
@@ -930,7 +979,7 @@ def _finish_function_kernel(
     definitions = [_assemble_function(name, params, bool_set, em.render_body(), em.return_line, em.return_annotation)]
     if em.has_twin:
         definitions.append(_assemble_twin(name, params, em.render_twin_body(), em.return_line))
-    source = _assemble_module(definitions)
+    source = _assemble_module([*em.helpers, *definitions])
     module = _render_module(name, source)
     kernel = getattr(module, name)
     return GeneratedKernel(

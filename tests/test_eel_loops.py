@@ -7,8 +7,11 @@ for. The shapes are oracle-verified against CPython or pinned on the public arti
 from collections.abc import Callable, Mapping, Sequence
 
 import dataclasses
+import itertools
+import tracemalloc
 
 import numpy as np
+import pytest
 from jaxtyping import Float64
 
 import holoso
@@ -16,7 +19,7 @@ from holoso import OperatorOptions, Options
 from holoso._eel import lower
 
 from ._eeloracle import assert_hir_matches_reference
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
+from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, default_options
 from ._public import strip_locations
 from . import _options as lean
 
@@ -703,7 +706,7 @@ def _continue_then_break_while(x: float) -> float:
     return marker
 
 
-def _broadcast_helper(x: float, y: float) -> float:
+def _return_and_break_helper(x: float, y: float) -> float:
     for _ in range(1):
         if x > 0.0:
             return x
@@ -714,8 +717,8 @@ def _broadcast_helper(x: float, y: float) -> float:
     return y
 
 
-def _residual_while_on_broadcast_lane(x: float, y: float) -> float:
-    return _broadcast_helper(x, y)
+def _residual_while_behind_a_return(x: float, y: float) -> float:
+    return _return_and_break_helper(x, y)
 
 
 def _early_convergence(x: float, tol: float) -> float:
@@ -840,10 +843,10 @@ def _promoted_carry_with_continue(n: float, c: bool) -> float:
     return float(k)
 
 
-def _broadcast_exit_helper(x: float, y: float) -> float:
+def _exits_behind_a_return_helper(x: float, y: float) -> float:
     for _ in range(1):
         if x > 0.0:
-            return x  # the pending lane leaves two sinks open, so the exits below are born broadcast
+            return x  # still pending where the second loop leaves
         if y > 1.0:
             break
     for i in range(3):
@@ -853,8 +856,8 @@ def _broadcast_exit_helper(x: float, y: float) -> float:
     return y
 
 
-def _exits_on_a_broadcast_piece(x: float, y: float) -> float:
-    return _broadcast_exit_helper(x, y)
+def _exits_behind_a_return(x: float, y: float) -> float:
+    return _exits_behind_a_return_helper(x, y)
 
 
 class _ElideWithLoopExits:
@@ -879,19 +882,16 @@ def test_loop_exits_match_cpython() -> None:
     _oracle(_break_at_threshold, [{"t": 0.0}, {"t": 1.0}, {"t": 2.0}, {"t": 3.0}, {"t": 4.5}])
     _oracle(_continue_under_residual_condition, [{"x": -1.0}, {"x": 1.5}, {"x": 2.5}, {"x": 5.0}])
     _oracle(_break_then_continue, [{"x": 0.5}, {"x": 2.0}, {"x": 4.0}, {"x": 100.0}])
-    # The break lane's env must be a snapshot: the continue-lane fold revives the frame dict in place,
-    # which would corrupt a pending lane captured by reference.
+    # The break must snapshot its environment: the trip's end rebinds the frame's in place while the break is pending.
     _oracle(_continue_then_break, [{"x": -1.0}, {"x": 0.5}, {"x": 1.5}, {"x": 2.5}, {"x": 5.0}])
     _oracle(_continue_then_break_while, [{"x": -1.0}, {"x": 1.5}, {"x": 2.5}, {"x": 3.5}, {"x": 5.0}])
     _oracle(
         _unrolled_break_inside_residual_while,
         [{"x": 0.2, "n": 2.0}, {"x": -1.0, "n": 3.0}, {"x": 5.0, "n": 1.0}, {"x": 0.0, "n": 0.0}],
     )
-    # A pending callee return keeps the loop's lanes from sealing, so the following residual while is
-    # broadcast into both open sinks; the emitter must scrub body-only bindings at each loop's exit, or
-    # the arm join phis values that do not dominate it.
+    # Body-only bindings must not outlive the loop, or what joins behind it takes values that do not dominate it.
     _oracle(
-        _residual_while_on_broadcast_lane,
+        _residual_while_behind_a_return,
         [{"x": -1.0, "y": -1.0}, {"x": 1.0, "y": 5.0}, {"x": -2.0, "y": 3.0}, {"x": -1.0, "y": 2.0}],
     )
 
@@ -899,8 +899,6 @@ def test_loop_exits_match_cpython() -> None:
 def test_residual_loop_exits_match_cpython() -> None:
     _oracle(_continue_in_residual_while, [{"x": 9.5}, {"x": 4.0}, {"x": 0.0}, {"x": -2.0}, {"x": 17.25}])
     _oracle(_early_convergence, [{"x": 8.0, "tol": 1.0}, {"x": 1.0, "tol": 2.0}, {"x": 100.0, "tol": 0.0}])
-    # The back-edge int-to-float conversion must reach every back sink: a direct continue bypasses the
-    # flat body tail, so a conversion placed only there leaves the continue arm without the converted atom.
     _oracle(_int_rebind_on_continue, [{"c": True, "x": 2.0}, {"c": False, "x": 3.0}, {"c": True, "x": 0.0}])
     _oracle(_continue_only_body, [{"x": 4.0}, {"x": 0.5}, {"x": 0.0}, {"x": -1.0}])
     # The fall path never survives here, yet the continues keep a real back edge: this must stay accepted.
@@ -912,9 +910,8 @@ def test_residual_loop_exits_match_cpython() -> None:
     # The promote-and-rerun cycle discards a pass that already built exit lanes and terminators.
     _oracle(_promoted_carry_with_break, [{"n": 6.0}, {"n": 1.0}, {"n": 0.0}, {"n": 3.0}])
     _oracle(_promoted_carry_with_continue, [{"n": 4.0, "c": True}, {"n": 4.0, "c": False}, {"n": 0.0, "c": True}])
-    # An exit lane born while several sinks are still open, and output-row elision at an in-loop return
-    # site that shares the loop with a break.
-    _oracle(_exits_on_a_broadcast_piece, [{"x": 1.0, "y": 0.0}, {"x": -1.0, "y": 5.0}, {"x": -1.0, "y": 0.5}])
+    # Output-row elision at an in-loop return site that shares the loop with a break.
+    _oracle(_exits_behind_a_return, [{"x": 1.0, "y": 0.0}, {"x": -1.0, "y": 5.0}, {"x": -1.0, "y": 0.5}])
     _oracle(
         _ElideWithLoopExits().step,
         [{"x": 4.0, "cap": 3.0}, {"x": 2.0, "cap": 100.0}, {"x": 0.0, "cap": 1.0}, {"x": 5.0, "cap": 0.0}],
@@ -923,6 +920,324 @@ def test_residual_loop_exits_match_cpython() -> None:
         _AccumulateUntil().step,
         [{"x": 3.5, "cap": 10.0}, {"x": 5.0, "cap": 4.0}, {"x": 0.0, "cap": 1.0}, {"x": 2.0, "cap": 0.5}],
     )
+
+
+def _continue_and_break_interleaved(x: float, y: float) -> float:
+    for _ in range(5):
+        if x < y:
+            x = x + 1.0
+            continue
+        x = x - y
+        if x < 0.5:
+            break
+    return x
+
+
+def _nested_guards(a: int, b: int) -> int:
+    for i in range(5):
+        if a > i:
+            if b < i:
+                return i
+    return -1
+
+
+def _calls_nested_guards(a: int, b: int) -> int:
+    return _nested_guards(a, b) + 1
+
+
+def _exits_to_three_targets(x: float, y: float) -> float:
+    acc = 0.0
+    for i in range(3):
+        for j in range(3):
+            if x > float(i):
+                if y > float(j):
+                    acc = acc + 1.0
+                    continue
+                if acc > 4.0:
+                    return -acc
+                if acc > 2.0:
+                    break
+            acc = acc + x
+        if acc > 6.0:
+            break
+        if y < 0.0:
+            continue
+        acc = acc * 0.5
+    return acc
+
+
+def _calls_exits_to_three_targets(x: float, y: float) -> float:
+    return _exits_to_three_targets(x, y) * 2.0
+
+
+def _int_on_one_lane_of_three(x: float) -> float:
+    y = 0
+    for i in range(3):
+        if x > float(i) + 2.0:
+            y = 7
+            break
+        if x > float(i):
+            y = y + 2
+            continue
+        y = x * 0.25  # type: ignore[assignment]
+    return y + 0.5
+
+
+def _agreed_result(x: float, n: float) -> float:
+    common = x + 7.0
+    while n > 0.0:
+        n = n - 1.0
+        if n < x:
+            return common
+    return common
+
+
+def _reads_a_value_computed_behind_the_exits(x: float, n: float) -> float:
+    return _agreed_result(x, n) * 2.0
+
+
+def _agreed_range(n: int, k: int) -> range:
+    stop = n + 1
+    while k > 0:
+        k = k - 2
+        if k == 1:
+            return range(stop)
+    return range(stop)
+
+
+def _iterates_a_range_returned_out_of_a_loop(n: int, k: int) -> int:
+    total = 0
+    for i in _agreed_range(n, k):
+        total = total + i
+    return total
+
+
+def _unrolls_until_the_test_turns_residual(n: int, stop_first: bool, skip: bool) -> int:
+    count = 0
+    i = 0
+    active = True
+    while active:
+        if (i == 0 and stop_first) or i == 3:
+            break
+        i += 1
+        active = i < n
+        if skip:
+            continue
+        count += i
+    return count + i
+
+
+class _ReturnsOutOfAnUnrolledLoop:
+    def __init__(self) -> None:
+        self.level = 0.0
+
+    def step(self, x: float) -> float:
+        for i in range(3):
+            if x > float(i):
+                self.level = self.level + x
+                if self.level > 4.0:
+                    return self.level
+            if x < -1.0:
+                break
+            x = x - 0.5
+        self.level = self.level * 0.5
+        return self.level
+
+
+def test_exits_behind_which_several_arms_go_on_match_cpython() -> None:
+    """Through the machine too, as the oracle stops short of the optimizer; every answer is exact in the format."""
+    xy: list[_Row] = [{"x": x, "y": y} for x in (-2.0, 0.25, 1.0, 2.5, 4.0, 7.5) for y in (-1.0, 0.75, 3.0)]
+    options = dataclasses.replace(default_options(holoso.FloatFormat(8, 24)), wint_min=32, regalloc_effort=0)
+    operator = dataclasses.replace(options.operator, ffromint=lean.ffromint())
+    cases: list[tuple[Callable[[], Callable[..., float]], list[_Row]]] = [
+        (lambda: _continue_and_break_interleaved, xy),
+        (lambda: _calls_exits_to_three_targets, xy),
+        (lambda: _calls_nested_guards, [{"a": a, "b": b} for a in (0, 1, 3, 9) for b in (-1, 0, 2, 4)]),
+        (lambda: _int_on_one_lane_of_three, [{"x": x} for x in (-1.0, 0.5, 1.5, 2.5, 3.5)]),
+        (
+            lambda: _reads_a_value_computed_behind_the_exits,
+            [{"x": 1.5, "n": 3.0}, {"x": -1.0, "n": 2.0}, {"x": 0.5, "n": 0.0}],
+        ),
+        (
+            lambda: _iterates_a_range_returned_out_of_a_loop,
+            [{"n": 3, "k": 3}, {"n": 5, "k": 4}, {"n": -2, "k": 0}],
+        ),
+        (
+            lambda: _unrolls_until_the_test_turns_residual,
+            [{"n": n, "stop_first": n == 5, "skip": n == 10} for n in (1, 2, 5, 9, 10)],
+        ),
+        (lambda: _ReturnsOutOfAnUnrolledLoop().step, [{"x": x} for x in (0.5, 2.5, 3.0, -2.0, 5.0)]),
+    ]
+    for make, rows in cases:
+        _oracle(make(), rows)
+        reference = make()
+        model = holoso.synthesize(make(), dataclasses.replace(options, operator=operator)).numerical_model.elaborate()
+        for row in rows:
+            answer, *_ = model.run(*row.values())
+            assert isinstance(answer, (holoso.FloatValue, holoso.IntValue))
+            assert float(answer) == reference(**row), (reference, row)
+
+
+def _early_return_in_an_arm(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+        return a - b
+    return -a
+
+
+def _early_return_in_an_arm_with_else(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+        return a - b
+    else:
+        return -a
+
+
+def _early_return_before_one_result(a: float, b: float) -> float:
+    if a > 0.0:
+        if b < 0.0:
+            return a - b
+        r = a + b
+    else:
+        r = b - a
+    return r
+
+
+def _early_return_in_the_arm_that_goes_on(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+    else:
+        return -a
+    return a - b
+
+
+def _early_return_two_branches_deep(a: float, b: float) -> float:
+    x = a
+    if a > 0.0:
+        if b > 0.0:
+            if a > b:
+                return a - b
+            x = a + b
+        return x
+    return b
+
+
+def _last_iteration_left_both_ways(a: float, b: float) -> float:
+    total = a
+    for _ in range(1):
+        if a > b:
+            if b > 0.0:
+                total = total + b
+                break
+            total = total - b
+            continue
+        total = -total
+    return total
+
+
+def _continue_in_the_last_branch(a: float, b: float) -> float:
+    total = 0.0
+    for i in range(3):
+        if a > float(i):
+            if b > float(i):
+                continue
+            total = total + 1.0
+        else:
+            total = total + a
+    return total
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        _early_return_in_an_arm,
+        _early_return_in_an_arm_with_else,
+        _early_return_before_one_result,
+        _early_return_in_the_arm_that_goes_on,
+        _early_return_two_branches_deep,
+        _last_iteration_left_both_ways,
+        _continue_in_the_last_branch,
+    ],
+)
+def test_a_branch_whose_every_arm_leaves_collapses_into_selects(helper: Callable[[float, float], float]) -> None:
+    def kernel(a: float, b: float) -> float:
+        return helper(a, b) * 2.0
+
+    result = holoso.synthesize(kernel, default_options(holoso.FloatFormat(8, 24)), name="leaves")
+    assert result.latency[0] == result.latency[1], "a branch survived"
+    sim = result.numerical_model.elaborate()
+    for a, b in itertools.product((-1.5, 0.5, 1.5, 4.0), repeat=2):
+        assert float(sim.run(a, b)[0]) == kernel(a, b), (a, b)
+
+
+def test_what_follows_a_pending_exit_is_emitted_once() -> None:
+    """Every trip, and every guard of the helper, adds the same few blocks, whatever exits are pending behind it."""
+
+    def loop_blocks(trips: int) -> int:
+        def kernel(x: float, y: float) -> float:
+            for _ in range(trips):
+                if x < y:
+                    x = x + 1.0
+                    continue
+                x = x - y
+                if x < 0.5:
+                    break
+            return x
+
+        return len(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir.blocks)
+
+    def call_blocks(guards: int) -> int:
+        def helper(a: int, b: int) -> int:
+            for i in range(guards):
+                if a > i:
+                    if b < i:
+                        return i
+            return -1
+
+        def kernel(a: int, b: int) -> int:
+            return helper(a, b) + 1
+
+        return len(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir.blocks)
+
+    for blocks in (loop_blocks, call_blocks):
+        counts = [blocks(n) for n in (2, 4, 6, 8)]
+        assert len({b - a for a, b in itertools.pairwise(counts)}) == 1, counts
+
+
+def test_lowering_memory_grows_with_the_calls_whose_results_stay_live() -> None:
+    def peak(calls: int) -> int:
+        def offset(v: int) -> int:
+            return v + 1
+
+        def kernel(x: int) -> int:
+            total = 0
+            for y in [offset(x + i) for i in range(calls)]:
+                total += y
+            return total
+
+        tracemalloc.start()
+        try:
+            lower(kernel, DEFAULT_UNROLL_MAX_TRIPS)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    assert peak(800) < 3 * peak(400)  # quadratic growth would quadruple it
+
+
+def _thousand_breaks(x: float) -> float:
+    for _ in range(1000):
+        if x < 0.5:
+            break
+        x = x - 1.0
+    return x
+
+
+def test_a_loop_of_many_breaks_builds_within_the_unroll_threshold() -> None:
+    _oracle(_thousand_breaks, [{"x": 0.0}, {"x": 3.25}, {"x": 2000.0}])
 
 
 # ---------------------------------------------------------------------- comprehensions

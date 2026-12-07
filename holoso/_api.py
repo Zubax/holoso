@@ -121,7 +121,8 @@ class Options:
 
     ifconv_max_ops: int = int(os.getenv("HOLOSO_IFCONV_MAX_OPS", "8"))
     """
-    Per-arm operation budget for diamond if-conversion; 0 converts only the operation-free diamonds.
+    Per-arm operation budget for diamond if-conversion, and the budget for the test that two nested `if`s make once
+    folded into one; 0 converts only the operation-free diamonds and folds only tests computed earlier.
     Currently, this counts semantic operations, which may expand into many hardware operations depending on context.
     E.g., addition is always one-to-one, while, say, hypotenuse may expand into a dozen microcode cycles.
     """

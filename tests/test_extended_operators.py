@@ -474,36 +474,58 @@ def test_min_max_dispatch_numpy() -> None:
         assert _bits(out[0]) == lo.bits and _bits(out[1]) == hi.bits, f"a={a} b={b}"
 
 
-def test_min_max_is_not_bit_commutative() -> None:
-    # min/max preserve the selected operand's exact bits and break ties toward the second operand, so they are NOT
-    # bit-commutative: swapping operands can flip the sign of a zero. Two mirrored mins over the same pair must each
-    # keep their source operand order (the primitive must not be marked commutative), or out_0's zero sign diverges
-    # from the reference. At x=0, sign conditioning makes -0, exposing the tie.
-    def kernel(x: float, y: float) -> tuple[float, float]:
-        return (min(-x, y), min(y, -x))
+def test_one_pair_in_either_order_takes_one_firing() -> None:
+    def extrema(a: float, b: float) -> tuple[float, float, bool, bool]:
+        return min(-a, b), max(b, -a), b < -a, -a <= b
 
-    sim = _sim(kernel, "min_max_mirror")
-    for x, y in [(0.0, 0.0), (5.0, 5.0), (-3.0, -3.0), (2.0, 7.0), (-4.0, 1.5)]:
-        neg_x = _negated(_v(x))
-        ref0 = _sort(neg_x, _v(y))[0]
-        ref1 = _sort(_v(y), neg_x)[0]
-        out = sim.run(x, y)
-        assert _bits(out[0]) == ref0.bits, f"min(-x,y) x={x} y={y}"
-        assert _bits(out[1]) == ref1.bits, f"min(y,-x) x={x} y={y}"
+    def products(a: float, b: float) -> tuple[float, float]:
+        return a * b, b * a
 
+    def sums(a: float, b: float) -> tuple[float, float]:
+        return -a + abs(b), abs(-b) - a
 
-def test_min_max_against_a_constant_keeps_its_operand_order() -> None:
-    # At x=0 the tie is between the written +0 and the conditioned -0, so swapping the constant operand flips the sign.
-    def kernel(x: float) -> tuple[float, float]:
-        return min(0.0, -x), max(0.0, -x)
+    def fused(a: float, b: float) -> tuple[float, float]:
+        return math.fma(a, b, 1.5), math.fma(b, a, 1.5)
 
-    sim = _sim(kernel, "min_max_const")
-    for x in [0.0, 2.5, -2.5]:
-        neg_x = _negated(_v(x))
-        low, high = _sort(_v(0.0), neg_x)
-        out = sim.run(x)
-        assert _bits(out[0]) == low.bits, f"min(0.0,-x) x={x}"
-        assert _bits(out[1]) == high.bits, f"max(0.0,-x) x={x}"
+    def magnitudes(a: float, b: float) -> tuple[float, float]:
+        return math.hypot(a, b), math.hypot(b, a)
+
+    def nested(a: float, b: float) -> tuple[float, float]:
+        return min(min(abs(-a), b), 2.0), max(2.0, min(b, abs(a)))
+
+    def minimum(a: float, b: float) -> float:
+        return min(a, b)
+
+    def one_fused(a: float, b: float) -> float:
+        return math.fma(a, b, 1.5)
+
+    def magnitude(a: float, b: float) -> float:
+        return math.hypot(a, b)
+
+    def minimum_of_three(a: float, b: float) -> float:
+        return min(min(a, b), 2.0)
+
+    def product(a: float, b: float) -> float:
+        return a * b
+
+    def total(a: float, b: float) -> float:
+        return a + b
+
+    vectors = list(itertools.product((-2.5, 0.0, 1.0, 2.5), (-1.0, 0.0, 2.5)))
+    for kernel, alone in [
+        (extrema, minimum),
+        (products, product),
+        (sums, total),
+        (fused, one_fused),
+        (magnitudes, magnitude),
+        (nested, minimum_of_three),
+    ]:
+        result = holoso.synthesize(kernel, _ops(), name=kernel.__name__)
+        assert result.latency == holoso.synthesize(alone, _ops(), name=alone.__name__).latency, kernel.__name__
+        sim = result.numerical_model.elaborate()
+        for a, b in vectors:
+            got, want = ([float(value) for value in values] for values in (sim.run(a, b), kernel(a, b)))
+            assert got == pytest.approx(want, rel=1e-6), (kernel.__name__, a, b)
 
 
 def test_min_max_of_constants_fold() -> None:

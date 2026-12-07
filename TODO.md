@@ -11,8 +11,8 @@ A counted `for` above the unroll threshold turns its target into a runtime integ
 aggregate with it (`v[i]`) is refused at the subscript, and one that converts it needs the conversion operator the
 unrolled form folds away; forcing the unroll with `for i in list(range(...))` is the rewrite. Its body is a
 data-dependent region, so installing a whole aggregate into a state attribute there is refused as it is in a
-`while` -- storing elements is the rewrite. A range returned across a helper's own data-dependent region is refused
-at the call, and an unconditional-exit body (`for i in range(n): break`) keeps the existing no-back-edge refusal.
+`while` -- storing elements is the rewrite. A helper that returns different ranges on different paths is refused at the
+call, and an unconditional-exit body (`for i in range(n): break`) keeps the existing no-back-edge refusal.
 
 A data-dependent loop carries the syntactic set of names its body assigns, fixed before the body is interpreted
 because the header phis must exist first. A leaked `for` counter assigned only on a statically-dead path
@@ -48,14 +48,6 @@ join a branch only when every arm agrees in kind; a comprehension `if` filter or
 an exit lane without ever closing the fall path. The exit condition belongs in the header. This is deliberate --
 every cheap detector for the shape misfires on the legitimate counter-spelled loop.
 
-A statement behind a pending `break` or `return` is emitted once per arm that reaches it, and the copies are not drawn
-from the graph expansion budget, so they double with every unrolled trip or early return. Eight trips of
-`if x < y: x = x + 1.0; continue`, `x = x - y`, `if x < 0.5: break` make 1,532 HIR blocks, and twenty-four run out of
-6 GB; a helper of eight `if a > i: if b < i: return i` makes as many. A flat `break` and the root's own returns grow
-linearly, and `unroll_max_trips=0` avoids it for a loop whose index need not be static. The Eel is a tree, where arms
-that rejoin ahead of a pending exit have no common continuation; a residual region with a named exit, as a frame is for
-a return out of a loop, would give them one.
-
 State seeding scans every readable method of a component's class, reached or not, so an unreached setter makes its
 attribute a runtime value and can refuse a kernel that needs it as a constant; a write in a function a decorator
 forwards to is not scanned at all and is refused as unseeded. Seeding from reached writes alone, re-running when a
@@ -74,6 +66,28 @@ converts a diamond whose arms contend for one operator into straight-line code t
 With one integer adder, a branch whose two arms each chain six additions takes 10 cycles as a real branch and 15 once
 converted under the default budget of 8. Since speed comes first, conversion should weigh what the converted region
 costs against the branch, which needs the arms' demand on the operators they share, not only their size.
+
+### An exit under a branch whose arms both go on
+
+In `if a > 0: if b > 0: return a + b`, followed by more code, what follows is reached from two arms and left out by a
+third, so no branch of it is a diamond that if-conversion could collapse. The code is emitted once, where giving each
+arm a copy of its own would leave every branch a diamond. Where the inner block holds nothing but its own test, the two
+tests fold into one (see HIR), and the shape costs nothing. Where the arm that goes on computes something of its own,
+they do not: an `if`/`elif` clamp that returns early takes 21 cycles against 11 with a copy for every path, and a nested
+`continue` ahead of one addition, 3 trips of it, takes 22 to 42 against 18. A `break` and a `continue` out of one arm
+have the same effect in every iteration but the last, for the paths to the loop's end meet before the next iteration
+adds its own.
+
+Duplicating a short continuation into the arms that reach it, within a bound, would cover these too, and comes closest
+to a copy for every path.
+
+### The kernel's own returns are never collapsed
+
+The returns of an inlined function meet two at a time, as their branches are nested, so that if-conversion can collapse
+them; those of the kernel itself all meet at once in the exit block, where it cannot. A clamp written as three returns
+takes 7 cycles in the kernel, where its two tests fold into one (see HIR), and 6 in a helper that the kernel calls.
+Pairing the kernel's own returns is a trade-off, not a fix, for the reason given under "If-conversion can lengthen a
+transaction".
 
 ## LIR
 
@@ -118,12 +132,12 @@ counted loop keeps a four-cycle arm (37 cycles against 33).
 
 ### Layout trial cost
 
-Arm threading and landing a merge arm at its producer judge each candidate by rescheduling and reconverging the whole
-graph, so build time grows with the candidate count times the graph size: negligible on every example, but a generated
-4,896-block kernel with 1,693 threadable arms spends about 13 minutes in threading at regalloc effort 0 (0.45 s per
-candidate). Each landing candidate, a predecessor with residual arms a producer's write can carry, adds a trial of
-its own. A candidate's effect is local to its predecessor's frame and the merge phi's interference, so an incremental
-judgement is possible; it is deferred until a real kernel needs it.
+Arm threading, landing a merge arm at its producer and reordering a block judge each candidate by rescheduling and
+reconverging the whole graph, so build time grows with the candidate count times the graph size: negligible on every
+example, but a generated 4,896-block kernel with 1,693 threadable arms spends about 13 minutes in threading at regalloc
+effort 0 (0.45 s per candidate). Each landing candidate, a predecessor with residual arms a producer's write can carry,
+adds a trial of its own. A candidate's effect is local to its predecessor's frame and the merge phi's interference, so
+an incremental judgement is possible; it is deferred until a real kernel needs it.
 
 ### Primitive-aware binding
 
@@ -134,13 +148,12 @@ divisions and roots, onto separate instances where the schedule allows would spe
 smaller. The binding objective counts only registers and steering arms today, so this needs an area term for each
 instance's set of primitives.
 
-### List-scheduler priority
+### Exact scheduling of small blocks
 
-`schedule_ops` issues ready firings by latency-weighted height to a sink, which ignores instance contention. A
-randomized slack-based priority, 300 trials per block under an independent timing model, found shorter blocks the
-height order misses: rigid_body_scalar by two cycles, imu_fusion's entry and one arm block by one cycle each. Other
-large kernels (both EKFs, cordic_sincos, foc) showed no gain, so the benefit is uneven; a contention-aware priority, or
-a few perturbed orders per block keeping the shortest, are the candidates.
+The scheduler tries a few issue orders per block and keeps the best, yet a list scheduler never leaves an instance idle
+while something can issue, and no fixed order is best for every block. A randomized slack-based priority with 300 trials
+per block found rigid_body_scalar one cycle shorter still. An exact search of the blocks small enough for it is the
+candidate.
 
 ## MIR
 

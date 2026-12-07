@@ -331,7 +331,8 @@ class FCmpPrimitive(ComparatorPrimitive[zkf.Cmp]):
 class FMinPrimitive(PooledPrimitive[zkf.Cmp]):
     """
     The comparator's `min`, which keeps the selected operand's exact bits: on a tie it answers the second operand, so
-    exchanging the operands can flip the sign of a zero, and it has no mirror.
+    exchanging the operands can flip the sign of a zero, and it has no mirror. The fastmath charter lets it answer
+    either operand on a tie, so it is its own exchange.
     """
 
     operator: FCmpOperator
@@ -347,6 +348,10 @@ class FMinPrimitive(PooledPrimitive[zkf.Cmp]):
         a, b = operands
         return f"min({a},{b})"
 
+    @property
+    def exchanged(self) -> PooledPrimitive:
+        return self
+
 
 @dataclass(frozen=True, slots=True)
 class FMaxPrimitive(PooledPrimitive[zkf.Cmp]):
@@ -354,6 +359,10 @@ class FMaxPrimitive(PooledPrimitive[zkf.Cmp]):
 
     operator: FCmpOperator
     output_name: ClassVar[str] = "max"
+
+    @property
+    def exchanged(self) -> PooledPrimitive:
+        return self
 
     def evaluate(self, *operands: ScalarValue, block: zkf.Block | None = None) -> FloatValue:
         block = self.operator.block if block is None else block

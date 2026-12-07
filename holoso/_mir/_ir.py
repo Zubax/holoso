@@ -7,6 +7,8 @@ from typing import assert_never
 
 from .._operators import (
     BoolInversion,
+    Drive,
+    PooledPrimitive,
     PortConditioner,
     Primitive,
     identity_conditioner,
@@ -77,6 +79,9 @@ def _check_conditioner(conditioner: PortConditioner, port_type: ScalarType) -> N
     assert isinstance(conditioner, type(identity_conditioner(port_type)))
 
 
+type FiringKey = tuple[Drive, tuple[tuple[ValueId, PortConditioner], ...]]
+
+
 @dataclass(frozen=True, slots=True)
 class MirOperation:
     """
@@ -106,6 +111,15 @@ class MirOperation:
         result_type = signature.result_type
         assert (self.output_inversion is None) == result_type.is_wide
         object.__setattr__(self, "scalar_type", result_type)
+
+    @property
+    def firing(self) -> FiringKey:
+        """
+        What the firing of a pooled primitive reads: the operations of one block that read alike are one firing,
+        whatever output and inversion each of them answers through.
+        """
+        assert isinstance(self.primitive, PooledPrimitive)
+        return self.primitive.drive, tuple(zip(self.operands, self.operand_conditioners, strict=True))
 
 
 @dataclass(frozen=True, slots=True)

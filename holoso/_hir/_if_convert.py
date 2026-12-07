@@ -23,26 +23,26 @@ import logging
 from ._const import BoolConst
 from .._util import BlockId
 from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, renumber
-from ._operators import BoolSelect, FloatSelect, IntSelect, Operator
-from ._types import BoolType, FloatType, IntType, Type
+from ._operators import SELECT
 
 _logger = logging.getLogger(__name__)
 
-_SELECT: dict[Type, Operator] = {FloatType(): FloatSelect(), IntType(): IntSelect(), BoolType(): BoolSelect()}
+
+def speculatable(hir: Hir, block: Block) -> bool:
+    """Whether every operation of the block may run on a path that does not need it."""
+    for vid in block.operations:
+        node = hir.nodes[vid]
+        assert isinstance(node, Operation)
+        if not node.operator.speculatable:
+            return False
+    return True
 
 
 def _arm_convertible(hir: Hir, preds: dict[BlockId, set[BlockId]], arm: Block, pred: BlockId, max_ops: int) -> bool:
     """A convertible arm: single-pred from `pred`, phi-free, all-speculatable ops within budget, one Jump out."""
     if preds[arm.id] != {pred} or arm.phis or not isinstance(arm.terminator, Jump):
         return False
-    if len(arm.operations) > max_ops:
-        return False
-    for vid in arm.operations:
-        node = hir.nodes[vid]
-        assert isinstance(node, Operation)
-        if not node.operator.speculatable:
-            return False
-    return True
+    return len(arm.operations) <= max_ops and speculatable(hir, arm)
 
 
 def _find_diamond(
@@ -82,7 +82,7 @@ def _splice(hir: Hir, diamond: tuple[Block, Block, Block, Block]) -> Hir:
         phi = nodes[vid]
         assert isinstance(phi, Phi)
         arm_value = dict(phi.arms)
-        nodes[vid] = Operation(_SELECT[phi.type], (terminator.cond, arm_value[arm_t.id], arm_value[arm_f.id]))
+        nodes[vid] = Operation(SELECT[phi.type], (terminator.cond, arm_value[arm_t.id], arm_value[arm_f.id]))
     spliced = Block(
         id=pred.id,
         phis=pred.phis,

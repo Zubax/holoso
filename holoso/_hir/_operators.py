@@ -12,7 +12,7 @@ from typing import ClassVar
 from .._errors import HolosoError
 from .._util import Relation
 from ._const import BoolConst, Const, FloatConst, IntConst, const_value
-from ._types import BoolType, FloatType, IntType, Signature
+from ._types import BoolType, FloatType, IntType, Signature, Type
 
 
 def _float_const(const: Const) -> FloatConst:
@@ -127,8 +127,8 @@ class Operator(ABC):
     @property
     def mirror(self) -> "Operator | None":
         """
-        Declared rather than inferred from the algebra, because the answer is about bits: `fmin` breaks a tie toward
-        the second operand and `fmax` toward the first, so exchanging them flips the sign of a zero.
+        The operator answering the same with its first two operands exchanged, within the license of the fastmath
+        charter: a minimum or a maximum of two equal operands may be either of them.
         """
         return None
 
@@ -421,6 +421,10 @@ class FloatHypot(Operator):
     def signature(self) -> Signature:
         return Signature((FloatType(),) * self.arity, FloatType())
 
+    @property
+    def mirror(self) -> Operator | None:
+        return self if self.arity > 1 else None
+
     def evaluate(self, operands: list[Const]) -> Const:
         return _fold_float(operands, "the magnitude", math.hypot)
 
@@ -470,7 +474,7 @@ class FloatIsNegInf(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatFma(Operator):
+class FloatFma(CommutativeOperator):
     """`a*b + c` rounded once, the product never a value of its own."""
 
     mnemonic: ClassVar[str] = "ffma"
@@ -482,7 +486,7 @@ class FloatFma(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatMin(Operator):
+class FloatMin(CommutativeOperator):
     mnemonic: ClassVar[str] = "fmin"
     signature: ClassVar[Signature] = Signature((FloatType(), FloatType()), FloatType())
     speculatable: ClassVar[bool] = True
@@ -494,7 +498,7 @@ class FloatMin(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatMax(Operator):
+class FloatMax(CommutativeOperator):
     mnemonic: ClassVar[str] = "fmax"
     signature: ClassVar[Signature] = Signature((FloatType(), FloatType()), FloatType())
     speculatable: ClassVar[bool] = True
@@ -886,3 +890,6 @@ class BoolToInt(Operator):
     def evaluate(self, operands: list[Const]) -> Const:
         (a,) = [_bool_const(operand) for operand in operands]
         return IntConst(1 if a.value else 0)
+
+
+SELECT: dict[Type, Operator] = {FloatType(): FloatSelect(), IntType(): IntSelect(), BoolType(): BoolSelect()}

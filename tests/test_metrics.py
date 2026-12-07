@@ -300,8 +300,8 @@ _BASELINE: dict[str, Metrics] = {
     # active drives hold two partial maxima live where a sequential fold would hold one, at no cost in latency: the dot
     # products bound that block, not the max.
     "finite_set_current_controller": Metrics(
-        False, nreg=17, bnreg=4, steering=68, max_read_port=9, max_write_select=4,
-        copies=12, min_latency=99, last_pc=128, max_block_span=72,
+        False, nreg=17, bnreg=4, steering=72, max_read_port=9, max_write_select=4,
+        copies=8, min_latency=99, last_pc=125, max_block_span=72,
     ),
     # The heaviest matrix-library user (matmul, cross, norm, elementwise clamp) composed with real control flow,
     # so it is the gate that would catch a linear-algebra stub expanding into more hardware than it replaced. Its
@@ -309,8 +309,8 @@ _BASELINE: dict[str, Metrics] = {
     # Its two copy-only arms are threaded into the blocks that branch to them; the arm this adds to one read port is the
     # price of the cycles threading saves, which the threading rule does not weigh.
     "imu_fusion": Metrics(
-        False, nreg=42, bnreg=5, steering=159, max_read_port=25, max_write_select=6,
-        copies=15, min_latency=191, last_pc=316, max_block_span=93,
+        False, nreg=43, bnreg=5, steering=157, max_read_port=27, max_write_select=7,
+        copies=15, min_latency=188, last_pc=313, max_block_span=93,
     ),
     # The two graduated filter examples: both straight-line, so every figure is one block's. fir's shifted-out tap is
     # never read, so it keeps no register.

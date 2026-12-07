@@ -32,15 +32,12 @@ output table and each site commits its own outputs and slot live-outs, so a part
 simply continues in the surviving arm. Installing a branch-JOINED aggregate rejects: the join mints a fresh
 allocation for what is one of two runtime objects, erasing the provenance the disjointness checks need.
 
-Every other exit is a PENDING LANE, not a terminator: a break, continue, or callee return holds its branch
-open while the surviving lane's continuation nests into the other arm, and the exit's one consumer -- the
-enclosing loop driver for break/continue, the frame boundary for a callee return -- joins the lanes under
-the one join rule and seals the region flat. A residual loop consumes its own break and continue lanes into
-bare terminators over join temps; a callee return crossing the callee's own residual loop cannot rejoin its
-siblings as arms, so the whole callee region wraps into a frame whose sites converge at the frame exit, and
-until then that one loop stays open for the boundary fold to write into. Root returns discharge inside
-residual loop bodies too (the site's edge leaves before the latch); a body whose every path leaves the loop
-has no back edge, cannot iterate, and rejects.
+Every other exit -- a break, a continue, a callee's return -- ends its path where it stands and waits as a pending LANE
+for its one consumer: the loop for a break, its trip for a continue, the call for a return. The consumer joins its lanes
+and the path that falls through under the one join rule and ends each lane with an exit to the region it wrapped around
+the statements, so what follows a branch that exits follows it once, however many of its arms go on. Root returns
+discharge inside residual loop bodies too (the site's edge leaves before the latch); a body whose every path leaves the
+loop has no back edge, cannot iterate, and rejects.
 """
 
 import dataclasses
@@ -48,6 +45,7 @@ import enum
 import inspect
 import logging
 import types
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..._errors import HolosoError, SynthesisError
@@ -59,7 +57,7 @@ from .._names import hardware_name, indexed_names, port_name, public_slot
 from . import _aggregate, _express, _mutate
 from ._ownership import allocations, borrow, escape, release, share
 from ._reject import reattribute, reject
-from ._residual import assigned_names, drop_return_rows, prune, rechained
+from ._residual import OpenIf, OpenRegion, OpenWhile, Sink, assigned_names, publish, rechained
 from ._snapshot import Snapshotter, describe_opaque as _describe_opaque
 from ._state import (
     READ_PROTOCOLS,
@@ -127,41 +125,15 @@ class Ctx(enum.Enum):
         return Ctx.LOOP if self.loop else Ctx.BRANCH
 
 
-type Sink = list[Stmt | _OpenIf | _OpenWhile]
-
-
-@dataclass(slots=True)
-class _OpenIf:
-    """
-    Arms still receiving statements while an exit lane is pending; frozen into the immutable `If` at
-    publish, so the printer, pruner, and emitter never see one.
-    """
-
-    origin: Origin
-    cond: Atom
-    then: Sink
-    orelse: Sink
-
-
-@dataclass(slots=True)
-class _OpenWhile:
-    """
-    A residual loop published with a return lane still pending inside its body; the frame boundary folds
-    the lane, terminates its arms, and freezes the loop with the rest of the callee region.
-    """
-
-    origin: Origin
-    phis: tuple[LoopPhi, ...]
-    header: Sink
-    cond: Atom
-    body: Sink
-
-
 def _unaliased(annotation: object, origin: Origin, what: str) -> object:
     try:
         return unaliased(annotation)
     except Exception as error:
         reject(origin, f"{what}: the type alias cannot be evaluated: {error}")
+
+
+def _is_phi(back: Scalar, index: int) -> bool:
+    return isinstance(back, ResidualScalar) and isinstance(back.atom, TempRef) and back.atom.index == index
 
 
 def _scalar_leaves(value: Value, origin: Origin) -> list[Scalar]:
@@ -173,28 +145,6 @@ def _scalar_leaves(value: Value, origin: Origin) -> list[Scalar]:
     return scalars
 
 
-def _without_temps(env: _Env) -> _Env:
-    return {key: value for key, value in env.items() if not isinstance(key, int)}
-
-
-def _drop_temps(env: _Env) -> None:
-    for key in [key for key in env if isinstance(key, int)]:
-        del env[key]
-
-
-def _frozen(sink: Sink) -> tuple[Stmt, ...]:
-    out: list[Stmt] = []
-    for item in sink:
-        match item:
-            case _OpenIf():
-                out.append(If(item.origin, item.cond, _frozen(item.then), _frozen(item.orelse)))
-            case _OpenWhile():
-                out.append(ResidualWhile(item.origin, item.phis, _frozen(item.header), item.cond, _frozen(item.body)))
-            case _:
-                out.append(item)
-    return tuple(out)
-
-
 class _ExitKind(enum.Enum):
     BREAK = "break"
     CONTINUE = "continue"
@@ -204,37 +154,30 @@ class _ExitKind(enum.Enum):
 @dataclass(slots=True)
 class _Exit:
     """
-    A pending exit lane, joined at the one consumer its kind names. `env` is a SNAPSHOT: a
-    statement-level exit ends a lane whose frame dicts a sibling lane's fold may later revive and keep
-    mutating in place, so capturing by reference would hand the consumer the survivor's values. `crossed`
-    marks a return lane that left a residual loop: its arms lie inside the published loop and never
-    reconverge with any seal region, so folds keep it on the union of sinks until the frame boundary wraps
-    the region.
+    A pending exit lane, joined at the one consumer its kind names; `sink` is where its path ended. `env` is a
+    SNAPSHOT: a lane ends where its frame's dicts may live on in a sibling that keeps mutating them in place.
     """
 
     kind: _ExitKind
     origin: Origin
     env: _Env
-    sinks: list[Sink]
+    sink: Sink
     result: Value | None = None
-    crossed: bool = False
 
     @classmethod
-    def snap(
-        cls, kind: _ExitKind, origin: Origin, frame: Frame, sinks: list[Sink], result: Value | None = None
-    ) -> _Exit:
-        return cls(kind, origin, dict(frame.env), sinks, result)
+    def snap(cls, kind: _ExitKind, origin: Origin, frame: Frame, sink: Sink, result: Value | None = None) -> _Exit:
+        return cls(kind, origin, dict(frame.env), sink, result)
 
 
 @dataclass(slots=True)
 class _Flow:
     """
-    Exit lanes stay in creation (source) order -- fold order is part of the residual text. The fall lane's
-    environment is the frame's, in place; every later statement must reach ALL of its open sinks.
+    Exit lanes stay in creation (source) order -- join order is part of the residual text. A path that falls off the
+    end keeps the frame's environment, in place.
     """
 
     exits: list[_Exit]
-    fall: list[Sink] | None
+    falls: bool
 
 
 class _PromoteRun(HolosoError):
@@ -260,7 +203,7 @@ class _CarryGrow(HolosoError):
 @dataclass(frozen=True, slots=True)
 class _Unjoinable:
     """
-    A binding whose two branch values cannot merge (captured objects with different identities, aggregates
+    A binding whose branch values cannot merge (captured objects with different identities, aggregates
     of divergent shape). The binding itself stays in the environment so that a later read draws a truthful
     located rejection at the read site -- CPython would have carried either value happily, so the honest
     report is "the compiler cannot merge these", never "unbound".
@@ -296,10 +239,10 @@ type _Env = dict[_EnvKey, Value | _Unjoinable | _Moved | _SlotAlias]
 @dataclass(slots=True)
 class Frame:
     """
-    One function under interpretation; a non-root `return` rides a pending exit lane to the frame boundary.
+    One function under interpretation; a non-root `return` rides a pending exit lane to the call.
     The environment holds locals and temps beside the persistent-state bindings, keyed by state root path --
     a key family nothing else mints; an inlined helper's fresh environment inherits the caller's state
-    entries, and the return fold hands the joined state back.
+    entries, and joining its returns hands the state back.
     """
 
     fn: types.FunctionType
@@ -318,27 +261,37 @@ _MISSING = object()
 
 def _rewrap(
     value: SequenceValue | TensorValue | RecordValue,
-    moved: bool,
-    a_alias: _SlotAlias | None,
-    b_alias: _SlotAlias | None,
-    shares: tuple[Value, ...],
+    bound: list[Value | _Unjoinable | _Moved | _SlotAlias],
+    sources: list[Value],
 ) -> Value | _Moved | _SlotAlias:
     """
-    A same-root alias pair keeps the older (min) epoch, the conservative one; a mismatched alias provenance
+    Aliases of one root keep the oldest (min) epoch, the conservative one; a mismatched alias provenance
     shares instead, so a later mutation through the join refuses.
     """
-    if moved:
+    if any(isinstance(each, _Moved) for each in bound):
         return _Moved(value)
-    if a_alias is not None and b_alias is not None and a_alias.root == b_alias.root:
-        return _SlotAlias(value, a_alias.root, min(a_alias.epoch, b_alias.epoch))
-    if a_alias is not None or b_alias is not None:
-        for tree in shares:
+    aliases = [each for each in bound if isinstance(each, _SlotAlias)]
+    if len(aliases) == len(bound) and len({alias.root for alias in aliases}) == 1:
+        return _SlotAlias(value, aliases[0].root, min(alias.epoch for alias in aliases))
+    if aliases:
+        for tree in (*sources, value):
             share(tree)
     return value
 
 
+def _all_of[T](values: list[Value], kind: type[T]) -> list[T] | None:
+    found: list[T] = [value for value in values if isinstance(value, kind)]
+    return found if len(found) == len(values) else None
+
+
+def _arriving(lanes: list[_Exit], falling: tuple[_Env, Sink] | None) -> list[tuple[_Env, Sink]]:
+    """The paths meeting at a loop's or a trip's end, a statement boundary that no temp outlives."""
+    paths = [(lane.env, lane.sink) for lane in lanes] + ([falling] if falling is not None else [])
+    return [({key: value for key, value in env.items() if not isinstance(key, int)}, sink) for env, sink in paths]
+
+
 def _state_view(env: _Env) -> _Env:
-    """The persistent-state projection of an environment: what survives a return fold into the caller."""
+    """The persistent-state projection of an environment: what survives a return into the caller."""
     return {key: value for key, value in env.items() if isinstance(key, tuple)}
 
 
@@ -403,6 +356,7 @@ class Interpreter:
         self.extra_carries = extra_carries or {}
         self.budget = ExpansionBudget()
         self._next_temp = 0
+        self._next_label = 0
         self._outputs: tuple[OutputDecl, ...] | None = None
         self._elide: list[SlotPath | None] = []
         self.specs: dict[StateKey, Spec] = {}
@@ -471,19 +425,15 @@ class Interpreter:
             decls = self.state.decls()
             for key in sorted(self.specs):
                 frame.env[key] = self._init_slot(key, self.specs[key], eel.origin, sink)
-        flow = self._block(eel.body, frame, [sink], Ctx.TOP)
+        flow = self._block(eel.body, frame, sink, Ctx.TOP)
         assert not flow.exits, "no exit lane escapes the root frame"
-        if flow.fall is not None:
-            piece = self._piece(flow.fall)
-            self._void_site(eel.origin, frame, piece, "can complete without returning a value")
-            self._spread(flow.fall, piece)
+        if flow.falls:
+            self._void_site(eel.origin, frame, sink, "can complete without returning a value")
         assert self._outputs is not None, "every path commits a return site"
         keep = [candidate is None for candidate in self._elide]
         outputs = tuple(row for row, kept in zip(self._outputs, keep, strict=True) if kept)
-        frozen = _frozen(sink)
-        body, live = prune(drop_return_rows(frozen, keep))
-        assert not live, "a residual temp is read before any assignment"
-        residual = EelFunction(eel.origin, eel.name, tuple(params), tuple(body), slots=decls, outputs=outputs)
+        body = publish(sink, keep)
+        residual = EelFunction(eel.origin, eel.name, tuple(params), body, slots=decls, outputs=outputs)
         _logger.info(
             "%s: partial evaluation: %d residual statement(s), %d output(s), %d slot(s), %d budget unit(s) spent",
             eel.name,
@@ -608,94 +558,84 @@ class Interpreter:
         self._next_temp += 1
         return index
 
+    def _label(self) -> int:
+        label = self._next_label
+        self._next_label += 1
+        return label
+
+    def _region(self, origin: Origin, sink: Sink) -> OpenRegion:
+        region = OpenRegion(origin, self._label(), [])
+        sink.append(region)
+        return region
+
     # ------------------------------------------------------------------ statements
 
-    def _block(self, stmts: tuple[Stmt, ...], frame: Frame, sinks: list[Sink], ctx: Ctx) -> _Flow:
+    def _block(self, stmts: tuple[Stmt, ...], frame: Frame, sink: Sink, ctx: Ctx) -> _Flow:
         exits: list[_Exit] = []
-        current: list[Sink] | None = sinks
         for stmt in stmts:
-            if current is None:
-                break  # CPython-unreachable suffix: every lane already exited
-            piece = self._piece(current)
-            here = ctx.arm() if exits else ctx  # a statement behind a pending exit runs on a data-dependent path
+            # A statement behind a pending exit runs on a data-dependent path.
+            at = ctx.arm() if exits else ctx
             match stmt:
-                case Assign(target=target, value=value):
-                    self._assign(target, value, frame, piece)
-                case AugAssign(origin=origin, target=target, op=op, value=value):
-                    current_value = self.read_local(frame, target.name, origin)
-                    rhs = self.expr(value, frame, piece)
-                    if isinstance(current_value, AGGREGATES):
-                        updated = _mutate.aug_aggregate(self, origin, target.name, current_value, op, rhs, frame, piece)
-                    else:
-                        updated = _express.operator_call(self, origin, op, [current_value, rhs], frame, piece)
-                    frame.env[target.name] = updated
-                case Unpack(origin=origin, targets=targets, value=value):
-                    source = _aggregate.decay(self.budget, self.expr(value, frame, piece), origin)
-                    items = _aggregate.unpack_items(origin, source, len(targets), self.loop_passes())
-                    for target, item in zip(targets, items, strict=True):
-                        frame.env[self._binding_key(target)] = item
                 case If():
-                    flow = self._if(stmt, frame, current, here)
-                    exits.extend(flow.exits)
-                    current = flow.fall
-                    continue
-                case Return(origin=origin):
-                    if frame.root:
-                        self._return_site(stmt, frame, piece)
-                        self._spread(current, piece)
-                        current = None
-                        continue
-                    result: Value | None = None
-                    if stmt.value is not None:
-                        result = self.expr(stmt.value, frame, piece)
-                        annotation = frame.annotations.get("return", _MISSING)
-                        if annotation is not _MISSING:
-                            # At the return itself, so a mismatch points into the callee.
-                            result = self.conform_value(result, annotation, origin, piece, "the returned value")
-                        if isinstance(result, AGGREGATES) and self.alias_conduit(frame, stmt.value):
-                            share(result)
-                    self._spread(current, piece)
-                    exits.append(_Exit.snap(_ExitKind.RETURN, origin, frame, current, result))
-                    current = None
-                    continue
-                case Raise():
-                    self._raise(stmt, frame, piece, here)
+                    flow = self._if(stmt, frame, sink, at)
                 case While():
-                    flow = self._while(stmt, frame, current, here)
-                    _drop_temps(frame.env)
-                    exits.extend(flow.exits)
-                    current = flow.fall
-                    continue
+                    flow = self._while(stmt, frame, sink, at)
                 case For():
-                    flow = self._for(stmt, frame, current, here)
-                    _drop_temps(frame.env)
-                    exits.extend(flow.exits)
-                    current = flow.fall
-                    continue
+                    flow = self._for(stmt, frame, sink, at)
+                case Return():
+                    flow = self._return(stmt, frame, sink)
                 case Break(origin=origin):
-                    exits.append(_Exit.snap(_ExitKind.BREAK, origin, frame, current))
-                    current = None
-                    continue
+                    flow = _Flow([_Exit.snap(_ExitKind.BREAK, origin, frame, sink)], False)
                 case Continue(origin=origin):
-                    exits.append(_Exit.snap(_ExitKind.CONTINUE, origin, frame, current))
-                    current = None
-                    continue
-                case AugMark(mark=mark):
-                    frame.marks[mark] = self.state_writes
-                case Store() | AugStore():
-                    _mutate.store(self, stmt, frame, piece, here)
+                    flow = _Flow([_Exit.snap(_ExitKind.CONTINUE, origin, frame, sink)], False)
                 case _:
-                    assert False, stmt
-            self._spread(current, piece)
-        return _Flow(exits, current)
+                    self._statement(stmt, frame, sink, at)
+                    continue
+            exits.extend(flow.exits)
+            if not flow.falls:
+                return _Flow(exits, False)
+        return _Flow(exits, True)
 
-    def _piece(self, sinks: list[Sink]) -> Sink:
-        return sinks[0] if len(sinks) == 1 else []
+    def _return(self, stmt: Return, frame: Frame, sink: Sink) -> _Flow:
+        if frame.root:
+            self._return_site(stmt, frame, sink)
+            return _Flow([], False)
+        result: Value | None = None
+        if stmt.value is not None:
+            result = self.expr(stmt.value, frame, sink)
+            annotation = frame.annotations.get("return", _MISSING)
+            if annotation is not _MISSING:
+                # At the return itself, so a mismatch points into the callee.
+                result = self.conform_value(result, annotation, stmt.origin, sink, "the returned value")
+            if isinstance(result, AGGREGATES) and self.alias_conduit(frame, stmt.value):
+                share(result)
+        return _Flow([_Exit.snap(_ExitKind.RETURN, stmt.origin, frame, sink, result)], False)
 
-    def _spread(self, sinks: list[Sink], piece: Sink) -> None:
-        if piece is not sinks[0]:
-            for sink in sinks:
-                sink.extend(piece)
+    def _statement(self, stmt: Stmt, frame: Frame, sink: Sink, ctx: Ctx) -> None:
+        match stmt:
+            case Assign(target=target, value=value):
+                self._assign(target, value, frame, sink)
+            case AugAssign(origin=origin, target=target, op=op, value=value):
+                current = self.read_local(frame, target.name, origin)
+                rhs = self.expr(value, frame, sink)
+                if isinstance(current, AGGREGATES):
+                    updated = _mutate.aug_aggregate(self, origin, target.name, current, op, rhs, frame, sink)
+                else:
+                    updated = _express.operator_call(self, origin, op, [current, rhs], frame, sink)
+                frame.env[target.name] = updated
+            case Unpack(origin=origin, targets=targets, value=value):
+                source = _aggregate.decay(self.budget, self.expr(value, frame, sink), origin)
+                items = _aggregate.unpack_items(origin, source, len(targets), self.loop_passes())
+                for target, item in zip(targets, items, strict=True):
+                    frame.env[self._binding_key(target)] = item
+            case Raise():
+                self._raise(stmt, frame, sink, ctx)
+            case AugMark(mark=mark):
+                frame.marks[mark] = self.state_writes
+            case Store() | AugStore():
+                _mutate.store(self, stmt, frame, sink, ctx)
+            case _:
+                assert False, stmt
 
     def _assign(self, target: Binding, value: Expr, frame: Frame, sink: Sink) -> None:
         result = self.expr(value, frame, sink)
@@ -742,200 +682,160 @@ class Interpreter:
             case TempBind(index=index):
                 return index
 
-    def _if(self, stmt: If, frame: Frame, sinks: list[Sink], ctx: Ctx) -> _Flow:
-        """
-        The branch structure itself is every join; a pending exit holds the If open, and the surviving
-        lane's continuation then nests into its arm until the exit's consumer joins and seals.
-        """
-        cond = self._condition(stmt.origin, self.expr(stmt.cond, frame, sinks[0]))
+    def _if(self, stmt: If, frame: Frame, sink: Sink, ctx: Ctx) -> _Flow:
+        cond = self._condition(stmt.origin, self.expr(stmt.cond, frame, sink))
         if isinstance(cond, StaticScalar):
             decided = cond.value
             assert isinstance(decided, bool)
-            taken = stmt.then if decided else stmt.orelse
-            return self._block(taken, frame, sinks, ctx)
+            return self._block(stmt.then if decided else stmt.orelse, frame, sink, ctx)
         then_frame = frame.fork()
         else_frame = frame.fork()
-        then_sink: Sink = []
-        else_sink: Sink = []
-        then_flow = self._block(stmt.then, then_frame, [then_sink], ctx.arm())
-        else_flow = self._block(stmt.orelse, else_frame, [else_sink], ctx.arm())
-        pending = then_flow.exits + else_flow.exits
-        joined: _Env | None = None
-        if then_flow.fall is not None and else_flow.fall is not None:
-            joined = self._join(stmt.origin, then_frame.env, then_flow.fall, else_frame.env, else_flow.fall)
-        cond_atom = _express.materialize(cond, stmt.origin)
-        node = _OpenIf(stmt.origin, cond_atom, then_sink, else_sink)
-        for sink in sinks:
-            sink.append(node)
-        if then_flow.fall is None and else_flow.fall is None:
-            if len(pending) > 1 and all(exit.kind is _ExitKind.RETURN for exit in pending):
-                arms = [
-                    self._fold_returns(stmt.origin, flow.exits, [arm])
-                    for flow, arm in ((then_flow, then_sink), (else_flow, else_sink))
-                    if flow.exits
-                ]
-                return _Flow([self._fold_returns(stmt.origin, arms, sinks)], None)
-            return _Flow(pending, None)
+        node = OpenIf(stmt.origin, _express.materialize(cond, stmt.origin), [], [])
+        sink.append(node)
+        then_flow = self._block(stmt.then, then_frame, node.then, ctx.arm())
+        else_flow = self._block(stmt.orelse, else_frame, node.orelse, ctx.arm())
+        arms = [
+            (arm_frame.env, arm)
+            for flow, arm_frame, arm in ((then_flow, then_frame, node.then), (else_flow, else_frame, node.orelse))
+            if flow.falls
+        ]
+        if arms:
+            joined = self._join(stmt.origin, arms)
+            frame.env.clear()
+            frame.env.update(joined)
+        return _Flow(then_flow.exits + else_flow.exits, bool(arms))
+
+    def _converge(self, origin: Origin, frame: Frame, region: OpenRegion, lanes: list[_Exit], falls: bool) -> bool:
+        """Whether anything goes on past the region's end."""
+        arriving = _arriving(lanes, (frame.env, region.body) if falls else None)
+        if not arriving:
+            return False
+        joined = self._join(origin, arriving)
         frame.env.clear()
-        frame.env.update(joined if joined is not None else else_frame.env if then_flow.fall is None else then_frame.env)
-        if not pending:
-            return _Flow([], sinks)
-        falls = [arm_fall for arm_fall in (then_flow.fall, else_flow.fall) if arm_fall is not None]
-        return _Flow(pending, [sink for arm_fall in falls for sink in arm_fall])
+        frame.env.update(joined)
+        self._leave(lanes, region.label)
+        return True
 
-    def _fold_returns(self, origin: Origin, lanes: list[_Exit], seal: list[Sink]) -> _Exit:
-        """
-        Intermediate merges stay on the UNION of the constituent sinks -- sealing early would place a later
-        materialization flat where an unfolded lane's path could read it undefined; only the final lane,
-        which covers every path of the region, continues at `seal`. A crossed lane never seals: its arms
-        do not reconverge with the seal region, so it stays on the union for the frame boundary to wrap.
-        """
-        folded = self._fold_union(origin, lanes)
-        if folded.crossed:
-            return folded
-        return _Exit(folded.kind, folded.origin, folded.env, seal, folded.result)
+    def _leave(self, lanes: list[_Exit], label: int) -> None:
+        for lane in lanes:
+            lane.sink.append(ResidualExit(lane.origin, label))
 
-    def _fold_union(self, origin: Origin, lanes: list[_Exit]) -> _Exit:
-        assert lanes and all(lane.kind is _ExitKind.RETURN for lane in lanes)
-        folded = lanes[0]
-        for lane in lanes[1:]:
-            merged = self._join_results(origin, folded.result, lane.result, folded.sinks, lane.sinks)
-            merged_env = self._join(origin, _state_view(folded.env), folded.sinks, _state_view(lane.env), lane.sinks)
-            folded = _Exit(
-                _ExitKind.RETURN,
-                origin,
-                merged_env,
-                folded.sinks + lane.sinks,
-                merged,
-                crossed=folded.crossed or lane.crossed,
-            )
-        return folded
-
-    def _join_results(
-        self, origin: Origin, a: Value | None, b: Value | None, then_sinks: list[Sink], else_sinks: list[Sink]
-    ) -> Value | None:
-        if a is None or b is None:
-            if a is not b:
-                reject(origin, "one branch returns a value and the other does not")
+    def _join_results(self, lanes: list[_Exit]) -> Value | None:
+        results = [lane.result for lane in lanes if lane.result is not None]
+        if not results:
             return None
-        merged = self._merge_values(origin, "the returned value", a, b, then_sinks, else_sinks)
+        if len(results) < len(lanes):
+            empty = next(lane.origin for lane in lanes if lane.result is None)
+            reject(empty, "one branch returns a value and the other does not")
+        origin = lanes[-1].origin
+        merged = self._merge_values(origin, "the returned value", results, [lane.sink for lane in lanes])
         if isinstance(merged, _Unjoinable):
             reject(origin, "the branches return values the compiler cannot merge")
         return merged
 
-    def _join(
-        self, origin: Origin, then_env: _Env, then_sinks: list[Sink], else_env: _Env, else_sinks: list[Sink]
-    ) -> _Env:
+    def _join(self, origin: Origin, arriving: list[tuple[_Env, Sink]]) -> _Env:
+        """
+        The one join rule over every path arriving at one place: a name bound on all of them stays, and where the paths
+        bind it differently each binds the join temps in its own sink.
+        """
+        envs, sinks = [env for env, _ in arriving], [sink for _, sink in arriving]
+        if len(envs) == 1:
+            return dict(envs[0])
         joined: _Env = {}
-        for key in sorted(set(then_env) & set(else_env), key=_key_order):
-            a_bound, b_bound = then_env[key], else_env[key]
-            moved = isinstance(a_bound, _Moved) or isinstance(b_bound, _Moved)
-            a_alias = a_bound if isinstance(a_bound, _SlotAlias) else None
-            b_alias = b_bound if isinstance(b_bound, _SlotAlias) else None
-            a = a_bound.value if isinstance(a_bound, (_Moved, _SlotAlias)) else a_bound
-            b = b_bound.value if isinstance(b_bound, (_Moved, _SlotAlias)) else b_bound
+        for key in sorted(set(envs[0]).intersection(*envs[1:]), key=_key_order):
+            bound = [env[key] for env in envs]
+            values = [each.value if isinstance(each, (_Moved, _SlotAlias)) else each for each in bound]
             described = self._describe_key(key)
-            if isinstance(a, _Unjoinable) or isinstance(b, _Unjoinable):
+            mergeable = [value for value in values if not isinstance(value, _Unjoinable)]
+            if len(mergeable) < len(values):
                 joined[key] = _Unjoinable(described)
                 continue
-            merged = a if same(a, b) else self._merge_values(origin, described, a, b, then_sinks, else_sinks)
-            if isinstance(merged, AGGREGATES):
-                joined[key] = _rewrap(merged, moved, a_alias, b_alias, (a, b, merged))
-            else:
-                joined[key] = merged
+            merged = self._merge_values(origin, described, mergeable, sinks)
+            joined[key] = _rewrap(merged, bound, mergeable) if isinstance(merged, AGGREGATES) else merged
         return joined
 
-    def _join_scalars(
-        self, origin: Origin, described: str, a: Scalar, b: Scalar, then_sinks: list[Sink], else_sinks: list[Sink]
-    ) -> Scalar:
-        if {a.stype, b.stype} == {ScalarType.INT, ScalarType.FLOAT}:
-            a = self._float_in(a, origin, then_sinks)
-            b = self._float_in(b, origin, else_sinks)
-        elif a.stype is not b.stype:
-            reject(origin, f"the branches bind {described} to incompatible types ({a.stype.value} vs {b.stype.value})")
-        if same(a, b):
-            return a
-        stype = a.stype
+    def _join_scalars(self, origin: Origin, described: str, scalars: list[Scalar], sinks: list[Sink]) -> Scalar:
+        stypes = list(dict.fromkeys(scalar.stype for scalar in scalars))
+        if set(stypes) == {ScalarType.INT, ScalarType.FLOAT}:
+            scalars = [self.as_float(scalar, origin, sink) for scalar, sink in zip(scalars, sinks, strict=True)]
+        elif len(stypes) > 1:
+            rendered = " vs ".join(stype.value for stype in stypes)
+            reject(origin, f"the branches bind {described} to incompatible types ({rendered})")
+        if all(same(scalars[0], scalar) for scalar in scalars[1:]):
+            return scalars[0]
+        stype = scalars[0].stype
         index = self.fresh()
-        for sink in then_sinks:
-            sink.append(Assign(origin, TempBind(origin, index), _express.materialize(a, origin), stype))
-        for sink in else_sinks:
-            sink.append(Assign(origin, TempBind(origin, index), _express.materialize(b, origin), stype))
+        for scalar, sink in zip(scalars, sinks, strict=True):
+            sink.append(Assign(origin, TempBind(origin, index), _express.materialize(scalar, origin), stype))
         return ResidualScalar(stype, TempRef(origin, index))
 
     def _merge_values(
-        self, origin: Origin, described: str, a: Value, b: Value, then_sinks: list[Sink], else_sinks: list[Sink]
+        self, origin: Origin, described: str, values: list[Value], sinks: list[Sink]
     ) -> Value | _Unjoinable:
-        keep = allocations_match(a, b)
-        merged = self._merge(origin, described, a, b, then_sinks, else_sinks, keep)
+        if all(same(values[0], value) for value in values[1:]):
+            return values[0]
+        keep = all(allocations_match(values[0], value) for value in values[1:])
+        merged = self._merge(origin, described, values, sinks, keep)
         if merged is None:
             return _Unjoinable(described)
         if not keep:
-            # CPython would carry ONE of the two objects; a mutation through the merged name must therefore
-            # reject, and so must a mutation through either source, hence all three trees share.
-            share(a)
-            share(b)
-            share(merged)
+            # CPython would carry ONE of the objects; a mutation through the merged name must therefore
+            # reject, and so must a mutation through any source, hence all the trees share.
+            for tree in (*values, merged):
+                share(tree)
         return merged
 
     def _merge(
-        self,
-        origin: Origin,
-        described: str,
-        a: Value,
-        b: Value,
-        then_sinks: list[Sink],
-        else_sinks: list[Sink],
-        keep: bool,
+        self, origin: Origin, described: str, values: list[Value], sinks: list[Sink], keep: bool
     ) -> Value | None:
-        def children(xs: tuple[Value, ...], ys: tuple[Value, ...]) -> tuple[Value, ...] | None:
+        def children(rows: list[tuple[Value, ...]]) -> tuple[Value, ...] | None:
+            if len({len(row) for row in rows}) > 1:
+                return None
             merged: list[Value] = []
-            for x, y in zip(xs, ys, strict=True):
-                child = self._merge(origin, described, x, y, then_sinks, else_sinks, keep)
+            for column in zip(*rows, strict=True):
+                child = self._merge(origin, described, list(column), sinks, keep)
                 if child is None:  # the first unmergeable child ends the merge, so a later one is never judged
                     return None
                 merged.append(child)
             return tuple(merged)
 
-        match a, b:
-            case SequenceValue(), SequenceValue():
-                items = children(a.items, b.items) if len(a.items) == len(b.items) else None
-                return None if items is None else SequenceValue(items, a.allocation if keep else self._minted(a, b))
-            case TensorValue(), TensorValue():
-                merged = children(a.leaves, b.leaves) if a.shape == b.shape else None
-                if merged is None:
-                    return None
-                leaves = tuple(leaf for leaf in merged if isinstance(leaf, (StaticScalar, ResidualScalar, Opaque)))
-                assert len(leaves) == len(merged)
-                family = next((leaf.stype for leaf in leaves if not isinstance(leaf, Opaque)), a.family)
-                return TensorValue(a.shape, family, leaves, a.allocation if keep else self._minted(a, b))
-            case RecordValue(), RecordValue():
-                fields = children(a.fields, b.fields) if a.cls is b.cls else None
-                return (
-                    None if fields is None else RecordValue(a.cls, fields, a.allocation if keep else self._minted(a, b))
-                )
-            case (StaticScalar() | ResidualScalar()), (StaticScalar() | ResidualScalar()):
-                return self._join_scalars(origin, described, a, b, then_sinks, else_sinks)
-            case Opaque(), Opaque() if a.value is b.value:
-                return a
-            case Opaque(), Opaque():
-                left = self._admitted_record(type(a.value), a, origin, then_sinks)
-                right = self._admitted_record(type(a.value), b, origin, else_sinks)
-                if left is None or right is None:
-                    return None
-                return self._merge(origin, described, left, right, then_sinks, else_sinks, keep)
-            case RecordValue(), Opaque():
-                right = self._admitted_record(a.cls, b, origin, else_sinks)
-                return None if right is None else self._merge(origin, described, a, right, then_sinks, else_sinks, keep)
-            case Opaque(), RecordValue():
-                left = self._admitted_record(b.cls, a, origin, then_sinks)
-                return None if left is None else self._merge(origin, described, left, b, then_sinks, else_sinks, keep)
-            case RangeValue(), RangeValue():
-                return a if same(a, b) else None
-            case _:
+        scalars = [value for value in values if isinstance(value, (StaticScalar, ResidualScalar))]
+        if len(scalars) == len(values):
+            return self._join_scalars(origin, described, scalars, sinks)
+        if (sequences := _all_of(values, SequenceValue)) is not None:
+            items = children([sequence.items for sequence in sequences])
+            return None if items is None else SequenceValue(items, self._joined_allocation(sequences, keep))
+        if (tensors := _all_of(values, TensorValue)) is not None:
+            shape = tensors[0].shape
+            merged = children([tensor.leaves for tensor in tensors]) if all(t.shape == shape for t in tensors) else None
+            if merged is None:
                 return None
+            leaves = tuple(leaf for leaf in merged if isinstance(leaf, (StaticScalar, ResidualScalar, Opaque)))
+            assert len(leaves) == len(merged)
+            family = next((leaf.stype for leaf in leaves if not isinstance(leaf, Opaque)), tensors[0].family)
+            return TensorValue(shape, family, leaves, self._joined_allocation(tensors, keep))
+        if (ranges := _all_of(values, RangeValue)) is not None:
+            return ranges[0] if all(same(ranges[0], other) for other in ranges[1:]) else None
+        if (opaques := _all_of(values, Opaque)) is not None and all(o.value is opaques[0].value for o in opaques):
+            return opaques[0]
+        records = self._as_records(origin, values, sinks)
+        fields = None if records is None else children([record.fields for record in records])
+        if records is None or fields is None:
+            return None
+        return RecordValue(records[0].cls, fields, self._joined_allocation(records, keep))
 
-    def _admitted_record(self, cls: type, opaque: Opaque, origin: Origin, sinks: list[Sink]) -> RecordValue | None:
+    def _as_records(self, origin: Origin, values: list[Value], sinks: list[Sink]) -> list[RecordValue] | None:
+        classes = [value.cls for value in values if isinstance(value, RecordValue)]
+        classes += [type(value.value) for value in values if isinstance(value, Opaque)]
+        records: list[RecordValue] = []
+        for value, sink in zip(values, sinks, strict=True):
+            record = self._admitted_record(classes[0], value, origin, sink) if isinstance(value, Opaque) else value
+            if not isinstance(record, RecordValue) or record.cls is not classes[0]:
+                return None
+            records.append(record)
+        return records
+
+    def _admitted_record(self, cls: type, opaque: Opaque, origin: Origin, sink: Sink) -> RecordValue | None:
         """
         A captured instance as a mergeable record, or None; an inadmissible class or FIELD stays lazily
         poisoned like any unjoinable pair -- only a read convicts.
@@ -944,21 +844,19 @@ class Interpreter:
             return None
         if inadmissible_reason(cls) is not None:
             return None
-        piece = self._piece(sinks)
         try:
-            record = self._admit_record(opaque.name, cls, opaque.value, origin, piece)
+            return self._admit_record(opaque.name, cls, opaque.value, origin, sink)
         except SynthesisError:
             return None
-        self._spread(sinks, piece)
-        return record
 
-    def _minted(self, a: Value, b: Value) -> Allocation:
-        """A keep=False merge product is ONE of the two runtime objects; state-ness rides along with it."""
-        assert isinstance(a, AGGREGATES) and isinstance(b, AGGREGATES)
+    def _joined_allocation(self, trees: Sequence[SequenceValue | TensorValue | RecordValue], keep: bool) -> Allocation:
+        """A keep=False merge product is ONE of the runtime objects; state-ness rides along with it."""
+        if keep:
+            return trees[0].allocation
         minted = Allocation(joined=True)
-        owner = self.state_owners.get(a.allocation) or self.state_owners.get(b.allocation)
-        if owner is not None:
-            self.state_owners[minted] = owner
+        owners = [owner for tree in trees if (owner := self.state_owners.get(tree.allocation)) is not None]
+        if owners:
+            self.state_owners[minted] = owners[0]
         return minted
 
     def _describe_key(self, key: _EnvKey) -> str:
@@ -1013,37 +911,43 @@ class Interpreter:
 
     # ------------------------------------------------------------------ loops
 
-    def _for(self, stmt: For, frame: Frame, sinks: list[Sink], ctx: Ctx) -> _Flow:
-        piece = self._piece(sinks)
-        iterable = self.expr(stmt.iterable, frame, piece)
+    def _for(self, stmt: For, frame: Frame, sink: Sink, ctx: Ctx) -> _Flow:
+        iterable = self.expr(stmt.iterable, frame, sink)
+        loop = self._region(stmt.origin, sink)
+        breaks: list[_Exit] = []
+        escaped: list[_Exit] = []
         if isinstance(iterable, RangeValue):
             span = _aggregate.static_range(iterable)
             if span is None or _aggregate.range_length(span) > self.unroll_max_trips:
-                crossed = self._counted(stmt, iterable, span, frame, piece)
-                self._spread(sinks, piece)
-                return _Flow(crossed, sinks)
+                self._counted(stmt, iterable, span, frame, loop.body, breaks, escaped)
+                return _Flow(escaped, self._converge(stmt.origin, frame, loop, breaks, True))
             iterable = _aggregate.decay(self.budget, iterable, stmt.origin)
-        self._spread(sinks, piece)
         if not isinstance(iterable, (*AGGREGATES, IteratorValue)):
             reject(stmt.origin, f"{_aggregate.a_kind(iterable)} is not iterable")
         items = _aggregate.splice_items(stmt.origin, iterable, self.loop_passes())
         held = borrow(iterable)
-        breaks: list[_Exit] = []
-        escaped: list[_Exit] = []
-        current: list[Sink] | None = sinks
+        falls = True
         try:
             for item in items:
-                if current is None:
+                if not falls:
                     break
                 self.budget.spend(1, stmt.origin, "the unrolled loop")
                 frame.env[self._binding_key(stmt.target)] = item
-                current = self._trip(stmt.origin, stmt.body, frame, current, ctx, breaks, escaped)
+                falls = self._trip(stmt.origin, stmt.body, frame, loop.body, ctx, breaks, escaped)
         finally:
             release(held)
-        current = self._meet_lanes(stmt.origin, frame, breaks, current, sinks if not escaped else None)
-        return _Flow(escaped, current)
+        return _Flow(escaped, self._converge(stmt.origin, frame, loop, breaks, falls))
 
-    def _counted(self, stmt: For, iterable: RangeValue, span: range | None, frame: Frame, sink: Sink) -> list[_Exit]:
+    def _counted(
+        self,
+        stmt: For,
+        iterable: RangeValue,
+        span: range | None,
+        frame: Frame,
+        sink: Sink,
+        breaks: list[_Exit],
+        escaped: list[_Exit],
+    ) -> None:
         """
         The counted back-edge lowering: the hidden counter/stop/test locals capture the range by value, so
         neither a later rebind of a bound's source local nor a target that shadows one can reach the header.
@@ -1075,97 +979,61 @@ class Interpreter:
         )
         bind_target = Assign(origin, stmt.target, LocalRef(origin, counter))
         synth = While(origin, (header,), LocalRef(origin, test), (bind_target, advance, *stmt.body))
-        escaped = self._residual_while(synth, frame, sink)
+        self._residual_while(synth, frame, sink, breaks, escaped)
         for name in (counter, stop, test):
             del frame.env[name]
-        return escaped
 
     def _trip(
         self,
         origin: Origin,
         body: tuple[Stmt, ...],
         frame: Frame,
-        entry: list[Sink],
+        sink: Sink,
         ctx: Ctx,
         breaks: list[_Exit],
         escaped: list[_Exit],
-    ) -> list[Sink] | None:
+    ) -> bool:
         """
-        Trip-completion lanes fold BEFORE the next trip expands -- expanding each lane separately would
-        nest the remaining trips per lane and go exponential. A trip behind an earlier trip's pending break or
-        return runs on a data-dependent path, and a trip ends on a statement boundary, so its temps die with it.
+        Whether the next trip is reached. A trip behind an earlier trip's pending break or return runs on a
+        data-dependent path.
         """
-        flow = self._block(body, frame, entry, ctx.arm() if breaks or escaped else ctx)
-        _drop_temps(frame.env)
+        trip = self._region(origin, sink)
+        flow = self._block(body, frame, trip.body, ctx.arm() if breaks or escaped else ctx)
         escaped.extend(exit for exit in flow.exits if exit.kind is _ExitKind.RETURN)
         breaks.extend(exit for exit in flow.exits if exit.kind is _ExitKind.BREAK)
         continues = [exit for exit in flow.exits if exit.kind is _ExitKind.CONTINUE]
-        return self._meet_lanes(origin, frame, continues, flow.fall, entry if not (breaks or escaped) else None)
+        return self._converge(origin, frame, trip, continues, flow.falls)
 
-    def _meet_lanes(
-        self, origin: Origin, frame: Frame, lanes: list[_Exit], fall: list[Sink] | None, seal: list[Sink] | None
-    ) -> list[Sink] | None:
-        """
-        The merged lane continues flat at `seal` only when the region has nothing pending any more --
-        flat continuation would run on a still-pending path; otherwise it stays on the union of the
-        constituent sinks and later statements broadcast.
-        """
-        if not lanes:
-            return fall
-        parts = [(lane.env, lane.sinks) for lane in lanes]
-        if fall is not None:
-            parts.append((frame.env, fall))
-        env, sinks = self._meet_envs(origin, parts)
-        if frame.env is not env:
-            frame.env.clear()
-            frame.env.update(env)
-        return seal if seal is not None else sinks
-
-    def _meet_envs(self, origin: Origin, parts: list[tuple[_Env, list[Sink]]]) -> tuple[_Env, list[Sink]]:
-        """
-        Folded pairwise against the GROWING sink union, so each join's materializations reach every lane
-        already folded in -- a join written only into the newest pair's sinks would leave the earlier lanes
-        reading it undefined.
-        """
-        parts = [(_without_temps(env), sinks) for env, sinks in parts]
-        env, sinks = parts[0]
-        for next_env, next_sinks in parts[1:]:
-            env = self._join(origin, env, sinks, next_env, next_sinks)
-            sinks = sinks + next_sinks
-        return env, sinks
-
-    def _while(self, stmt: While, frame: Frame, sinks: list[Sink], ctx: Ctx) -> _Flow:
+    def _while(self, stmt: While, frame: Frame, sink: Sink, ctx: Ctx) -> _Flow:
         """
         Static tests execute trip by trip, splicing each header evaluation (CPython runs the failing test's
         header too); the first residual test rolls the env back to before its header and residualizes the
         remaining loop. Ownership events fired by the discarded header evaluation persist -- the recorded
         speculative-evaluation conservatism.
         """
+        loop = self._region(stmt.origin, sink)
         breaks: list[_Exit] = []
         escaped: list[_Exit] = []
-        current: list[Sink] | None = sinks
-        while current is not None:
+        falls = True
+        while falls:
             saved = dict(frame.env)
-            header_piece: Sink = []
-            header_flow = self._block(stmt.header, frame, [header_piece], ctx)
-            assert not header_flow.exits and header_flow.fall is not None, "a test expression cannot exit"
-            cond = self._condition(stmt.origin, self.expr(stmt.cond, frame, header_piece))
+            header: Sink = []
+            header_flow = self._block(stmt.header, frame, header, ctx)
+            assert not header_flow.exits and header_flow.falls, "a test expression cannot exit"
+            cond = self._condition(stmt.origin, self.expr(stmt.cond, frame, header))
             if isinstance(cond, ResidualScalar):
                 frame.env.clear()
                 frame.env.update(saved)
-                piece = self._piece(current)
-                escaped.extend(self._residual_while(stmt, frame, piece))
-                self._spread(current, piece)
+                self._residual_while(stmt, frame, loop.body, breaks, escaped)
                 break
-            self._spread(current, header_piece)
+            loop.body.extend(header)
             decided = cond.value
             assert isinstance(decided, bool)
             if not decided:
                 break
             self.budget.spend(1, stmt.origin, "the unrolled loop")
-            current = self._trip(stmt.origin, stmt.body, frame, current, ctx, breaks, escaped)
-        current = self._meet_lanes(stmt.origin, frame, breaks, current, sinks if not escaped else None)
-        return _Flow(escaped, current)
+            falls = self._trip(stmt.origin, stmt.body, frame, loop.body, ctx, breaks, escaped)
+        return _Flow(escaped, self._converge(stmt.origin, frame, loop, breaks, falls))
 
     def _condition(self, origin: Origin, value: Value) -> Scalar:
         if isinstance(value, AGGREGATES):
@@ -1175,7 +1043,7 @@ class Interpreter:
             reject(origin, "the branch condition must be a bool; Python truthiness is not supported")
         return cond
 
-    def _residual_while(self, stmt: While, frame: Frame, sink: Sink) -> list[_Exit]:
+    def _residual_while(self, stmt: While, frame: Frame, sink: Sink, breaks: list[_Exit], escaped: list[_Exit]) -> None:
         """
         The carried set is the syntactic assigned-name set of header+body, restricted to names bound at entry
         -- each becomes a scalar phi, an aggregate of scalars one per leaf, which is why it must meet the back edge
@@ -1183,13 +1051,10 @@ class Interpreter:
         assumptions join per the one rule (a FLOAT phi converts an INT back value in place; an INT assumption
         meeting a FLOAT back value promotes and re-runs, monotone and bounded by the carried count).
 
-        The loop consumes its own break and continue lanes. Continue lanes meet the fall lane at the latch,
-        so `phi.back` is the joined value and back-edge conversions broadcast to every back sink (a direct
-        continue never reaches the flat body tail). Break lanes meet the normal exit after promotion settles;
-        the normal lane's join temps land at HEADER END, the only region that runs on the normal exit path
-        and on no break path (assignments on non-final tests are dead). The post-loop env is that meet -- or,
-        with no breaks, the env after the final pass's header: the header runs on the failing test too, so
-        its bindings survive the loop, while body-only names drop (a zero-trip loop never binds them).
+        The body is one trip, at whose end the continue lanes have rejoined, so the loop has a single back edge. The
+        breaks and returns of the pass that settles go to the caller, which has wrapped a region around the loop. The
+        post-loop env is the one after the final pass's header: the header runs on the failing test too, so its bindings
+        survive the loop, while body-only names drop (a zero-trip loop never binds them).
         """
         origin = stmt.origin
         occurrence = self._loop_occurrences.get(origin, 0)
@@ -1249,39 +1114,37 @@ class Interpreter:
                 )
                 loop_frame.env[key] = tree_rebuild(self.readable(frame.env[key], origin), entry_phis)
             header_sink: Sink = []
+            body_sink: Sink = []
+            broke: list[_Exit] = []
+            returned: list[_Exit] = []
             self.active_loops.append((loop_key, frozenset(carried_keys)))
             try:
-                header_flow = self._block(stmt.header, loop_frame, [header_sink], Ctx.LOOP)
-                assert not header_flow.exits and header_flow.fall is not None, "a test expression cannot exit"
+                header_flow = self._block(stmt.header, loop_frame, header_sink, Ctx.LOOP)
+                assert not header_flow.exits and header_flow.falls, "a test expression cannot exit"
                 cond = self._condition(origin, self.expr(stmt.cond, loop_frame, header_sink))
                 assert isinstance(cond, ResidualScalar), "a residual test cannot re-fold under residual carries"
                 post_header_env = dict(loop_frame.env)
-                body_sink: Sink = []
-                body_flow = self._block(stmt.body, loop_frame, [body_sink], Ctx.LOOP)
+                again = self._trip(origin, stmt.body, loop_frame, body_sink, Ctx.LOOP, broke, returned)
             finally:
                 self.active_loops.pop()
-            returns = [exit for exit in body_flow.exits if exit.kind is _ExitKind.RETURN]
-            assert not (frame.root and returns), "a root return discharges at its site"
-            continues = [exit for exit in body_flow.exits if exit.kind is _ExitKind.CONTINUE]
-            breaks = [exit for exit in body_flow.exits if exit.kind is _ExitKind.BREAK]
-            if body_flow.fall is None and not continues:
-                how = "leaves the loop" if breaks else "returns"
+            assert not (frame.root and returned), "a root return discharges at its site"
+            if not again:
+                how = "leaves the loop" if broke else "returns"
                 reject(
                     origin,
                     f"the body of this data-dependent loop {how} on every path, so the loop cannot iterate; "
                     "write `if` instead",
                 )
-            latch_sinks = self._meet_lanes(origin, loop_frame, continues, body_flow.fall, None)
-            assert latch_sinks is not None, "a body with no back edge was rejected above"
+            latch_env = loop_frame.env
             for spec_key in self.specs:
                 if spec_key not in carried_keys:
                     assert (
-                        loop_frame.env[spec_key] is frame.env[spec_key]
+                        latch_env[spec_key] is frame.env[spec_key]
                     ), "an uncarried slot changed across a residual loop pass; the store gate missed it"
             promoted = False
             backs: dict[tuple[_EnvKey, int], Scalar] = {}
             for key, indices in carried:
-                back_value = self.readable(loop_frame.env[key], origin)
+                back_value = self.readable(latch_env[key], origin)
                 back_leaves = self._back_leaves(key, back_value, frame, origin)
                 assert len(back_leaves) == len(indices)
                 for position, back in enumerate(back_leaves):
@@ -1289,7 +1152,7 @@ class Interpreter:
                     if back.stype is assumed:
                         backs[(key, position)] = back
                     elif assumed is ScalarType.FLOAT and back.stype is ScalarType.INT:
-                        backs[(key, position)] = self._float_in(back, origin, latch_sinks)
+                        backs[(key, position)] = self.as_float(back, origin, body_sink)
                     elif assumed is ScalarType.INT and back.stype is ScalarType.FLOAT:
                         if isinstance(key, tuple):
                             assert len(indices) == 1 and isinstance(
@@ -1303,9 +1166,27 @@ class Interpreter:
                             f"the loop rebinds {self._describe_key(key)} from {assumed.value} to "
                             f"{back.stype.value} across iterations; only int-with-float joins promote",
                         )
-            if not promoted:
+            # A slot whose back edge brings only its own phi round, as a store the body spells but never reaches leaves
+            # it, is carried no further: the phi would rebind it, and every enclosing loop would have to carry it too.
+            unstored = {
+                key
+                for key, indices in carried
+                if not promoted
+                and isinstance(key, tuple)
+                and key not in self.extra_carries.get(loop_key, frozenset())
+                and all(_is_phi(backs[(key, position)], index) for position, index in enumerate(indices))
+            }
+            if not promoted and not unstored:
                 break
-            # Charging the discarded pass would let the mere presence of a promotion reject a body that fits.
+            _logger.debug(
+                "%s: the loop at %s reruns, %s",
+                frame.fn.__qualname__,
+                origin.location,
+                "a carry promoted to float" if promoted else f"carrying no further {sorted(unstored)}",
+            )
+            carried = [(key, indices) for key, indices in carried if key not in unstored]
+            carried_keys -= unstored
+            # Charging the discarded pass would let the mere presence of a rerun reject a body that fits.
             self._outputs = outputs_before
             self._elide = elide_before
             self.budget.rewind(budget_before)
@@ -1320,32 +1201,18 @@ class Interpreter:
                 back_atom = _express.materialize(backs[(key, position)], origin)
                 phis.append(LoopPhi(origin, index, stype, _express.materialize(entry, origin), back_atom))
         _logger.debug(
-            "%s: the loop at %s residualizes with %d carried phi(s), %d break(s), %d continue(s): %s",
+            "%s: the loop at %s residualizes with %d carried phi(s), %d break(s): %s",
             frame.fn.__qualname__,
             origin.location,
             len(phis),
-            len(breaks),
-            len(continues),
+            len(broke),
             ", ".join(str(key) for key, _ in carried),
         )
-        exit_env = post_header_env
-        if breaks:
-            parts = [(lane.env, lane.sinks) for lane in breaks]
-            parts.append((post_header_env, [header_sink]))
-            exit_env, _ = self._meet_envs(origin, parts)
-        for lane in breaks:
-            for arm in lane.sinks:
-                arm.append(ResidualBreak(lane.origin))
-        for lane in continues:
-            for arm in lane.sinks:
-                arm.append(ResidualContinue(lane.origin))
-        cond_atom = _express.materialize(cond, origin)
-        for lane in returns:
-            lane.crossed = True
-        sink.append(_OpenWhile(origin, tuple(phis), header_sink, cond_atom, body_sink))
+        sink.append(OpenWhile(origin, tuple(phis), header_sink, _express.materialize(cond, origin), body_sink))
         frame.env.clear()
-        frame.env.update(exit_env)
-        return returns
+        frame.env.update(post_header_env)
+        breaks.extend(broke)
+        escaped.extend(returned)
 
     def _back_leaves(self, key: _EnvKey, back_value: Value, frame: Frame, origin: Origin) -> list[Scalar]:
         """The per-leaf back-edge values of one carried key; a carried tree must keep its structure and identity."""
@@ -1383,8 +1250,8 @@ class Interpreter:
             for item in items:
                 self.budget.spend(1, node.origin, "the comprehension")
                 frame.env[node.target] = item
-                body_flow = self._block(node.body, frame, [sink], Ctx.BRANCH)
-                assert not body_flow.exits and body_flow.fall is not None, "a comprehension body holds no exit"
+                body_flow = self._block(node.body, frame, sink, Ctx.BRANCH)
+                assert not body_flow.exits and body_flow.falls, "a comprehension body holds no exit"
                 value = _aggregate.decay(self.budget, self.expr(node.element, frame, sink), node.origin)
                 if isinstance(value, AGGREGATES) and self.named_handle(frame, node.element):
                     share(value)
@@ -1769,12 +1636,6 @@ class Interpreter:
         assert scalar.stype is ScalarType.INT
         return _express.convert(self, scalar, ScalarType.FLOAT, origin, sink)
 
-    def _float_in(self, scalar: Scalar, origin: Origin, sinks: list[Sink]) -> Scalar:
-        piece = self._piece(sinks)
-        result = self.as_float(scalar, origin, piece)
-        self._spread(sinks, piece)
-        return result
-
     def inline(
         self,
         origin: Origin,
@@ -1809,32 +1670,30 @@ class Interpreter:
             if declared is not _MISSING:
                 value = self.conform_value(value, declared, site, sink, f"the argument {param.name!r}")
             env[param.name] = value
-        entry_state = _state_view(frame.env)
-        env.update(entry_state)
+        env.update(_state_view(frame.env))
         inner = Frame(fn=fn, annotations=annotations, env=env, root=False)
-        start = len(sink)
+        call = self._region(site, sink)
         self._inlining.add(fn)
         try:
-            flow = self._block(callee.body, inner, [sink], Ctx.TOP)
+            flow = self._block(callee.body, inner, call.body, Ctx.TOP)
         finally:
             self._inlining.discard(fn)
         assert all(exit.kind is _ExitKind.RETURN for exit in flow.exits), "loop exits cannot escape a frame"
-        if flow.fall is not None:
+        if flow.falls:
             if any(lane.result is not None for lane in flow.exits):
                 reject(
                     site,
                     "the call can complete without returning a value; give every path a return, or none at all",
                 )
-            # A void callee (a state-writing procedure): the fall lane folds like a bare return, and the
+            # A void callee (a state-writing procedure): falling off its end is a bare return, and the
             # call's value is Python's None, judged at use like any captured object.
-            flow.exits.append(_Exit.snap(_ExitKind.RETURN, site, inner, flow.fall))
+            flow.exits.append(_Exit.snap(_ExitKind.RETURN, site, inner, call.body))
         if all(lane.result is None for lane in flow.exits):
             self._void_conform(annotations, site)
-        folded = self._fold_returns(site, flow.exits, [sink])
-        if folded.crossed:
-            return self._wrap_frame(site, display, folded, frame, entry_state, sink, start)
-        frame.env.update(_state_view(folded.env))
-        return folded.result if folded.result is not None else Opaque(display, None)
+        result = self._join_results(flow.exits)
+        frame.env.update(self._join(site, [(_state_view(lane.env), lane.sink) for lane in flow.exits]))
+        self._leave(flow.exits, call.label)
+        return result if result is not None else Opaque(display, None)
 
     def _void_conform(self, annotations: dict[str, object], site: Origin) -> None:
         """A callee that returns no value on any path must not DECLARE one the subset recognizes."""
@@ -1853,53 +1712,3 @@ class Interpreter:
         )
         if recognized:
             reject(site, "the call returns no value on any path, but its return annotation declares one")
-
-    def _wrap_frame(
-        self, site: Origin, display: str, folded: _Exit, frame: Frame, entry_state: _Env, sink: Sink, start: int
-    ) -> Value:
-        """
-        A return that crossed the callee's own residual loop cannot rejoin its siblings as arms, so the
-        callee region converges at a frame exit instead: every lane's arm ends with one terminator carrying
-        the residual result leaves AND the residual leaves of every state root the region changed, and the
-        caller reads them back through the frame rows. Statically uniform leaves never leave the value
-        model, and the rebuilt trees keep the fold's allocations.
-        """
-        if isinstance(folded.result, RangeValue):
-            reject(site, "a range returned across a data-dependent region is not supported; build it at the use site")
-        assert len({id(arm) for arm in folded.sinks}) == len(folded.sinks), "the union holds each lane region once"
-        rows: list[FrameRow] = []
-        atoms: list[Atom] = []
-
-        def through_rows(value: Value) -> Value:
-            leaves: list[Scalar | Opaque] = []
-            for leaf in tree_leaves(value):
-                if isinstance(leaf, (StaticScalar, Opaque)):
-                    leaves.append(leaf)
-                    continue
-                index = self.fresh()
-                rows.append(FrameRow(site, index, leaf.stype))
-                atoms.append(_express.materialize(leaf, site))
-                leaves.append(ResidualScalar(leaf.stype, TempRef(site, index)))
-            return tree_rebuild(value, iter(leaves))
-
-        result = Opaque(display, None) if folded.result is None else through_rows(folded.result)
-        folded_state = _state_view(folded.env)
-        state_updates: dict[_EnvKey, Value | _Unjoinable | _Moved | _SlotAlias] = {}
-        for key in sorted(folded_state, key=_key_order):
-            after = folded_state[key]
-            before = entry_state.get(key)
-            if isinstance(after, _Unjoinable):
-                state_updates[key] = after
-                continue
-            assert not isinstance(after, (_Moved, _SlotAlias)), "slot bindings never ride the conduits"
-            if before is not None and not isinstance(before, (_Unjoinable, _Moved, _SlotAlias)) and same(after, before):
-                continue
-            state_updates[key] = through_rows(after)
-        terminator = ResidualFrameReturn(site, tuple(atoms))
-        for arm in folded.sinks:
-            arm.append(terminator)
-        body = _frozen(sink[start:])
-        del sink[start:]
-        sink.append(ResidualFrame(site, tuple(rows), body))
-        frame.env.update(state_updates)
-        return result

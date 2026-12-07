@@ -813,7 +813,7 @@ def test_np_dot_multiplies_by_a_scalar() -> None:
     _assert_python_matches_holoso(scaled_matrix, m, -1.5)
     _assert_python_matches_holoso(of_two_scalars, 2.5, -4.0)
     _assert_python_matches_holoso(of_two_arrays, m, v[:2].copy())
-    assert instantiated_modules(_synth(scaled)) == {"add", "mul"}  # one product per element, not a dot product
+    assert instantiated_modules(_synth(scaled)) == {"mul", "mul_ilog2"}  # one product per element, then doubled
 
 
 # ---------------------------------------------------------------- whole-array reductions

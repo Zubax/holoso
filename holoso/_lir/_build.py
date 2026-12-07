@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 
 import zkf
@@ -38,7 +39,8 @@ from ._construct import (
     wide_operand,
     wide_type,
 )
-from ._layout import layout_blocks, pc_less, schedule_blocks
+from ._layout import layout_blocks, pc_less, reorderings, schedule_blocks
+from ._schedule import IssueOrder
 from ._sources import steering
 
 _logger = logging.getLogger(__name__)
@@ -81,7 +83,7 @@ def _check_drives(mir: Mir) -> None:
         assert len(timings) == 1 or all(t.initiation_interval >= t.latency >= 1 for t in timings), operator.name
 
 
-def _prepare(mir: Mir, fetch_lag: int) -> BuildContext:
+def _prepare(mir: Mir, fetch_lag: int, orders: Mapping[BlockId, IssueOrder]) -> BuildContext:
     # HIR dead-code elimination drops every slot nothing reads, so a slot's register always opens on its live-in; the
     # allocator relies on that.
     read = {node.name for node in mir.nodes.values() if isinstance(node, MirStateRead)}
@@ -107,7 +109,7 @@ def _prepare(mir: Mir, fetch_lag: int) -> BuildContext:
     # independent of the install set (see `schedule_blocks`).
     preds = predecessors(mir)
     assert all(len(preds[block.id]) >= 2 for block in mir.blocks if block.phis)
-    return BuildContext(mir, fetch_lag, schedule_blocks(mir, fetch_lag), build_const_pool(mir))
+    return BuildContext(mir, fetch_lag, schedule_blocks(mir, fetch_lag, orders), build_const_pool(mir))
 
 
 def _pc_less(layout: CoalescedLayout) -> dict[BlockId, Arm]:
@@ -136,27 +138,36 @@ class _Land:
     keys: frozenset[ArmLanding]
 
 
-def _candidates(layout: CoalescedLayout, spans: dict[BlockId, int]) -> list[_Thread | _Land]:
+@dataclass(frozen=True, slots=True)
+class _Reorder:
+    block: BlockId
+    order: IssueOrder
+
+
+type _Rewrite = _Thread | _Land | _Reorder
+
+
+def _candidates(layout: CoalescedLayout, spans: dict[BlockId, int]) -> Iterator[_Rewrite]:
     """
-    Every threading, then every landing, each in reverse postorder of its block. A landing takes a predecessor's
-    residual arms that a producer's write can carry -- an operation result under the identity or a boolean inversion;
-    a float arm's sign is never written at its producer -- all together, its span shrinking only once its copies go.
+    Each kind in reverse postorder of its block, reorderings last, so that none can cost a path a rewrite it had
+    without them. A landing takes a predecessor's residual arms that a producer's write can carry -- an operation
+    result under the identity or a boolean inversion; a float arm's sign is never written at its producer -- all
+    together, its span shrinking only once its copies go.
     """
     mir = layout.ctx.mir
-    order = reverse_postorder(mir)
     landings: dict[BlockId, set[ArmLanding]] = {}
     for bank in (layout.wide_bank, layout.bool_bank):
         for pred, phi, value, conditioner in bank.residual_arms():
             writable = conditioner.is_identity or isinstance(conditioner, BoolInversion)
             if isinstance(mir.nodes[value], MirOperation) and writable:
                 landings.setdefault(pred, set()).add(ArmLanding(phi, value, conditioner))
-    threads: list[_Thread | _Land] = [_Thread(arm) for arm in threadable_arms(mir) if spans[arm]]
-    lands: list[_Thread | _Land] = [_Land(frozenset(landings[b])) for b in order if b in landings and spans[b]]
-    return threads + lands
+    yield from (_Thread(arm) for arm in threadable_arms(mir) if spans[arm])
+    yield from (_Land(frozenset(landings[b])) for b in reverse_postorder(mir) if b in landings and spans[b])
+    yield from (_Reorder(bid, order) for bid, order in reorderings(mir, layout.ctx.schedules, layout.ctx.fetch_lag))
 
 
 def _realize(
-    mir: Mir, landings: frozenset[ArmLanding], fetch_lag: int
+    mir: Mir, landings: frozenset[ArmLanding], orders: Mapping[BlockId, IssueOrder], fetch_lag: int
 ) -> tuple[CoalescedLayout, frozenset[ArmLanding]]:
     """
     The install fixpoint converged with `landings` taken at their producers, less every landing whose twin still
@@ -165,7 +176,7 @@ def _realize(
     """
     while True:
         landed, twins = land_at_producer(mir, sorted(landings, key=lambda key: (key.phi, key.value)))
-        layout = converge(_prepare(landed, fetch_lag))
+        layout = converge(_prepare(landed, fetch_lag, orders))
         copying = {
             value for bank in (layout.wide_bank, layout.bool_bank) for _p, _phi, value, _c in bank.residual_arms()
         }
@@ -177,47 +188,54 @@ def _realize(
 
 def _arranged(mir: Mir, fetch_lag: int) -> CoalescedLayout:
     """
-    The install fixpoint converged with two rewrites trialed on it, each judged by reconverging, scheduling and the
+    The install fixpoint converged with rewrites trialed on it, each judged by reconverging, scheduling and the
     fixpoint being cheap next to the coloring. Threading takes an install-only arm block out, its predecessor
     installing the arms instead, at what may cost elsewhere: the predecessor may drain where it overlapped, and a merge
     phi now occupies its register across the predecessor's boundary, where another arm may no longer coalesce onto it.
-    Landing writes a predecessor's residual arms at their producers. A rewrite is kept where it shortens some block and
-    lengthens none, a path being the sum of its blocks' PC spans; the registers, mux arms and operator instances
-    (within each operator's configured count) it may cost are not weighed against the cycles. Each candidate is tried
-    once.
+    Landing writes a predecessor's residual arms at their producers. Reordering issues a block's firings in an order
+    that ends it sooner, at what it may cost a successor, which waits for the results spilled into it. A rewrite is
+    kept where it shortens some block and lengthens none, a path being the sum of its blocks' PC spans; the registers,
+    mux arms and operator instances (within each operator's configured count) it may cost are not weighed against the
+    cycles. Each candidate is tried once.
     """
     landings = frozenset[ArmLanding]()
-    layout = converge(_prepare(mir, fetch_lag))
+    orders: dict[BlockId, IssueOrder] = {}
+    layout = converge(_prepare(mir, fetch_lag, orders))
     spans = _pc_spans(layout)
-    tried: set[_Thread | _Land] = set()
-    while candidates := [c for c in _candidates(layout, spans) if c not in tried]:
-        candidate = candidates[0]
+    tried: set[_Rewrite] = set()
+    pending = _candidates(layout, spans)
+    while (candidate := next(pending, None)) is not None:
+        if candidate in tried:
+            continue
         tried.add(candidate)
         # A threading is never undone, so the threaded graph is the base every landing is taken on afresh.
+        trial_mir, trial_landings, trial_orders = mir, landings, orders
         match candidate:
             case _Thread(arm=arm):
-                trial_mir, trial_landings, what = thread_arm(mir, arm), landings, f"threading arm block {arm}"
+                trial_mir, what = thread_arm(mir, arm), f"threading arm block {arm}"
             case _Land(keys=keys):
-                trial_mir, trial_landings = mir, landings | keys
-                what = f"landing {len(keys)} arm(s) at their producers"
-        trial, kept = _realize(trial_mir, trial_landings, fetch_lag)
+                trial_landings, what = landings | keys, f"landing {len(keys)} arm(s) at their producers"
+            case _Reorder(block=block, order=order):
+                trial_orders, what = orders | {block: order}, f"issuing block {block} in order {order.name}"
+        trial, kept = _realize(trial_mir, trial_landings, trial_orders, fetch_lag)
         trial_spans = _pc_spans(trial)
         grown = sorted(bid for bid, span in trial_spans.items() if span > spans[bid])
         shrunk = sorted(bid for bid, span in spans.items() if span > trial_spans.get(bid, 0))
         pays = bool(shrunk) and not grown
         _logger.info("Layout: %s %s (blocks grown %s, shrunk %s)", what, "taken" if pays else "declined", grown, shrunk)
         if pays:
-            mir, landings, layout, spans = trial_mir, kept, trial, trial_spans
+            mir, landings, orders, layout, spans = trial_mir, kept, trial_orders, trial, trial_spans
+            pending = _candidates(layout, spans)
     return layout
 
 
 def _build_program(mir: Mir, module_name: str, fetch_lag: int, tuning: RegallocTuning) -> Lir:
     """
-    Schedule each block, pool operator instances across the mutually-exclusive blocks, thread arm blocks out and land
-    merge arms at their producers where that pays, color both register banks by hardware-frame liveness (reusing
-    registers, coalescing state live-outs, orienting firings that read their operands either way round), install
-    non-coalesced phi and slot live-outs by pc-gated copy, and lay the blocks out in the ROM, the transaction ending on
-    every terminator arm that exits.
+    Schedule each block, pool operator instances across the mutually-exclusive blocks, thread arm blocks out, land
+    merge arms at their producers and reorder blocks where that pays, color both register banks by hardware-frame
+    liveness (reusing registers, coalescing state live-outs, orienting firings that read their operands either way
+    round), install non-coalesced phi and slot live-outs by pc-gated copy, and lay the blocks out in the ROM, the
+    transaction ending on every terminator arm that exits.
     """
     coalesced = _arranged(mir, fetch_lag)
     alloc = allocate(coalesced, tuning)

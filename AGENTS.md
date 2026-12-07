@@ -84,7 +84,8 @@ all externally accessible entities must be non-underscore-prefixed.
 For invariant checking use plain `assert` statements copiously; usually any nontrivial function should contain at
 least a few. Their disappearance under `-O` is intentional.
 The assertion description string is only useful in nonobvious cases;
-do not spell out what is clear from the asserted expression. 
+do not spell out what is clear from the asserted expression.
+Do not define functions or methods that only exist for the sake of assertion checking; that is done locally instead.
 
 Avoid files longer than about ~2000 lines (this is a soft limit).
 If a file grows beyond that, consider refactoring into smaller modules.

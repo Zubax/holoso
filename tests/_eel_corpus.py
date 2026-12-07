@@ -121,7 +121,7 @@ def _into_band(x: float) -> float:
 
 
 def band_scan(x: float, floor: float) -> float:
-    """A helper returning from inside its own data-dependent scan; its sites converge at the frame exit."""
+    """A helper returning from inside its own data-dependent scan."""
     return _into_band(x) + floor
 
 

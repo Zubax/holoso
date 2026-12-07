@@ -1,13 +1,13 @@
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import assert_never
 
 from .._mir import Mir, MirBlock, MirBranch, MirRet, predecessors, reverse_postorder, successors
 from .._operators import HardwareOperator, PooledPrimitive
-from .._util import ValueId
+from .._util import BlockId, ValueId
 from ._ir import *
-from ._schedule import Schedule, schedule_ops
+from ._schedule import IssueOrder, Schedule, schedule_ops
 from ._build_base import BlockOffsets, BlockSchedules
 from ._mir_facts import mir_operation
 
@@ -68,7 +68,30 @@ def _spill_local_cycle(bid: int, block_local_cycle: int, term_offset: int) -> in
     return local
 
 
-def schedule_blocks(mir: Mir, fetch_lag: int) -> BlockSchedules:
+def reorderings(mir: Mir, schedules: BlockSchedules, fetch_lag: int) -> Iterator[tuple[BlockId, IssueOrder]]:
+    """
+    Between issue orders that end a block on one step, an overlapping block gains by the one whose last result is
+    soonest, which is its successor's to wait for. This sees one block at a time, so whether a path gains is for the
+    whole layout to tell.
+    """
+    blocks = {block.id: block for block in mir.blocks}
+    for bid in reverse_postorder(mir):
+        block, landing = blocks[bid], schedules.block_inflight[bid]
+
+        def end(sched: Schedule) -> tuple[int, int]:
+            overlaps = bid in schedules.overlap_term_offset
+            envelope = _issue_side_envelope(mir, sched, block, landing, fetch_lag) if overlaps else sched.makespan
+            return envelope, sched.makespan
+
+        ends = {
+            order: end(schedule_ops(mir.nodes, set(block.operations), fetch_lag, landing, order))
+            for order in IssueOrder
+        }
+        current = end(schedules.block_sched[bid])
+        yield from ((bid, order) for order in sorted(ends, key=ends.__getitem__) if ends[order] < current)
+
+
+def schedule_blocks(mir: Mir, fetch_lag: int, orders: Mapping[BlockId, IssueOrder]) -> BlockSchedules:
     """
     Schedule every block in reverse-postorder, threading cross-block overlap forward, once per graph. A block whose
     every successor is single-predecessor (so a spill cannot reach a wrong path) OVERLAPS: its terminator offset is
@@ -95,15 +118,12 @@ def schedule_blocks(mir: Mir, fetch_lag: int) -> BlockSchedules:
         block = blocks_by_id[bid]
         livein_landing = carry.get(bid, {})
         block_inflight[bid] = livein_landing
-        sched = schedule_ops(
-            mir.nodes,
-            schedulable=set(block.operations),
-            fetch_lag=fetch_lag,
-            livein_landing=livein_landing,
-        )
-        block_sched[bid] = sched
         targets = succ[bid]
-        if not targets or any(preds[target] != 1 for target in targets):
+        overlaps = bool(targets) and all(preds[target] == 1 for target in targets)
+        order = orders.get(bid, IssueOrder.NUMBERED)
+        sched = schedule_ops(mir.nodes, set(block.operations), fetch_lag, livein_landing, order)
+        block_sched[bid] = sched
+        if not overlaps:
             continue
         term_offset = _issue_side_envelope(mir, sched, block, livein_landing, fetch_lag)
         overlap_term_offset[bid] = term_offset

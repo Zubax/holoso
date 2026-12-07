@@ -1,11 +1,16 @@
 """
-Sublayer 3: residual Eel -> HIR, mechanically. Every semantic decision was the partial evaluator's: operations
+Sublayer 3: residual Eel -> HIR. Every semantic decision was the partial evaluator's: operations
 arrive as `IntrinsicCall` nodes carrying their HIR operator, every assignment is typed, and control is
-structured: branches, data-dependent loops with their carried phis, and the loop and inlined-frame exits. The emitter
-keeps one environment of binding -> value id, forks it per branch arm,
-and at the join keeps the intersection, phi-ing entries whose ids differ -- names bound on one side only were
-already dropped (and any later read rejected) by the partial evaluator's definite-assignment rule. Parameters
-become input ports in declaration order whether read or not: the module interface mirrors the signature.
+structured: branches, data-dependent loops with their carried phis, and the exits that leave a region early. The
+emitter keeps one environment of binding -> value id, forks it per branch arm, and at the join keeps the intersection,
+phi-ing entries whose ids differ -- names bound on one side only were already dropped (and any later read rejected) by
+the partial evaluator's definite-assignment rule. Parameters become input ports in declaration order whether read or
+not: the module interface mirrors the signature.
+
+Where all of a branch leaves, its paths to one region's end meet two at a time, nested as their branches are in the
+source, for if-conversion collapses only a branch whose arms meet alone; the merges it cannot use hold nothing but phis,
+and merge threading folds them into one. An arm that has nothing but copies left to do on its way counts as leaving,
+and so does a region.
 
 Every `ResidualReturn` is one return SITE: an arm that returns simply never jumps to its local join. All
 sites, a lone one included, meet in a single exit block -- one phi per output row and per slot leaf where the sites
@@ -30,33 +35,35 @@ _TYPES: dict[ScalarType, Type] = {
 type _Env = dict[str | int, int]
 
 
+type _Path = tuple[int, tuple[int, ...]]
+"""A block yet to jump to where it leads, and the values it brings there."""
+
+type _Left = dict[int, list[_Path]]
+"""The paths that left for the end of each region, by its label."""
+
+
 @dataclass(frozen=True, slots=True)
-class _Site:
-    block: int
-    outputs: tuple[int, ...]
-    slots: dict[str, int]
+class _End:
+    """A region's own end, where every path that leaves for it brings the region's results."""
+
+    results: tuple[int, ...]
 
 
-@dataclass(slots=True)
-class _LoopSites:
-    breaks: list[tuple[int, _Env]]
-    continues: list[tuple[int, _Env]]
+@dataclass(frozen=True, slots=True)
+class _Passed:
+    """A region with no end of its own: what closes the block behind it, and where falling off that block leads."""
 
-
-@dataclass(slots=True)
-class _FrameSites:
-    returns: list[tuple[int, tuple[int, ...]]]
+    rest: tuple[Stmt, ...]
+    onto: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class _Emit:
-    """The invariants of one emission: the builder, the function, and the collectors every exit reports to."""
-
     builder: HirBuilder
     fn: EelFunction
-    sites: list[_Site]
-    loops: list[_LoopSites]
-    frames: list[_FrameSites]
+    sites: list[_Path]
+    regions: dict[int, _End | _Passed]
+    """Where each open region's exits lead, by its label."""
 
 
 def emit(fn: EelFunction) -> Hir:
@@ -66,21 +73,11 @@ def emit(fn: EelFunction) -> Hir:
     for param in fn.params:
         assert param.stype is not None
         env[param.name] = builder.input(hardware_name(param.name), _TYPES[param.stype])
-    sites: list[_Site] = []
-    terminated = _block(_Emit(builder, fn, sites, [], []), fn.body, env)
-    assert terminated, "the residual body ends in a return site on every path"
-    assert sites
-    exit_block = builder.block()
-    for site in sites:
-        builder.position_at(site.block)
-        builder.jump(exit_block)
-    builder.position_at(exit_block)
-    outputs = [
-        _meet(builder, [(site.block, site.outputs[row]) for site in sites], decl.path)
-        for row, decl in enumerate(fn.outputs)
-    ]
-    slots = {name: _meet(builder, [(site.block, site.slots[name]) for site in sites], name) for name in sites[0].slots}
-    _finish(builder, fn, outputs, slots)
+    sites: list[_Path] = []
+    falls, left = _block(_Emit(builder, fn, sites, {}), fn.body, env, None)
+    assert not falls and not left, "the residual body ends in a return site on every path"
+    _, values = _merge_paths(builder, sites, builder.block())
+    _finish(builder, fn, values)
     return builder.finish()
 
 
@@ -88,23 +85,31 @@ def _key_order(key: str | int) -> tuple[bool, str]:
     return isinstance(key, str), str(key)
 
 
-def _meet(builder: HirBuilder, arms: list[tuple[int, int]], what: object) -> int:
-    """One phi per differing value, none when the arms already agree; the partial evaluator fixed the types."""
-    first = arms[0][1]
-    if all(vid == first for _, vid in arms):
-        return first
-    merged_type = builder.type_of(first)
-    assert all(builder.type_of(vid) == merged_type for _, vid in arms), f"the lanes joined at {what!r} disagree on type"
-    return builder.phi(merged_type, arms)
+def _merge_paths(builder: HirBuilder, paths: list[_Path], merge: int) -> _Path:
+    """One phi per value the paths bring differently, none where they agree; the partial evaluator fixed the types."""
+    preds, rows = zip(*paths, strict=True)
+    for pred in preds:
+        builder.position_at(pred)
+        builder.jump(merge)
+    builder.position_at(merge)
+    values: list[int] = []
+    for first, *rest in zip(*rows, strict=True):
+        if all(value == first for value in rest):
+            values.append(first)
+        else:
+            stype = builder.type_of(first)
+            assert all(builder.type_of(value) == stype for value in rest)
+            values.append(builder.phi(stype, list(zip(preds, (first, *rest), strict=True))))
+    return merge, tuple(values)
 
 
-def _finish(builder: HirBuilder, fn: EelFunction, outputs: list[int], slots: dict[str, int]) -> None:
+def _finish(builder: HirBuilder, fn: EelFunction, values: tuple[int, ...]) -> None:
+    outputs, slots = values[: len(fn.outputs)], values[len(fn.outputs) :]
     for decl, value_id in zip(fn.outputs, outputs, strict=True):
         assert builder.type_of(value_id) == _TYPES[decl.stype]
         builder.output(port_name(decl.path), value_id)
-    for slot in fn.slots:
+    for slot, live_out in zip(fn.slots, slots, strict=True):
         name = slot_name(slot.slot)
-        live_out = slots[name]
         assert builder.type_of(live_out) == _TYPES[slot.stype]
         builder.state_slot(name, _reset(slot), live_out)
         if public_slot(slot.slot):
@@ -118,98 +123,157 @@ def _reset(slot: SlotDecl) -> HirConst:
     return const
 
 
-def _block(em: _Emit, stmts: tuple[Stmt, ...], env: _Env) -> bool:
+def _block(em: _Emit, stmts: tuple[Stmt, ...], env: _Env, onto: int | None) -> tuple[bool, _Left]:
+    """Whether control falls off the end, and the paths that left before."""
     builder = em.builder
     pending_slots: dict[str, int] = {}
-    for stmt in stmts:
+    left: _Left = {}
+    closing = _closing(stmts, onto)
+    for position, stmt in enumerate(stmts):
         match stmt:
             case Assign(target=TempBind(index=index), value=value, stype=stype):
                 assert stype is not None
                 env[index] = _value(builder, value, env, stype)
             case If(cond=cond, then=then, orelse=orelse):
-                if _branch(em, cond, then, orelse, env):
-                    return True
+                if position + 1 < closing:
+                    falls, more = _branch(em, cond, then, orelse, env, None)
+                else:
+                    # Each arm leaves by itself, so that a path out of its middle meets its end before the other arm.
+                    rest = stmts[position + 1 :]
+                    then, orelse = (arm if _ends(arm) else (*arm, *rest) for arm in (then, orelse))
+                    falls, more = _branch(em, cond, then, orelse, env, onto)
+                _gather(left, more)
+                if not falls:
+                    return False, left
             case ResidualWhile():
-                _loop(em, stmt, env)
+                _gather(left, _loop(em, stmt, env))
             case SlotWrite(slot=slot, value=value):
                 pending_slots[slot_name(slot)] = _atom(builder, value, env)
             case ResidualReturn(values=values):
                 assert set(pending_slots) == {slot_name(slot.slot) for slot in em.fn.slots}
                 outputs = tuple(_atom(builder, atom, env) for atom in values)
-                em.sites.append(_Site(builder.current_block, outputs, pending_slots))
-                return True
-            case ResidualBreak():
-                assert em.loops, "a break terminator lies inside a residual loop body"
+                slots = tuple(pending_slots[slot_name(slot.slot)] for slot in em.fn.slots)
+                em.sites.append((builder.current_block, (*outputs, *slots)))
+                return False, left
+            case ResidualRegion():
+                if position + 1 < closing:
+                    _gather(left, _region(em, stmt, env))
+                else:
+                    # Its paths go straight to where the block leads, and meet those that left for it directly.
+                    em.regions[stmt.label] = _Passed(stmts[position + 1 :], onto)
+                    falls, more = _block(em, stmt.body, env, stmt.label)
+                    assert not falls
+                    del em.regions[stmt.label]
+                    _gather(left, more)
+                    return False, left
+            case ResidualExit(label=label):
                 assert not pending_slots
-                em.loops[-1].breaks.append((builder.current_block, dict(env)))
-                return True
-            case ResidualContinue():
-                assert em.loops, "a continue terminator lies inside a residual loop body"
-                assert not pending_slots
-                em.loops[-1].continues.append((builder.current_block, dict(env)))
-                return True
-            case ResidualFrame():
-                _frame(em, stmt, env)
-            case ResidualFrameReturn(values=values):
-                assert em.frames, "a frame return lies inside a residual frame body"
-                assert not pending_slots
-                em.frames[-1].returns.append(
-                    (builder.current_block, tuple(_atom(builder, atom, env) for atom in values))
-                )
-                return True
+                _gather(left, _arrive(em, label, env))
+                return False, left
             case _:
                 assert False, stmt
     assert not pending_slots, "slot commits immediately precede their return site"
-    return False
+    if onto is None:
+        return True, left
+    _gather(left, _arrive(em, onto, env))
+    return False, left
 
 
-def _branch(em: _Emit, cond: Atom, then: tuple[Stmt, ...], orelse: tuple[Stmt, ...], env: _Env) -> bool:
+def _arrive(em: _Emit, label: int, env: _Env) -> _Left:
+    match em.regions[label]:
+        case _End(results=results):
+            return {label: [(em.builder.current_block, tuple(env[index] for index in results))]}
+        case _Passed(rest=rest, onto=onto):
+            falls, left = _block(em, rest, env, onto)
+            assert not falls
+            return left
+
+
+def _ends(stmts: tuple[Stmt, ...]) -> bool:
+    return bool(stmts) and isinstance(stmts[-1], (ResidualExit, ResidualReturn))
+
+
+def _closing(stmts: tuple[Stmt, ...], onto: int | None) -> int:
+    position = len(stmts)
+    if stmts and isinstance(stmts[-1], ResidualExit):
+        position -= 1
+    elif onto is None:
+        return position + 1
+    while (
+        position
+        and isinstance(last := stmts[position - 1], Assign)
+        and isinstance(last.value, (TempRef, LocalRef, Const))
+    ):
+        position -= 1
+    return position
+
+
+def _gather(left: _Left, more: _Left) -> None:
+    for label, paths in more.items():
+        left.setdefault(label, []).extend(paths)
+
+
+def _branch(
+    em: _Emit, cond: Atom, then: tuple[Stmt, ...], orelse: tuple[Stmt, ...], env: _Env, onto: int | None
+) -> tuple[bool, _Left]:
     builder = em.builder
     then_block = builder.block()
     else_block = builder.block()
     builder.branch(_atom(builder, cond, env), then_block, else_block)
-
-    builder.position_at(then_block)
-    then_env = dict(env)
-    then_done = _block(em, then, then_env)
-    then_exit = builder.current_block
-
-    builder.position_at(else_block)
-    else_env = dict(env)
-    else_done = _block(em, orelse, else_env)
-    else_exit = builder.current_block
-
-    if then_done and else_done:
-        return True
-    if then_done or else_done:
-        surviving_exit, surviving_env = (else_exit, else_env) if then_done else (then_exit, then_env)
-        builder.position_at(surviving_exit)
-        env.clear()
-        env.update(surviving_env)
-        return False
-
-    join_block = builder.block()
-    builder.position_at(then_exit)
-    builder.jump(join_block)
-    builder.position_at(else_exit)
-    builder.jump(join_block)
-    builder.position_at(join_block)
-
+    left: _Left = {}
+    inner: _Left = {}
+    falling: list[tuple[int, _Env]] = []
+    for block, body in ((then_block, then), (else_block, orelse)):
+        builder.position_at(block)
+        arm_env = dict(env)
+        falls, arm_left = _block(em, body, arm_env, onto)
+        if falls:
+            falling.append((builder.current_block, arm_env))
+            _gather(inner, arm_left)
+        else:
+            _gather(left, _as_one(builder, arm_left))
+    # What follows continues the arm that falls, so the paths out of that arm are the inner ones whichever arm it is.
+    _gather(left, inner)
+    if not falling:
+        return False, _as_one(builder, left)
     env.clear()
-    for key in sorted(set(then_env) & set(else_env), key=_key_order):
-        arms = [(then_exit, then_env[key]), (else_exit, else_env[key])]
-        env[key] = _meet(builder, arms, key)
-    return False
+    if len(falling) == 1:
+        ((block, arm_env),) = falling
+        builder.position_at(block)
+        env.update(arm_env)
+        return True, left
+    (_, then_env), (_, else_env) = falling
+    keys = sorted(then_env.keys() & else_env.keys(), key=_key_order)
+    paths = [(block, tuple(arm[key] for key in keys)) for block, arm in falling]
+    _, values = _merge_paths(builder, paths, builder.block())
+    env.update(zip(keys, values, strict=True))
+    return True, left
 
 
-def _loop(em: _Emit, stmt: ResidualWhile, env: _Env) -> None:
-    """
-    The genuine back-edge loop: phis live in the loop-entry block, whose predecessors are the preheader plus
-    every back edge (the latch fall-through and each continue site, resolving the common back atom in its own
-    environment). Break sites and the condition-false edge meet at the exit block over the header-end keys:
-    every path through the body carries those forward, so a break site binds each of them, and the ones whose
-    value ids differ are exactly the partial evaluator's exit join temps.
-    """
+def _as_one(builder: HirBuilder, left: _Left) -> _Left:
+    return {label: [_together(builder, paths)] for label, paths in left.items()}
+
+
+def _together(builder: HirBuilder, paths: list[_Path]) -> _Path:
+    """Last two first: what a path left early lies in the other arm of its branch."""
+    path = paths[-1]
+    for other in reversed(paths[:-1]):
+        path = _merge_paths(builder, [other, path], builder.block())
+    return path
+
+
+def _region(em: _Emit, stmt: ResidualRegion, env: _Env) -> _Left:
+    em.regions[stmt.label] = _End(stmt.results)
+    falls, left = _block(em, stmt.body, dict(env), stmt.label)
+    assert not falls
+    del em.regions[stmt.label]
+    block, values = _together(em.builder, left.pop(stmt.label))
+    em.builder.position_at(block)
+    env.update(zip(stmt.results, values, strict=True))
+    return left
+
+
+def _loop(em: _Emit, stmt: ResidualWhile, env: _Env) -> _Left:
     builder = em.builder
     entry_ids = [_atom(builder, phi.entry, env) for phi in stmt.phis]
     pre_exit = builder.current_block
@@ -221,71 +285,22 @@ def _loop(em: _Emit, stmt: ResidualWhile, env: _Env) -> None:
         phi_id = builder.phi(_TYPES[phi.stype], [(pre_exit, entry_id)])
         env[phi.index] = phi_id
         phi_ids.append(phi_id)
-    terminated = _block(em, stmt.header, env)
-    assert not terminated, "a residual loop header holds no exit"
+    falls, left = _block(em, stmt.header, env, None)
+    assert falls and not left, "a residual loop header holds no exit"
     body_block = builder.block()
     exit_block = builder.block()
-    header_exit = builder.current_block
     builder.branch(_atom(builder, stmt.cond, env), body_block, exit_block)
-    post_header = dict(env)
 
-    mine = _LoopSites([], [])
-    em.loops.append(mine)
     builder.position_at(body_block)
-    terminated = _block(em, stmt.body, env)
-    em.loops.pop()
-    back_sites: list[tuple[int, list[int]]] = []
-    if terminated:
-        assert mine.continues, "a body with no back edge was rejected by the partial evaluator"
-    else:
-        back_sites.append((builder.current_block, [_atom(builder, phi.back, env) for phi in stmt.phis]))
-        builder.jump(loop_entry)
-    for block, site_env in mine.continues:
-        builder.position_at(block)
-        back_sites.append((block, [_atom(builder, phi.back, site_env) for phi in stmt.phis]))
-        builder.jump(loop_entry)
-    for position, (phi_id, entry_id) in enumerate(zip(phi_ids, entry_ids, strict=True)):
-        arms = [(pre_exit, entry_id)] + [(block, back_ids[position]) for block, back_ids in back_sites]
-        builder.set_phi_arms(phi_id, arms)
-
-    exit_preds: list[tuple[int, _Env]] = [(header_exit, post_header)]
-    for block, site_env in mine.breaks:
-        builder.position_at(block)
-        builder.jump(exit_block)
-        exit_preds.append((block, site_env))
+    body_env = dict(env)
+    falls, left = _block(em, stmt.body, body_env, None)
+    assert falls, "a body that never reaches its end has no back edge"
+    latch = builder.current_block
+    for phi, phi_id, entry_id in zip(stmt.phis, phi_ids, entry_ids, strict=True):
+        builder.set_phi_arms(phi_id, [(pre_exit, entry_id), (latch, _atom(builder, phi.back, body_env))])
+    builder.jump(loop_entry)
     builder.position_at(exit_block)
-    env.clear()
-    for key in sorted(post_header, key=_key_order):
-        arms = [(block, pred_env[key]) for block, pred_env in exit_preds]
-        env[key] = _meet(builder, arms, key)
-
-
-def _frame(em: _Emit, stmt: ResidualFrame, env: _Env) -> None:
-    """
-    The callee region whose return sites converge at one frame-exit block: each site jumps there and each
-    row meets across the sites' carried atoms -- the root-site meet relocated. The environment continues
-    from the frame entry plus the row bindings; callee-internal temps die with the region.
-    """
-    builder = em.builder
-    entry_env = dict(env)
-    mine = _FrameSites([])
-    em.frames.append(mine)
-    terminated = _block(em, stmt.body, env)
-    em.frames.pop()
-    assert terminated, "a frame body ends in a frame return on every path"
-    assert mine.returns, "a frame holds at least one return site"
-    exit_block = builder.block()
-    for block, _ in mine.returns:
-        builder.position_at(block)
-        builder.jump(exit_block)
-    builder.position_at(exit_block)
-    env.clear()
-    env.update(entry_env)
-    for column, row in enumerate(stmt.rows):
-        arms = [(block, values[column]) for block, values in mine.returns]
-        met = _meet(builder, arms, row.index)
-        assert builder.type_of(met) == _TYPES[row.stype]
-        env[row.index] = met
+    return left
 
 
 def _value(builder: HirBuilder, value: Expr, env: _Env, stype: ScalarType) -> int:

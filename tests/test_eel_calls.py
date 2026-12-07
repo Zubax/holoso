@@ -769,8 +769,19 @@ def _explicit_descriptor_spelling(x: float) -> float:
     return float(np.ndarray.flatten(v)[2])
 
 
+def _sum_method(v: Float64[np.ndarray, "3"], first: bool) -> Callable[[], float]:
+    if first:
+        return v.sum
+    return v.sum
+
+
+def _method_returned_by_both_branches(x: float, first: bool) -> float:
+    return float(_sum_method(np.asarray((x, 1.0, 2.0)), first)())
+
+
 def test_registry_bound_array_methods() -> None:
     _oracle(_method_transpose, [{"x": 7.0}, {"x": -1.5}])
+    _oracle(_method_returned_by_both_branches, [{"x": 7.0, "first": True}, {"x": -1.5, "first": False}])
     _oracle(_method_ravel, [{"x": 7.0}, {"x": 0.5}])
     _oracle(_method_dot, [{"x": 2.0}, {"x": -3.0}])
     _oracle(_method_trace, [{"x": 1.0}, {"x": 4.5}])

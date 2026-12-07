@@ -70,8 +70,8 @@ _FROZEN_SCHEDULE: dict[str, tuple[int, int]] = {
     # The sixteen pixel lanes scale, clamp and round independently on the float operators while the
     # integer statistics reduce pairwise alongside, and the row and frame ends are real branches -- so the
     # shortest static path is a mid-row beat, and the last PC covers the frame end with its log2, three exp2 and
-    # the actuator split.
-    "image_agc_streamed-e8m36": (30, 100),
+    # the actuator split. The row and frame tests fold into one, which a mid-row beat computes too.
+    "image_agc_streamed-e8m36": (31, 96),
     "pwm-e6m18": (8, 8),
     "debouncer-e6m18": (6, 6),
     "priority_encoder-e6m18": (19, 19),
@@ -93,7 +93,7 @@ _FROZEN_SCHEDULE: dict[str, tuple[int, int]] = {
     # The all-false early return and the break-terminated candidate scan survive as real branches, so the
     # frozen last PC covers the full active path with every scan trip taken. Its constant arms, like the copy-only
     # arms of remainder and octave_index, are threaded into the blocks that branch to them.
-    "finite_set_current_controller-e8m36": (99, 128),
+    "finite_set_current_controller-e8m36": (99, 125),
     "remainder-e8m36": (28, 39),
     "octave_index-e6m18": (9, 23),
     "octave_index-e8m36": (9, 29),
@@ -103,7 +103,7 @@ _FROZEN_SCHEDULE: dict[str, tuple[int, int]] = {
     "polar_from-e8m36": (27, 27),
     # The three pivot-swap diamonds of the 3x3 Gauss-Jordan inversion if-convert into selects, so the whole
     # kernel is one straight-line block serialized on the pooled divider.
-    "rigid_body_scalar-e8m36": (82, 82),
+    "rigid_body_scalar-e8m36": (81, 81),
     "kepler-e8m36": (47, 92),
     "integrator-e8m36": (10, 10),
     "ekf1_stateless-e8m36": (125, 125),
@@ -123,8 +123,8 @@ _FROZEN_SCHEDULE: dict[str, tuple[int, int]] = {
     "foc-e8m36": (188, 220),
     # The fusion capstone: three rsqrt sites, each a root and a division on one divider (a native rsqrt operator would
     # fold the division away too), the gate and first-sample diamonds as real branches, and the clamp on the comparator.
-    "imu_fusion-e8m36": (191, 316),
-    "imu_fusion-e6m18": (173, 274),
+    "imu_fusion-e8m36": (188, 313),
+    "imu_fusion-e6m18": (170, 271),
 }
 
 

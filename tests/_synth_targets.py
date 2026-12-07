@@ -1163,9 +1163,9 @@ TARGETS: list[SynthTarget] = [
                 | FAddOptions.CoreStages.NORMALIZED,
                 stage_output=0,
             ),
-            fmul=FMulOptions(stage_input=0, stage_core_mul=2, stage_output=1),
+            fmul=FMulOptions(stage_input=0, stage_core_mul=1, stage_output=1),
             fdivsqrt=FDivsqrtOptions(
-                stage_input=0, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=1, fast=True
+                stage_input=1, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=True
             ),
             wmultiplier=18,
         ),
@@ -1397,7 +1397,7 @@ TARGETS: list[SynthTarget] = [
             fdivsqrt=FDivsqrtOptions(
                 stage_input=1, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=0, fast=False
             ),
-            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.NONE, stage_output=0),
+            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.DECODE, stage_output=0),
             filog2=FILog2Options(stage_input=1, stage_output=0),
             fcmp=FCmpOptions(stage_input=1, stage_output=1),
             ffma=FFmaOptions(
@@ -1435,12 +1435,12 @@ TARGETS: list[SynthTarget] = [
             fdivsqrt=FDivsqrtOptions(
                 stage_input=0, stage_core=FDivsqrtOptions.CoreStages.NONE, stage_output=1, fast=True
             ),
-            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.DECODE, stage_output=0),
+            fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.NONE, stage_output=0),
             filog2=FILog2Options(stage_input=1, stage_output=0),
             fcmp=FCmpOptions(stage_input=1, stage_output=0),
             ffma=FFmaOptions(
                 stage_input=1,
-                stage_core_mul=2,
+                stage_core_mul=1,
                 stage_core_add=FAddOptions.CoreStages.DECODE
                 | FAddOptions.CoreStages.ALIGN
                 | FAddOptions.CoreStages.ALIGNED
@@ -1473,7 +1473,7 @@ TARGETS: list[SynthTarget] = [
                 stage_input=1, stage_core=FDivsqrtOptions.CoreStages.FIRST_DIGIT, stage_output=0, fast=True
             ),
             fmul_ilog2=FMulILog2Options(stage_input=1, stage_core=FMulILog2Options.CoreStages.NONE, stage_output=0),
-            fcmp=FCmpOptions(stage_input=1, stage_output=0),
+            fcmp=FCmpOptions(stage_input=1, stage_output=1),
             ffma=FFmaOptions(
                 stage_input=0,
                 stage_core_mul=2,

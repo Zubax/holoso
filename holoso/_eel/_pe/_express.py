@@ -47,7 +47,8 @@ from ._values import (
 )
 
 if TYPE_CHECKING:
-    from ._interpret import Frame, Interpreter, Sink
+    from ._interpret import Frame, Interpreter
+    from ._residual import Sink
 
 
 _ABSENT = object()

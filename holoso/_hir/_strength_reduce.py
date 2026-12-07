@@ -43,6 +43,7 @@ from ._operators import (
     FloatRounding,
     FloatSelect,
     FloatToInt,
+    IntAbs,
     IntAdd,
     IntBwAnd,
     IntBwNot,
@@ -139,9 +140,8 @@ def run(hir: Hir) -> Hir:
         and a constant operand settled on the right through the mirror, where an identity is read.
         """
         mirror = operator.mirror
-        if mirror is not None and operands[0] in known and operands[-1] not in known:
-            assert len(operands) == 2
-            operator, operands = mirror, operands[::-1]
+        if mirror is not None and operands[0] in known and operands[1] not in known:
+            operator, operands = mirror, [operands[1], operands[0], *operands[2:]]
         if operator.idempotent and operands[0] == operands[-1]:
             return operands[0]
         if operator.absorbing is not None and operator.absorbing in (known.get(operand) for operand in operands):
@@ -398,7 +398,9 @@ def run(hir: Hir) -> Hir:
         return node.operator if isinstance(node, Operation) else None
 
     def unsigned(vid: ValueId) -> ValueId:
-        while isinstance(node := hir.nodes[vid], Operation) and isinstance(node.operator, (FloatNeg, FloatAbs)):
+        while isinstance(node := hir.nodes[vid], Operation) and isinstance(
+            node.operator, (FloatNeg, FloatAbs, IntNeg, IntAbs)
+        ):
             (vid,) = node.operands
         return vid
 
@@ -492,6 +494,8 @@ def run(hir: Hir) -> Hir:
                 return builder.operation(FloatToInt(inner.rounding), [remap[_sole_operand(hir.nodes[a])]])
             case Operation(operator=FloatNeg(), operands=(a,)):
                 return make_neg(builder, remap[a])
+            case Operation(operator=FloatAbs() | IntAbs() as magnitude, operands=(a,)):
+                return builder.operation(magnitude, [remap[unsigned(a)]])
             case Operation(operator=FloatAdd(), operands=(a, b)):
                 return reduce_add(builder, remap, a, b)
             case Operation(operator=FloatMul(), operands=(a, b)):

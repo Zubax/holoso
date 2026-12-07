@@ -439,7 +439,7 @@ def _halve_into_band(x: float) -> float:
     return x
 
 
-def _crossing_inside_enclosing_loop(a: float) -> float:
+def _return_out_of_a_loop_inside_a_loop(a: float) -> float:
     acc = a
     while acc > 3.0:
         acc = acc - _halve_into_band(acc)
@@ -454,7 +454,7 @@ def _header_band(x: float) -> float:
     return x
 
 
-def _crossing_in_header(x: float) -> float:
+def _return_out_of_a_loop_header(x: float) -> float:
     acc = x
     while _header_band(acc) > 0.5:
         acc = acc * 0.25
@@ -475,7 +475,7 @@ def _uses_static_pick(x: float, c: bool) -> float:
     return v[_static_pick(c, x)]
 
 
-def _mixed_sibling_and_crossing(x: float) -> float:
+def _returns_before_and_inside_a_loop(x: float) -> float:
     if x < 0.0:
         return -1.0
     while x > 2.0:
@@ -485,8 +485,8 @@ def _mixed_sibling_and_crossing(x: float) -> float:
     return x
 
 
-def _calls_mixed_sibling_and_crossing(x: float) -> float:
-    return _mixed_sibling_and_crossing(x) + 0.125
+def _calls_returns_before_and_inside_a_loop(x: float) -> float:
+    return _returns_before_and_inside_a_loop(x) + 0.125
 
 
 def _int_float_sites(x: float) -> float:
@@ -558,11 +558,11 @@ def _outer_band(x: float) -> float:
     return _halve_into_band(x)
 
 
-def _calls_nested_frames(x: float) -> float:
+def _calls_returns_out_of_nested_loops(x: float) -> float:
     return _outer_band(x) * 2.0
 
 
-def _broadcast_host(x: float, y: float) -> float:
+def _return_then_call(x: float, y: float) -> float:
     for _ in range(1):
         if x > 0.0:
             return x
@@ -571,18 +571,16 @@ def _broadcast_host(x: float, y: float) -> float:
     return _halve_into_band(y) + 0.5
 
 
-def _calls_broadcast_host(x: float, y: float) -> float:
-    return _broadcast_host(x, y)
+def _calls_return_then_call(x: float, y: float) -> float:
+    return _return_then_call(x, y)
 
 
 def test_returns_inside_callee_residual_loops_match_cpython() -> None:
     _oracle(_calls_loop_return_helper, [{"x": 15.0}, {"x": 5.0}, {"x": 0.0}, {"x": -3.0}, {"x": 10.5}])
-    _oracle(_crossing_inside_enclosing_loop, [{"a": 20.0}, {"a": 3.0}, {"a": 3.5}, {"a": 100.0}])
-    _oracle(_crossing_in_header, [{"x": 40.0}, {"x": 0.4}, {"x": 4.0}, {"x": 1000.0}])
+    _oracle(_return_out_of_a_loop_inside_a_loop, [{"a": 20.0}, {"a": 3.0}, {"a": 3.5}, {"a": 100.0}])
+    _oracle(_return_out_of_a_loop_header, [{"x": 40.0}, {"x": 0.4}, {"x": 4.0}, {"x": 1000.0}])
     _oracle(_uses_static_pick, [{"x": 2.0, "c": True}, {"x": -1.0, "c": True}, {"x": 2.0, "c": False}])
-    # The pre-loop sibling lane must keep its arm in the union: a fold that sealed it flat would leave the
-    # in-loop lane's continuation unreachable.
-    _oracle(_calls_mixed_sibling_and_crossing, [{"x": -5.0}, {"x": 1.0}, {"x": 3.0}, {"x": 50.0}])
+    _oracle(_calls_returns_before_and_inside_a_loop, [{"x": -5.0}, {"x": 1.0}, {"x": 3.0}, {"x": 50.0}])
     _oracle(_calls_int_float_sites, [{"x": 3.0}, {"x": 1.0}, {"x": 64.0}])
     _oracle(_calls_pair_helper, [{"x": 3.0}, {"x": 1.5}, {"x": 80.0}, {"x": -2.0}])
     _oracle(
@@ -590,10 +588,8 @@ def test_returns_inside_callee_residual_loops_match_cpython() -> None:
         [{"x": 10.0, "cap": 3.0}, {"x": 10.0, "cap": 100.0}, {"x": 4.0, "cap": 0.0}, {"x": 0.0, "cap": 1.0}],
     )
     _oracle(_calls_nested_loops, [{"x": 1.5, "n": 3.0}, {"x": 0.5, "n": 2.0}, {"x": 8.0, "n": 1.0}])
-    # A frame nested inside another frame's own crossing lane, and a frame built while an unrelated
-    # pending lane keeps two sinks open, so the wrap runs on a broadcast piece.
-    _oracle(_calls_nested_frames, [{"x": 20.0}, {"x": 5.0}, {"x": 0.5}, {"x": 100.0}])
-    _oracle(_calls_broadcast_host, [{"x": 1.0, "y": 8.0}, {"x": -1.0, "y": 8.0}, {"x": -1.0, "y": 0.5}])
+    _oracle(_calls_returns_out_of_nested_loops, [{"x": 20.0}, {"x": 5.0}, {"x": 0.5}, {"x": 100.0}])
+    _oracle(_calls_return_then_call, [{"x": 1.0, "y": 8.0}, {"x": -1.0, "y": 8.0}, {"x": -1.0, "y": 0.5}])
 
 
 class _ReturnInResidualLoop:
@@ -606,6 +602,48 @@ class _ReturnInResidualLoop:
                 return x
             x = x - 1.0
         return x
+
+
+class _UnreachedStoreUnderNestedLoops:
+    def __init__(self) -> None:
+        self._track = False
+        self.peak = 0.0
+        self.total = 0.0
+
+    def _settle(self, x: float) -> float:
+        while x > 1.0:
+            x = x * 0.5
+            if self._track:
+                self.peak = x
+        return x
+
+    def step(self, x: float) -> float:
+        while x > 4.0:
+            x = x - self._settle(x)
+        self.total = self.total + x
+        return x
+
+
+class _UnreachedStoreBehindAReturn:
+    def __init__(self) -> None:
+        self.enabled = False
+        self.index = 0
+
+    def _settle(self, n: int) -> None:
+        while n > 0:
+            if self.enabled:
+                self.index = n
+            n -= 1
+
+    def step(self, n: int, early: bool) -> int:
+        self.index = 1
+        while n > 0:
+            output = (10, 20)[self.index]
+            n -= 1
+            if early:
+                self._settle(n)
+                return output
+        return 0
 
 
 class _SlotCommitAtLoopReturn:
@@ -658,6 +696,15 @@ class _ContinueThenBreakSlot:
 
 def test_returns_inside_residual_loops_match_cpython() -> None:
     _oracle(_ReturnInResidualLoop().step, [{"x": 12.0}, {"x": 3.5}, {"x": 0.0}, {"x": 20.0}, {"x": -1.0}])
+    _oracle(_UnreachedStoreUnderNestedLoops().step, [{"x": 12.0}, {"x": 3.5}, {"x": 100.0}, {"x": -1.0}])
+    # The outer loop indexes with the slot, so it must stay static there.
+    rows: list[_Row] = [
+        {"n": 1, "early": True},
+        {"n": 0, "early": True},
+        {"n": 3, "early": False},
+        {"n": 3, "early": True},
+    ]
+    _oracle(_UnreachedStoreBehindAReturn().step, rows)
     _oracle(_SlotCommitAtLoopReturn().step, [{"x": 12.0}, {"x": 3.5}, {"x": 15.0}, {"x": 0.0}])
     _oracle(_PromotedCarryWithLoopReturn().step, [{"x": 12.0}, {"x": 5.5}, {"x": 0.0}, {"x": 11.0}])
     result = _synthesized(_PromotedCarryWithLoopReturn().step)

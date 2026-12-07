@@ -623,6 +623,8 @@ def nested_exit(x: float, y: float) -> float:
     if a > 1.0:
         if a > 4.0:
             a = a / y
+    else:
+        a = a - y
     return a
 
 

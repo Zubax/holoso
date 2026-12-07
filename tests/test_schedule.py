@@ -13,8 +13,11 @@ import pytest
 from holoso import (
     FloatFormat,
     FloatValue,
+    IAddsOptions,
+    IMulsOptions,
     OperatorOptions,
     Options,
+    synthesize,
 )
 from holoso._eel import lower
 from holoso._lir import (
@@ -1671,7 +1674,7 @@ def test_a_branch_ends_the_transaction_on_either_arm_through_blocks_without_pcs(
     assert isinstance(entry["else"].terminator, Branch) and entry["else"].terminator.if_false == Exit()
     assert isinstance(entry["then"].terminator, Branch) and entry["then"].terminator.if_true == Exit()
     nested_mir, nested_lir = shapes["nested"]
-    assert len(nested_mir.blocks) - len(nested_lir.blocks) == 3, "a chain of blocks without work is resolved through"
+    assert len(nested_mir.blocks) - len(nested_lir.blocks) == 2, "a chain of blocks without work is resolved through"
 
 
 class _AliasedFloatState:
@@ -1744,6 +1747,83 @@ def test_a_dependent_product_chain_leaves_the_second_multiplier_uninstantiated()
     lir = build_lir(_run(chain, _multiplier_ops(2)), "products_chain")
     assert _instance_counts(lir)["fmul"] == 1
     assert len(_firings(lir, "fmul")) == 3
+
+
+def _sums_awaited_unequally(x: int, y: int, z: int, w: int, v: int) -> tuple[int, int]:
+    a = x + y
+    b = z + w
+    return b + v, a + b
+
+
+def _sums_of_three(a: int, b: int, c: int, v: int) -> tuple[int, int, int]:
+    p = a + 1
+    q = b + 2
+    r = c + 3
+    return p + q, r + v, p + r
+
+
+def _sums_of_three_written_otherwise(a: int, b: int, c: int, v: int) -> tuple[int, int, int]:
+    q = b + 2
+    r = c + 3
+    p = a + 1
+    return p + q, r + v, p + r
+
+
+def _products_then_sums(a: int, b: int, c: int, d: int, e: int) -> tuple[int, int]:
+    q = d * e
+    p = a * b
+    r = p + c
+    s = p + q
+    return r, s
+
+
+@pytest.mark.parametrize(
+    "kernel, latency",
+    [
+        (_sums_awaited_unequally, 9),
+        (_sums_of_three, 10),
+        (_sums_of_three_written_otherwise, 10),
+        (_products_then_sums, 7),
+    ],
+)
+def test_the_result_most_firings_wait_for_goes_first(kernel: Callable[..., tuple[int, ...]], latency: int) -> None:
+    """Every firing here is as far from the end as its rivals; no statement order may cost the cycle others save."""
+    operators = OperatorOptions(iadds=IAddsOptions(stage_input=1, stage_output=1), imuls=IMulsOptions())
+    result = synthesize(kernel, Options(operator=operators, wmultiplier=18), name="contended")
+    assert result.latency == (latency, latency)
+    sim = result.numerical_model.elaborate()
+    arguments = [3, -5, 7, 11, 13][: len(result.input_ports)]
+    assert [int(value) for value in sim.run(*arguments)] == list(kernel(*arguments))
+
+
+def _sums_ahead_of_nested_branches(a: int, b: int, c: int, d: int, e: int, j: int) -> tuple[int, int, int]:
+    x0 = b * d
+    g = a < b
+    x1 = d - c
+    x2 = e + x0
+    x3 = d + j
+    f = d < x3
+    x4 = x1 + a
+    x5 = x2 - x3
+    if f:
+        if g:
+            y = a + 11
+        else:
+            y = b + 12
+    else:
+        y = c + 13
+    return y, x4, x5
+
+
+def test_an_order_that_costs_a_path_elsewhere_leaves_the_next_best_to_be_tried() -> None:
+    """The order that ends the first block soonest delays what follows; another one ends it later and delays nothing."""
+    operators = OperatorOptions(iadds=IAddsOptions(stage_input=1, stage_output=1), imuls=IMulsOptions())
+    options = Options(operator=operators, wmultiplier=18, ifconv_max_ops=0)
+    result = synthesize(_sums_ahead_of_nested_branches, options, name="next_best_order")
+    assert result.latency[0] == 15
+    sim = result.numerical_model.elaborate()
+    for arguments in ((1, 2, 3, 4, 5, 6), (2, 1, 3, 4, 5, 6), (1, 2, 3, 4, 5, -6)):
+        assert [int(value) for value in sim.run(*arguments)] == list(_sums_ahead_of_nested_branches(*arguments))
 
 
 def test_relations_ride_the_sort_of_the_same_operands() -> None:

@@ -1,6 +1,7 @@
 """Thin API for the selected hardware-aware mid-level IR."""
 
 from ._ir import (
+    FiringKey as FiringKey,
     Mir as Mir,
     MirBlock as MirBlock,
     MirBranch as MirBranch,

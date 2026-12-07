@@ -312,17 +312,18 @@ def test_repeated_residual_arms_are_one_writer() -> None:
     # Four constant arms of one phi, two per constant, so the residual installs are two moves each listed twice on the
     # merged register. The emitter keys a move by its operand, so each is one arm, and the phi may then share the
     # input's register once the input is dead; a writer attached twice on one register survived the merge's undo and
-    # hid that improvement from the descent. The comparisons come first, so every branching block is empty and no arm
-    # threads into it, where the input would still be live.
+    # hid that improvement from the descent. The comparisons come first, so no arm threads into a branching block, where
+    # the input would still be live, and each test past the first has a conjunction of its own to compute, so that
+    # without a budget for it the tests do not fold into one.
     def kernel(x: float) -> float:
         below0 = x < 0.0
         below1 = x < 1.0
         below2 = x < 2.0
         if below0:
             return 1.0
-        if below1:
+        if below1 and not below0:
             return 2.0
-        if below2:
+        if below2 and not below1:
             return 1.0
         return 2.0
 

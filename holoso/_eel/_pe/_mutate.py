@@ -36,7 +36,8 @@ from ._values import (
 )
 
 if TYPE_CHECKING:
-    from ._interpret import Ctx, Frame, Interpreter, Sink
+    from ._interpret import Ctx, Frame, Interpreter
+    from ._residual import Sink
 
 _CONTAINERS = (SequenceValue, TensorValue)
 

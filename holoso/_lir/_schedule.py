@@ -18,18 +18,16 @@ re-fetched word commits nothing and a cycle-0 issue is safe regardless of operat
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum, auto
+from functools import reduce
+from operator import or_
 
 from .._util import ValueId
-from .._mir import MirNode, MirOperation
-from .._operators import Drive, HardwareOperator, PooledPrimitive, PortConditioner, Primitive
+from .._mir import FiringKey, MirNode, MirOperation
+from .._operators import HardwareOperator, PooledPrimitive, Primitive
 from ._ir import READ_FIRST_EDGE, OperatorInstance, read_cycle
 
 _logger = logging.getLogger(__name__)
-
-# A pooled firing's fusion identity: the drive (the operator and its immediates), operand values, and their conditioners
-# -- everything the module activation consumes. Primitives, hence output ports, and inversions are excluded (members
-# differ there).
-type _FiringKey = tuple[Drive, tuple[ValueId, ...], tuple[PortConditioner, ...]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,11 +58,6 @@ def _op(nodes: dict[ValueId, MirNode], vid: ValueId) -> MirOperation:
     return node
 
 
-def _scheduled_operands(nodes: dict[ValueId, MirNode], vid: ValueId, schedulable: set[ValueId]) -> list[ValueId]:
-    """Operand values scheduled alongside `vid` (same block); all other operands are resident at block start."""
-    return [operand for operand in _op(nodes, vid).operands if operand in schedulable]
-
-
 def _fuse_block_firings(nodes: dict[ValueId, MirNode], schedulable: set[ValueId]) -> dict[ValueId, list[ValueId]]:
     """
     Group one block's pooled operations into firings: leader (smallest member id) -> members.
@@ -73,14 +66,13 @@ def _fuse_block_firings(nodes: dict[ValueId, MirNode], schedulable: set[ValueId]
     singleton firings -- they never group.
     """
     firings: dict[ValueId, list[ValueId]] = {}
-    by_key: dict[_FiringKey, list[ValueId]] = {}
+    by_key: dict[FiringKey, list[ValueId]] = {}
     for vid in sorted(schedulable):
         node = _op(nodes, vid)
         if not isinstance(node.primitive, PooledPrimitive):
             firings[vid] = [vid]
             continue
-        key: _FiringKey = (node.primitive.drive, node.operands, node.operand_conditioners)
-        by_key.setdefault(key, []).append(vid)
+        by_key.setdefault(node.firing, []).append(vid)
     for members in by_key.values():
         firings[members[0]] = members  # ascending id order: the leader is the smallest
     return firings
@@ -92,30 +84,46 @@ def _occupancy(primitive: Primitive) -> int:
     return 1
 
 
-def _critical_path(
-    nodes: dict[ValueId, MirNode], op_ids: list[ValueId], schedulable: set[ValueId]
-) -> dict[ValueId, int]:
-    """Priority height: longest latency-weighted path to a sink, counting the read-first edge per dependence."""
-    consumers: dict[ValueId, list[ValueId]] = {vid: [] for vid in op_ids}
-    for vid in op_ids:
-        for operand in _scheduled_operands(nodes, vid, schedulable):
-            consumers[operand].append(vid)
-    # Sinks first, then each operation once all its consumers have a height.
-    waiting = {vid: len(consumers[vid]) for vid in op_ids}
-    settled = [vid for vid in op_ids if not waiting[vid]]
+class IssueOrder(Enum):
+    """
+    Which ready firing takes a contended instance first, among those equally far from the end: NUMBERED the
+    lowest-numbered; AWAITED the one with the most dependents, since those may contend as well, then the
+    lowest-numbered; AWAITED_REVERSED the same, then the highest-numbered. No order is best for every block.
+    """
+
+    NUMBERED = auto()
+    AWAITED = auto()
+    AWAITED_REVERSED = auto()
+
+
+def _issue_keys(
+    nodes: dict[ValueId, MirNode], firings: dict[ValueId, list[ValueId]], order: IssueOrder
+) -> dict[ValueId, tuple[int, int, int]]:
+    leader_of = {member: leader for leader, members in firings.items() for member in members}
+    operands = {leader: {leader_of[o] for o in _op(nodes, leader).operands if o in leader_of} for leader in firings}
+    consumers: dict[ValueId, list[ValueId]] = {leader: [] for leader in firings}
+    for leader, producers in operands.items():
+        for producer in producers:
+            consumers[producer].append(leader)
+    bit = {leader: 1 << index for index, leader in enumerate(firings)}
+    waiting = {leader: len(consumers[leader]) for leader in firings}
+    ready = [leader for leader in firings if not waiting[leader]]
     height: dict[ValueId, int] = {}
-    while settled:
-        vid = settled.pop()
-        height[vid] = _op(nodes, vid).primitive.latency + max(
-            (READ_FIRST_EDGE + height[c] for c in consumers[vid]),
-            default=0,
+    dependents: dict[ValueId, int] = {}
+    while ready:
+        leader = ready.pop()
+        height[leader] = _op(nodes, leader).primitive.latency + max(
+            (READ_FIRST_EDGE + height[consumer] for consumer in consumers[leader]), default=0
         )
-        for operand in _scheduled_operands(nodes, vid, schedulable):
-            waiting[operand] -= 1
-            if not waiting[operand]:
-                settled.append(operand)
-    assert len(height) == len(op_ids), "a block's dependences are acyclic"
-    return height
+        dependents[leader] = reduce(or_, (bit[consumer] | dependents[consumer] for consumer in consumers[leader]), 0)
+        for producer in operands[leader]:
+            waiting[producer] -= 1
+            if not waiting[producer]:
+                ready.append(producer)
+    assert len(height) == len(firings), "a block's dependences are acyclic"
+    awaited = 0 if order is IssueOrder.NUMBERED else 1
+    sign = -1 if order is IssueOrder.AWAITED_REVERSED else 1
+    return {leader: (-height[leader], -awaited * dependents[leader].bit_count(), sign * leader) for leader in firings}
 
 
 def schedule_ops(
@@ -123,6 +131,7 @@ def schedule_ops(
     schedulable: set[ValueId],
     fetch_lag: int,
     livein_landing: Mapping[ValueId, int],
+    order: IssueOrder,
 ) -> Schedule:
     """
     Place every firing of `schedulable` (one block's operations, across both register banks) on the earliest cycle
@@ -148,7 +157,7 @@ def schedule_ops(
     schedulable_set = set(op_ids)
 
     firings = _fuse_block_firings(nodes, schedulable_set)
-    height = _critical_path(nodes, op_ids, schedulable_set)
+    keys = _issue_keys(nodes, firings, order)
     issue_cycle: dict[ValueId, int] = {}
     inst_of: dict[ValueId, OperatorInstance] = {}
     busy_until: dict[tuple[HardwareOperator, int], int] = {}  # instance slot -> first cycle it is free again
@@ -181,11 +190,7 @@ def schedule_ops(
         _occupancy(_op(nodes, leader).primitive) + READ_FIRST_EDGE for leader in firings
     )
     for cycle in range(bound + 1):
-        ready = sorted(
-            (leader for leader in unscheduled if is_ready(leader, cycle)),
-            key=lambda leader: (-max(height[member] for member in firings[leader]), leader),
-        )
-        for leader in ready:
+        for leader in sorted((leader for leader in unscheduled if is_ready(leader, cycle)), key=keys.__getitem__):
             primitive = _op(nodes, leader).primitive
             if isinstance(primitive, PooledPrimitive):
                 # A pooled firing binds the first instance of its operator whose busy window has elapsed; none free ->
