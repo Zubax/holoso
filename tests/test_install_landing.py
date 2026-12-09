@@ -1,12 +1,12 @@
 """
-A vector-independent structural guard: every phi-arm install must LAND within its own block, at or before the block's
-terminator step. An install whose landing PC exceeds the terminator is enqueued for a PC the block never reaches -- a
-redirect re-keys it onto the taken successor arm, but an exit silently drops it, a dead install.
-
-This class of defect is invisible to every value comparison (cosim, the example-reference suite, the schedule-
-independent MIR interpreter): a dead install that does not alter an output value passes them all, because it is
-output-redundant on the vectors. Only a structural invariant catches it. The check is over the settled LIR, independent
-of any input vector, so it holds for the data-dependent branch/loop kernels too.
+Where a phi-arm install fires relative to its source, pinned on the settled LIR by one directed kernel per placement
+rule: a source settled at block entry (an input, a state read, a result an earlier block has landed) installs at the
+work makespan without a push; a computed source that is not its block's last work fits at the work makespan as well,
+while one that is pushes the install a step past it; and a source still in flight from the overlapping entry is read
+only once it lands. A misplaced install that leaves the outputs alone on the vectors passes every value comparison, so
+the placements are pinned structurally, and most pins check their kernel's values beside them. A cosimulation covers
+the boundary where an install fires exactly at its source's landing, the one place the model and the RTL could disagree
+within a cycle.
 """
 
 import dataclasses
@@ -24,15 +24,12 @@ from holoso._mir import lower as lower_to_mir
 from ._cosim import run_cosim
 from ._examples import SPECS, ExampleSpec
 from ._modelref import (
-    assert_model_equals_interpreter,
     staged_fadd_options,
     build_lir,
-    build_model_and_interpreter,
     mir_options,
     default_mir,
     default_options,
     DEFAULT_UNROLL_MAX_TRIPS,
-    Vector,
     block_makespan,
 )
 from .hdl.hdl_common import SIMULATORS
@@ -215,7 +212,7 @@ def test_cross_block_source_install_read_gates_on_the_spilled_landing() -> None:
     at or after that landing, and it is NOT pushed past the work makespan (the virtual commit is negative, so the
     install issues at the makespan and its fire strictly follows the landing here; the fire == landing equality
     boundary has its own shape elsewhere).
-    Value correctness rides the schedule-independent model-vs-interpreter differential below; the interference
+    Value correctness rides the public model against exact Python below; the interference
     residence shares the same single `_install_source_commit`, so the placement pinned here is also the residence's
     frame.
     """
@@ -243,14 +240,11 @@ def test_cross_block_source_install_read_gates_on_the_spilled_landing() -> None:
         assert c.issue_cycle == 0, "an in-flight source must not push the install past the (empty) work makespan"
         assert c.landing(lir.fetch_lag) == blk.term_offset, "the install lands read-first at the drained boundary"
 
-    model, interpreter = build_model_and_interpreter(kernel, ops, "live_through_arm", fmt)
-    vectors: list[Vector] = [
-        [c, fmt.encode(a), fmt.encode(b)]
-        for c in (True, False)
-        for a in (2.0, 5.0, 0.5, 9.0, 1.5)
-        for b in (3.0, 1.5, 4.0, 0.25)
-    ]
-    assert_model_equals_interpreter(model, interpreter, vectors, "live_through_arm")
+    model = holoso.synthesize(kernel, default_options(fmt), name="live_through_arm").numerical_model.elaborate()
+    for taken in (True, False):
+        for a in (2.0, 5.0, 0.5, 9.0, 1.5):
+            for b in (0.5, 2.0, 4.0, 0.25):  # a power of two keeps every quotient, and so every value, exact
+                assert float(model.run(taken, a, b)[0]) == kernel(taken, a, b), (taken, a, b)
 
 
 class _LastWorkArmSource:
@@ -280,7 +274,7 @@ def test_computed_copy_at_last_work_takes_the_terminator_cycle() -> None:
     makespan + 1. This pins install_issue_cycle's in-block +1 branch -- load-bearing but reached by no bundled example,
     so a later change cannot silently drop it (miscompiling this shape) without failing here. The pushed install's
     landing is one step past the work landing, so the block drains one terminator cycle later. Value correctness is
-    held by the schedule-independent model-vs-interpreter differential.
+    held by the public model against exact Python.
     """
     fmt = FloatFormat(8, 36)
     ops = default_mir(fmt)
@@ -301,15 +295,11 @@ def test_computed_copy_at_last_work_takes_the_terminator_cycle() -> None:
         assert block_makespan(blk) == _work_makespan(blk) + 1, "a last-work copy source must push the makespan by one"
         assert blk.term_offset == landing_cycle(block_makespan(blk), lir.fetch_lag), "the push drains one step later"
 
-    fmt = FloatFormat(8, 36)
-    model, interpreter = build_model_and_interpreter(kernel, ops, "last_work_arm", fmt)
-    vectors: list[Vector] = [
-        [c, fmt.encode(a), fmt.encode(b)]
-        for c in (True, False)
-        for a in (2.0, 5.0, 0.5, 9.0, 1.5)
-        for b in (3.0, 1.5, 4.0, 0.25)
-    ]
-    assert_model_equals_interpreter(model, interpreter, vectors, "last_work_arm")
+    model = holoso.synthesize(kernel, default_options(fmt), name="last_work_arm").numerical_model.elaborate()
+    for c in (True, False):
+        for a in (2.0, 0.5, 8.0, 0.25, 1.0):
+            for b in (4.0, 0.25, 2.0, 0.5):  # powers of two keep every quotient, and so every value, exact
+                assert float(model.run(c, a, b)[0]) == kernel(c, a, b), (c, a, b)
 
 
 class _DrainedForeignArm:
@@ -357,11 +347,11 @@ def test_drained_foreign_source_install_is_settled() -> None:
         assert copy.issue_cycle == 0, "a settled source must not push the install past the empty work makespan"
         assert blk.term_offset == landing_cycle(0, lir.fetch_lag), "the block drains at the unpushed landing"
 
-    model, interpreter = build_model_and_interpreter(kernel, ops, "drained_foreign_arm", fmt)
-    vectors: list[Vector] = [
-        [c, fmt.encode(a), fmt.encode(b)] for c in (True, False) for a in (2.0, -1.5, 0.5) for b in (3.0, 1.5, 0.25)
-    ]
-    assert_model_equals_interpreter(model, interpreter, vectors, "drained_foreign_arm")
+    model = holoso.synthesize(kernel, default_options(fmt), name="drained_foreign_arm").numerical_model.elaborate()
+    for c in (True, False):
+        for a in (2.0, -1.5, 0.5):
+            for b in (4.0, 0.5, 0.25):  # a power of two keeps every quotient, and so every value, exact
+                assert [float(value) for value in model.run(c, a, b)] == list(kernel(c, a, b)), (c, a, b)
 
 
 class _InflightEquality:

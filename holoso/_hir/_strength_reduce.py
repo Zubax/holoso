@@ -4,6 +4,7 @@ DESIGN.md: the identities hold unconditionally for every value, and no rewrite m
 or decline because the datapath would answer differently.
 """
 
+import logging
 import math
 
 from ._const import BoolConst, Const, FloatConst, IntConst
@@ -21,7 +22,7 @@ from ._scaling import (
     scaling_of,
 )
 from .._util import Relation, ValueId
-from ._ir import Hir, HirBuilder, Node, Operation
+from ._ir import Hir, HirBuilder, Node, Operation, StateRead
 from ._operators import (
     BoolAnd,
     BoolNot,
@@ -63,6 +64,8 @@ from ._operators import (
     Operator,
 )
 
+_logger = logging.getLogger(__name__)
+
 _MUX = (FloatSelect, BoolSelect, IntSelect)  # the three scalar families share both universal mux identities
 
 
@@ -83,6 +86,15 @@ def run(hir: Hir) -> Hir:
     selection, and none of it minting a LEFT shift, whose count the machine-word substitution below MIR settles.
     """
     uses = hir.use_counts()
+    # A slot that ends every transaction on its own live-in is never written, so it holds its reset value forever. The
+    # front end cannot always see this: a branch the optimizer proves dead may be the only writer.
+    unwritten = {
+        slot.name: slot.reset_value
+        for slot in hir.state_slots
+        if isinstance(live_out := hir.nodes[slot.live_out], StateRead) and live_out.slot == slot.name
+    }
+    for name in unwritten:
+        _logger.info("Strength reduction: slot %r is never written, so it reads as its reset value", name)
     known: dict[ValueId, Const] = {}  # constants this pass established, keyed by the id it built them under
     neg_of: dict[ValueId, ValueId] = {}  # both numeric families share it: an id names one node of one family
     complement_of: dict[ValueId, ValueId] = {}  # the integer and the boolean complement alike
@@ -469,6 +481,8 @@ def run(hir: Hir) -> Hir:
                     return copy_node(builder, node, remap)
                 return emit_const(builder, folded)
         match node:
+            case StateRead(slot=slot) if slot in unwritten:
+                return emit_const(builder, unwritten[slot])
             case Const():
                 return emit_const(builder, node)
             case Operation(operator=mux, operands=(cond, a, b)) if (

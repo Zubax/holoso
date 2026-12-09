@@ -4,12 +4,13 @@ a caller recovers by counting ticks, and bounded-memory execution of an arbitrar
 
 The bit-exactness of the outputs themselves is covered by the broad model-equivalence suites (which call the model
 transaction-level via `run`) and, against the RTL, by the cycle-accurate cosim lockstep. Here we exercise the
-cycle-level behaviour: that `tick` reaches `out_valid` on the cycle the RTL would, that the count is data-dependent
+cycle-level behavior: that `tick` reaches `out_valid` on the cycle the RTL would, that the count is data-dependent
 on a branchy/looping kernel, and that a hard loop does not blow up state.
 """
 
 import random
 import sys
+import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
 
@@ -137,9 +138,10 @@ def test_the_shortest_back_to_back_period_is_the_static_initiation_interval(labe
     assert min(periods) == result.initiation_interval[0] and len(set(periods)) > 1
 
 
-def test_loop_latency_grows_with_the_trip_count() -> None:
-    # Newton's reciprocal iterates until convergence, so a harder input runs more loop trips and a strictly longer
-    # transaction -- the data-dependent latency a single static figure cannot express.
+def test_the_loop_latency_of_each_trip_count_is_frozen() -> None:
+    # Newton's reciprocal iterates until its update falls below the tolerance, so each input takes its own number of
+    # loop trips and its own transaction latency -- the data-dependent latency a single static figure cannot express.
+    # The realized latency is frozen per input; it is not monotone in the input because the trip count is not.
     result = _synthesize(lambda: NewtonReciprocal().__call__, "recip")
     model = result.numerical_model.elaborate()
     latencies = [_drive(model, [x])[1] for x in (0.5, 0.9, 1.3, 1.7, 2.5, 3.5, 6.0, 12.0)]
@@ -172,23 +174,39 @@ def test_inputs_latch_at_the_accept_edge() -> None:
     assert isinstance(second, IntValue) and int(second) == (3 + 7) * 3
 
 
+def _count_down_transaction(model: NumericalSimulator, trips: int) -> None:
+    model.set_inputs(float(trips))
+    model.tick(in_valid=True, out_ready=False)
+    cycles = 1
+    while not model.out_valid:
+        model.tick(in_valid=False, out_ready=False)
+        cycles += 1
+    assert cycles == 6 + 10 * trips
+    assert model.output_values == [_FMT.encode(0.0)]
+    model.tick(in_valid=False, out_ready=True)
+
+
 def test_deep_loop_runs_in_bounded_memory() -> None:
     # The per-clock model holds only the register files and a small in-flight buffer, so a loop with a very high trip
     # count executes without unbounded growth. `count_down` runs `n` iterations; at n=20000 that is hundreds of
     # thousands of ticks completing in bounded memory and time -- a global-timeline design would be O(trips^2).
-    # The in-flight landing buffer holds at most the one write in flight on every tick, however many trips run.
+    # The short transactions first build whatever the model allocates once; past them, a model retaining even one
+    # machine word per tick would hold over a megabyte by the end of the deep one, against a few kilobytes in flight.
     model = _synthesize(lambda: _count_down, "count_down").numerical_model.elaborate()
-    for trips in (0, 10, 20000):
-        model.set_inputs(float(trips))
-        model.tick(in_valid=True, out_ready=False)
-        cycles = 1
-        while not model.out_valid:
-            assert sum(len(writes) for writes in model._pending.values()) <= 1  # noqa: SLF001
-            model.tick(in_valid=False, out_ready=False)
-            cycles += 1
-        assert cycles == 6 + 10 * trips
-        assert model.output_values == [_FMT.encode(0.0)]
-        model.tick(in_valid=False, out_ready=True)
+    for trips in (0, 10):
+        _count_down_transaction(model, trips)
+    tracing = tracemalloc.is_tracing()
+    if not tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        _count_down_transaction(model, 20000)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not tracing:
+            tracemalloc.stop()
+    assert peak - before < 64 * 1024, f"{peak - before} bytes allocated at the peak of the deep transaction"
 
 
 def _count_down(n: float) -> float:
@@ -241,24 +259,18 @@ _WORST_CASE_LATENCY: dict[str, tuple[Callable[[], Callable[..., object]], list[l
 
 
 @pytest.mark.parametrize("name", list(_WORST_CASE_LATENCY))
-def test_realized_worst_case_latency_does_not_regress(name: str) -> None:
+def test_realized_latency_stays_between_the_static_lower_bound_and_the_frozen_worst_case(name: str) -> None:
     # The realized per-transaction latency over a fixed adversarial input set must not exceed its frozen worst case.
     # This is the teeth behind the latency-reduction work: a per-block drain regression re-inflates the count,
-    # amplified across loop trips.
+    # amplified across loop trips. Nor may any transaction finish sooner than the static lower bound promises.
     factory, vectors, worst = _WORST_CASE_LATENCY[name]
-    model = _synthesize(factory, name).numerical_model.elaborate()
+    result = _synthesize(factory, name)
+    model = result.numerical_model.elaborate()
     realized = [_drive(model, inputs)[1] for inputs in vectors]
     assert (
         max(realized) <= worst
     ), f"{name}: realized worst-case latency regressed {worst} -> {max(realized)} ({realized})"
-
-
-@pytest.mark.parametrize("name", list(_WORST_CASE_LATENCY))
-def test_every_realized_latency_is_at_least_the_static_lower_bound(name: str) -> None:
-    factory, vectors, _worst = _WORST_CASE_LATENCY[name]
-    result = _synthesize(factory, name)
-    model = result.numerical_model.elaborate()
-    assert all(_drive(model, inputs)[1] >= result.latency[0] for inputs in vectors)
+    assert min(realized) >= result.latency[0], f"{name}: {realized} undercuts the static lower bound"
 
 
 @pytest.mark.parametrize("label", list(EXIT_ARM_KERNELS))

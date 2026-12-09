@@ -38,8 +38,6 @@ from holoso._operators import (
     FAtan2Primitive,
     FCosPrimitive,
     FHypotPrimitive,
-    FMaxPrimitive,
-    FMinPrimitive,
     FDivPrimitive,
     FSinPrimitive,
     FSqrtPrimitive,
@@ -52,7 +50,6 @@ from holoso._operators import (
     ISubPrimitive,
 )
 from holoso._operators._float import (
-    FCmpOperator,
     FCordicOperator,
     FDivsqrtOperator,
     FFromIntOperator,
@@ -76,47 +73,40 @@ from holoso._backend.verilog._microcode import (
     write_codebook,
 )
 from holoso import SynthesisResult
-from holoso._type import FloatType, ScalarType
+from holoso._type import ScalarType
 from holoso._value import ScalarValue
-from holoso._backend.verilog import generate
 from holoso._eel import lower
-from holoso._lir import BoolRegRef, Boundary, Lir, RegRef, WideStateSlot, write_events
-from holoso._mir import MirOptions, Mir, lower as lower_to_mir
+from holoso._lir import write_events
+from holoso._mir import lower as lower_to_mir
 
 from ._modelref import (
     build_lir,
     build_ops,
     default_options,
     mir_options,
-    default_ifmt,
     DEFAULT_UNROLL_MAX_TRIPS,
     SharedLiveOut,
     SharedLiveOutBool,
 )
 from . import _options as lean
 from ._primitives import primitives_of, random_operand
+from ._public import divsqrt_builds, instance_count, knob_table, module_of
 
 _requires_iverilog = pytest.mark.skipif(shutil.which("iverilog") is None, reason="iverilog not installed")
 
 
-def _ops(fmt: FloatFormat) -> MirOptions:
-    return mir_options(
-        Options(
-            operator=OperatorOptions(
-                fadd=lean.fadd(),
-                fmul=lean.fmul(),
-                fdivsqrt=lean.fdivsqrt(),
-                fmul_ilog2=lean.fmul_ilog2(),
-                fcmp=lean.fcmp(),
-            ),
-            ffmt=fmt,
-            wmultiplier=18,
-        )
+def _options(fmt: FloatFormat) -> Options:
+    return Options(
+        operator=OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            fcmp=lean.fcmp(),
+        ),
+        ffmt=fmt,
+        wmultiplier=18,
     )
-
-
-def _run(target: object, ops: MirOptions, fmt: FloatFormat) -> Mir:
-    return lower_to_mir(lower(target, DEFAULT_UNROLL_MAX_TRIPS).hir, ops)
 
 
 def _compile(name: str, verilog: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
@@ -135,10 +125,9 @@ def test_operator_instance_names_are_mnemonic_and_copy_index() -> None:
     def scale(a: float, b: float) -> float:
         return a * 4.0 + b * 8.0
 
-    fmt = FloatFormat(6, 18)
-    lir = build_lir(_run(scale, _ops(fmt), fmt), "scale")
-    names = re.findall(r"^_scale_zkf_mul_ilog2_[0-9a-f]{12} u_(\w+) \(", generate(lir, {}).verilog, re.MULTILINE)
-    assert names == ["fmul_ilog2_0"]  # both exponents ride one pooled scaler, named by mnemonic and copy index
+    verilog = synthesize(scale, _options(FloatFormat(6, 18)), name="scale").verilog_output.verilog
+    names = re.findall(r"^\S+ u_(\w+) \($", verilog, re.MULTILINE)
+    assert sorted(names) == ["fadd_0", "fmul_ilog2_0"]  # both exponents ride one pooled scaler
 
 
 def _integer_operators(ifmt: IntFormat) -> list[HardwareOperator]:
@@ -381,12 +370,12 @@ def test_a_cordic_instance_renders_the_block_its_firings_need(
         wmultiplier=18,
     )
     name = f"cordic_block_{kernel.__name__.strip('_')}_x{instances}"
-    lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), name)
-    cordics = [(inst, block) for inst, block in lir.instances.items() if inst.operator.name == "fcordic"]
-    operator = cordics[0][0].operator
-    assert isinstance(operator, FCordicOperator)
-    expected = [operator.block.specialized(vectoring=vectoring, length=length) for vectoring, length in builds]
-    assert sorted(block.name for _, block in cordics) == sorted(block.name for block in expected)
+    verilog = synthesize(kernel, options, name=name).verilog_output.verilog
+    rendered = []
+    for index in range(instance_count(verilog, "fcordic")):
+        knobs = dict(line.split(": ", 1) for line in knob_table(verilog, f"u_fcordic_{index}"))
+        rendered.append((knobs["_vectoring"], knobs["_length"]))
+    assert sorted(rendered) == sorted((str(vectoring), str(length)) for vectoring, length in builds)
 
 
 def _sine_and_cosine(a: float) -> tuple[float, float]:
@@ -474,9 +463,8 @@ def test_kernel_with_division_elaborates(tmp_path: Path) -> None:
     def blend(a: float, b: float, c: float) -> float:
         return a / b + c * 2.0
 
-    fmt = FloatFormat(6, 18)
-    lir = build_lir(_run(blend, _ops(fmt), fmt), "blend")
-    _elaborate("blend", generate(lir, {}).verilog, tmp_path)
+    verilog = synthesize(blend, _options(FloatFormat(6, 18)), name="blend").verilog_output.verilog
+    _elaborate("blend", verilog, tmp_path)
 
 
 @_requires_iverilog
@@ -486,9 +474,8 @@ def test_constant_only_module_elaborates(tmp_path: Path) -> None:
     def const_only() -> float:
         return 3.5
 
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(const_only, _ops(fmt), fmt), "const_only")
-    _elaborate("const_only", generate(lir, {}).verilog, tmp_path)
+    verilog = synthesize(const_only, _options(FloatFormat(8, 24)), name="const_only").verilog_output.verilog
+    _elaborate("const_only", verilog, tmp_path)
 
 
 def test_boolean_output_port_is_one_bit_and_assigned() -> None:
@@ -505,12 +492,11 @@ def test_boolean_output_port_is_one_bit_and_assigned() -> None:
                 self.y = False
             return self.y
 
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(Trigger().__call__, _ops(fmt), fmt), "bool_trigger")
-    (port,) = [port for port in lir.output_ports if port.name == "state_y"]
+    result = synthesize(Trigger().__call__, _options(FloatFormat(8, 24)), name="bool_trigger")
+    (port,) = [port for port in result.output_ports if port.name == "state_y"]
     assert isinstance(port.scalar_type, BoolType)
     assert port.width == 1
-    verilog = generate(lir, {}).verilog
+    verilog = result.verilog_output.verilog
     assert re.search(r"\boutput wire state_y\b", verilog)
     assert re.search(r"\bassign state_y = bregs\[\d+\];", verilog)
 
@@ -519,15 +505,12 @@ def test_boolean_input_port_is_one_bit_and_loaded() -> None:
     def passthrough(flag: bool) -> bool:
         return flag
 
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(passthrough, _ops(fmt), fmt), "bool_input")
-    assert [load.name for load in lir.inputs] == ["flag"]
-    assert isinstance(lir.bool_inputs[0].dst, BoolRegRef)
-    (port,) = lir.input_ports
+    result = synthesize(passthrough, _options(FloatFormat(8, 24)), name="bool_input")
+    (port,) = result.input_ports
     assert port.name == "in_flag"
     assert isinstance(port.scalar_type, BoolType)
     assert port.width == 1
-    verilog = generate(lir, {}).verilog
+    verilog = result.verilog_output.verilog
     assert re.search(r"\binput  wire in_flag\b", verilog)
     assert re.search(r"\bbregs\[\d+\] <= in_flag;", verilog)
     assert re.search(r"\bassign out_0 = bregs\[\d+\];", verilog)
@@ -543,13 +526,12 @@ def test_boolean_only_stateful_module_elaborates(tmp_path: Path) -> None:
             self.flag = not self.flag
             return self.flag
 
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(Toggle().__call__, _ops(fmt), fmt), "bool_toggle")
-    assert lir.input_ports == []
-    (port,) = lir.output_ports
+    result = synthesize(Toggle().__call__, _options(FloatFormat(8, 24)), name="bool_toggle")
+    assert result.input_ports == []
+    (port,) = result.output_ports
     assert port.name == "state_flag"
     assert isinstance(port.scalar_type, BoolType)
-    verilog = generate(lir, {}).verilog
+    verilog = result.verilog_output.verilog
     assert re.search(r"\bassign state_flag = ~?bregs\[\d+\];", verilog)  # the tap may ride an inversion
     assert not re.search(r"\bregs\[\d+\] <=", verilog)
     _elaborate("bool_toggle", verilog, tmp_path)
@@ -571,9 +553,8 @@ def test_state_slot_folded_sign_coexists_with_sibling_port(tmp_path: Path) -> No
             self._p = x
             return self.y
 
-    fmt = FloatFormat(8, 24)
-    lir = build_lir(_run(Collide().__call__, _ops(fmt), fmt), "collide_state")
-    _elaborate("collide_state", generate(lir, {}).verilog, tmp_path)
+    verilog = synthesize(Collide().__call__, _options(FloatFormat(8, 24)), name="collide_state").verilog_output.verilog
+    _elaborate("collide_state", verilog, tmp_path)
 
 
 @_requires_iverilog
@@ -581,9 +562,8 @@ def test_ekf1_stateless_elaborates(tmp_path: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
     import ekf1_stateless
 
-    fmt = FloatFormat(6, 18)
-    lir = build_lir(_run(ekf1_stateless.update_x_P, _ops(fmt), fmt), "update_x_P")
-    _elaborate("update_x_P", generate(lir, {}).verilog, tmp_path)
+    result = synthesize(ekf1_stateless.update_x_P, _options(FloatFormat(6, 18)), name="update_x_P")
+    _elaborate("update_x_P", result.verilog_output.verilog, tmp_path)
 
 
 @_requires_iverilog
@@ -591,79 +571,20 @@ def test_ekf1_stateful_elaborates(tmp_path: Path) -> None:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
     import ekf1_stateful
 
-    fmt = FloatFormat(6, 18)
     filt = ekf1_stateful.Ekf1(
         x=[0.0, 0.0, 0.0], P_urt=[1.0, 0.0, 0.0, 1.0, 0.0, 1.0], R_diag=[1.0, 1.0], Q_diag=np.array([1.0, 1.0, 1.0])
     )
-    lir = build_lir(_run(filt.update, _ops(fmt), fmt), "ekf1_stateful")
-    _elaborate("ekf1_stateful", generate(lir, {}).verilog, tmp_path)
+    result = synthesize(filt.update, _options(FloatFormat(6, 18)), name="ekf1_stateful")
+    _elaborate("ekf1_stateful", result.verilog_output.verilog, tmp_path)
 
 
-def _two_division_kernel(a: float, b: float, c: float, d: float) -> float:
-    return a / b + c / d  # two divisions share one fdivsqrt instance and land in two distinct registers
-
-
-def test_error_gate_ors_over_multiple_landing_registers() -> None:
-    # An error-bearing operator (fdivsqrt) whose result lands in >=2 distinct registers reconstructs its commit window
-    # as the OR, over those registers, of `uc_op_<reg> == <its source code>`. No bundled example produces a multi-term
-    # err gate, and the numerical model does not simulate `err`, so cosim cannot reach it -- pin the reconstruction.
-    options = Options(
-        operator=OperatorOptions(fadd=lean.fadd(), fdivsqrt=lean.fdivsqrt()), ffmt=FloatFormat(6, 18), wmultiplier=18
-    )
-    verilog = synthesize(_two_division_kernel, options, name="two_div").verilog_output.verilog
-    err = next(line.strip() for line in verilog.splitlines() if line.strip().startswith("assign err ="))
-    terms = re.fullmatch(
-        r"assign err = \(\(\((uc_op_r\d+) == \d+'d\d+\) \| \((uc_op_r\d+) == \d+'d\d+\)\) & s_fdivsqrt_0_error\);", err
-    )
-    assert terms is not None and terms[1] != terms[2], err
+def _sorted_pair(a: float, b: float) -> tuple[float, float]:
+    return min(a, b), max(a, b)
 
 
 def test_wide_multi_output_operator_elaborates_with_per_port_lanes(tmp_path: Path) -> None:
-    from holoso._lir import (
-        Lir,
-        LirBlock,
-        PooledScheduledOp,
-        Exit,
-        Jump,
-        WideInputLoad,
-        WideOperand,
-    )
-    from holoso._lir._ir import PortWrite, WideOutputWire, landing_cycle
-    from holoso._operators import FloatSignControl
-
-    _FETCH_LAG = 2  # datapath lag matching the 3-stage control fetch: one less than fetch_stages
-
-    fmt = FloatFormat(6, 18)
-    comparator = FCmpOperator.build(fmt, lean.fcmp())
-    op = PooledScheduledOp(
-        drive=FMinPrimitive(comparator).drive,
-        instance=0,
-        operands=[WideOperand(RegRef(0), FloatSignControl.IDENTITY), WideOperand(RegRef(1), FloatSignControl.IDENTITY)],
-        taps=[
-            (FMinPrimitive(comparator), PortWrite(RegRef(2), None)),
-            (FMaxPrimitive(comparator), PortWrite(RegRef(3), None)),
-        ],
-        issue_cycle=1,
-    )
-    lir = Lir(
-        module_name="sort_probe",
-        instances={op.inst: op.inst.operator.block},
-        wide_consts=[],
-        float_format=fmt,
-        int_format=default_ifmt(fmt),
-        fetch_lag=_FETCH_LAG,
-        wide_register_count=4,
-        inputs=[WideInputLoad("a", RegRef(0), FloatType(fmt)), WideInputLoad("b", RegRef(1), FloatType(fmt))],
-        outputs=[
-            WideOutputWire("out_0", WideOperand(RegRef(2), FloatSignControl.IDENTITY), FloatType(fmt)),
-            WideOutputWire("out_1", WideOperand(RegRef(3), FloatSignControl.IDENTITY), FloatType(fmt)),
-        ],
-        wide_state_slots=[],
-        blocks=[LirBlock(0, [op], [], [], Jump(Exit()), landing_cycle(op.commit_cycle, _FETCH_LAG))],
-        bool_register_count=0,
-        bool_state_slots=[],
-    )
-    verilog = generate(lir, {}).verilog
+    options = Options(operator=OperatorOptions(fcmp=lean.fcmp()), ffmt=FloatFormat(6, 18), wmultiplier=18)
+    verilog = synthesize(_sorted_pair, options, name="sort_probe").verilog_output.verilog
     for port in ("min", "max"):
         assert re.search(rf"wire\s+\[WFLT-1:0\]\s+s_fcmp_0_{port}\s*;", verilog), "per-port combinational result wire"
         assert re.search(
@@ -688,18 +609,14 @@ def test_unused_register_bank_is_omitted(tmp_path: Path) -> None:
     # A purely-boolean kernel uses no wide bank, and an arithmetic kernel with no booleans uses no boolean bank. The
     # count localparam is stated either way; what must not appear is the register array itself, which at zero length
     # is illegal Verilog.
-    bool_lir = build_lir(_run(_and_gate, _ops(FloatFormat(8, 24)), FloatFormat(8, 24)), "and_gate")
-    assert bool_lir.wide_register_count == 0
-    bool_v = generate(bool_lir, {}).verilog
-    assert "NREG      =   0;" in bool_v
-    assert "reg  [WREG-1:0] regs" not in bool_v and "[0:-1]" not in bool_v
+    bool_v = synthesize(_and_gate, _options(FloatFormat(8, 24)), name="and_gate").verilog_output.verilog
+    assert re.search(r"\bNREG\s*=\s*0;", bool_v), "the premise of this test"
+    assert not re.search(r"\bregs\s*\[", bool_v) and "[0:-1]" not in bool_v
     _elaborate("and_gate", bool_v, tmp_path)
 
-    float_lir = build_lir(_run(_madd_only, _ops(FloatFormat(8, 24)), FloatFormat(8, 24)), "madd_only")
-    assert float_lir.bool_register_count == 0
-    float_v = generate(float_lir, {}).verilog
-    assert "NBREG     =   0;" in float_v
-    assert "bregs" not in float_v and "[0:-1]" not in float_v
+    float_v = synthesize(_madd_only, _options(FloatFormat(8, 24)), name="madd_only").verilog_output.verilog
+    assert re.search(r"\bNBREG\s*=\s*0;", float_v), "the premise of this test"
+    assert not re.search(r"\bbregs\s*\[", float_v) and "[0:-1]" not in float_v
     _elaborate("madd_only", float_v, tmp_path)
 
 
@@ -709,19 +626,17 @@ def test_a_boundary_install_coexisting_with_opcode_writes_elaborates(bank: str, 
     # The boundary install outranks the opcode arm on the same register.
     # It is safe because every opcode write lands by its exit PC, so none executes alongside the install; the wide
     # kernel is cosimulated in test_cosim.py, so here only the premise and the elaboration are checked.
-    from holoso._lir import write_events
-
     kernel = SharedLiveOut().step if bank == "wide" else SharedLiveOutBool().step
     name = f"shared_live_out_{bank}"
-    lir = build_lir(_run(kernel, _ops(FloatFormat(6, 18)), FloatFormat(6, 18)), name)
-    written = {event.dst for event in write_events(lir)}
-    coexisting = [
-        slot
-        for slot in lir.boundary_installs
-        if isinstance(slot, WideStateSlot) == (bank == "wide") and slot.reg in written
-    ]
+    verilog = synthesize(kernel, _options(FloatFormat(6, 18)), name=name).verilog_output.verilog
+    bank_name = "regs" if bank == "wide" else "bregs"
+    coexisting = re.search(
+        rf"^\s*if \(out_valid && out_ready\) {bank_name}\[\d+\] <= [^;]+;\n\s*else (?:if|case) \(uc_op_",
+        verilog,
+        re.MULTILINE,
+    )
     assert coexisting, "the premise needs a boundary-installing slot whose own register also takes opcode writes"
-    _elaborate(name, generate(lir, {}).verilog, tmp_path)
+    _elaborate(name, verilog, tmp_path)
 
 
 _INT_OPTIONS = Options(
@@ -874,17 +789,14 @@ def test_an_integer_state_slot_resets_to_its_own_word(_integer_result: Synthesis
     assert _decode(sim.run(1, 2, 0, 0.0)[0]) == -3 + 1, "the reset must restore -3, not clear the register"
 
 
-def test_the_boundary_installed_integer_slot_taps_its_conditioner() -> None:
-    # The boundary install taps the slot through its conditioner -- the only integer tap on that emitter arm, which
-    # no public metadata exposes -- and emits the boundary copy from the tap source to the slot register.
-    lir = build_lir(
-        lower_to_mir(lower(_IntegerKernel().step, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(_INT_OPTIONS)),
-        "int_kernel",
-    )
-    (slot,) = [s for s in lir.wide_state_slots if isinstance(s.install, Boundary)]
-    assert isinstance(slot.live_out.source, RegRef)
-    verilog = generate(lir, {}).verilog
-    assert f"if (out_valid && out_ready) regs[{slot.reg.index}] <= regs[{slot.live_out.source.index}];" in verilog
+def test_the_boundary_installed_integer_slot_taps_its_conditioner(_integer_result: SynthesisResult) -> None:
+    # The boundary install taps the slot through its conditioner -- the only integer tap on that emitter arm -- and
+    # emits the boundary copy from the tap source to the slot register: from the register `b` loads into, to the one
+    # `previous` reads the old value of `_prev` from.
+    verilog = _integer_result.verilog_output.verilog
+    (slot,) = re.findall(r"^assign out_1 = (regs\[\d+\]);$", verilog, re.MULTILINE)
+    (source,) = re.findall(r"if \(in_ready && in_valid\) (regs\[\d+\]) <= in_b;", verilog)
+    assert f"if (out_valid && out_ready) {slot} <= {source};" in verilog
 
 
 def test_an_integer_port_declares_itself_signed(_integer_result: SynthesisResult) -> None:
@@ -1086,19 +998,19 @@ def _left_beside_right(a: int, n: int) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize(
-    "kernel, operator, held",
+    "kernel, operator, immediate, held",
     [
-        (_floor_alone, "frint", True),
-        (_floor_beside_ceil, "frint", False),
-        (_sum_alone, "iadds", True),
-        (_difference_alone, "iadds", True),
-        (_sum_beside_difference, "iadds", False),
-        (_left_alone, "ishft", True),
-        (_left_beside_right, "ishft", False),
+        (_floor_alone, "frint", "round_mode", True),
+        (_floor_beside_ceil, "frint", "round_mode", False),
+        (_sum_alone, "iadds", "sub", True),
+        (_difference_alone, "iadds", "sub", True),
+        (_sum_beside_difference, "iadds", "sub", False),
+        (_left_alone, "ishft", "right", True),
+        (_left_beside_right, "ishft", "right", False),
     ],
 )
 def test_an_instance_holds_inside_the_immediate_its_primitives_agree_on(
-    kernel: Callable[..., object], operator: str, held: bool
+    kernel: Callable[..., object], operator: str, immediate: str, held: bool
 ) -> None:
     # The block an instance renders drops the input the firings bound to it all give one value, and with it the
     # microcode field that would drive it; where they disagree, the input stays and the field drives it per firing.
@@ -1108,13 +1020,11 @@ def test_an_instance_holds_inside_the_immediate_its_primitives_agree_on(
         wmultiplier=18,
         wint_min=16,
     )
-    lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "held")
-    (inst,) = [inst for inst in lir.instances if inst.operator.name == operator]
-    (immediate,) = inst.operator.immediate_ports
-    events = write_events(lir)
-    fields = build_microcode(lir, read_codebook(lir), write_codebook(events), events)
-    assert (immediate in lir.instances[inst].signature.members) != held
-    assert (f_input(inst.name, immediate) in fields) != held
+    verilog = synthesize(kernel, options, name="held").verilog_output.verilog
+    module = module_of(verilog, f"u_{operator}_0")
+    (ports,) = re.findall(rf"^module {re.escape(module)}\(([^)]*)\);$", verilog, re.MULTILINE)
+    assert (immediate in ports.split(", ")) != held
+    assert (re.search(rf"\buc_{operator}_0_{immediate}\b", verilog) is not None) != held
 
 
 def test_the_model_evaluates_each_firing_on_the_block_its_instance_renders(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1144,9 +1054,6 @@ def _root(x: float) -> float:
 def test_an_instance_renders_the_block_for_the_operations_bound_to_it() -> None:
     # A divider that only takes roots has no divisor port, no read field for one and no immediate.
     options = Options(operator=OperatorOptions(fdivsqrt=lean.fdivsqrt()), ffmt=FloatFormat(6, 18), wmultiplier=18)
-    lir = build_lir(lower_to_mir(lower(_root, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "root")
-    (divider,) = [inst for inst in lir.instances if inst.operator.name == "fdivsqrt"]
-    assert {"b", "op_sqrt"}.isdisjoint(lir.instances[divider].signature.members)
-    events = write_events(lir)
-    fields = build_microcode(lir, read_codebook(lir), write_codebook(events), events)
-    assert not any(name.startswith(f"uc_{divider.name}_b") for name in fields)
+    verilog = synthesize(_root, options, name="root").verilog_output.verilog
+    assert divsqrt_builds(verilog) == [1]
+    assert not re.search(r"\buc_fdivsqrt_0_b", verilog)

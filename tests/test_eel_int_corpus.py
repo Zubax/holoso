@@ -14,9 +14,8 @@ from collections.abc import Callable
 import pytest
 
 import holoso
-from holoso import BoolType, FloatType, IntType
+from holoso import BoolType, FloatType, FloatValue, IntType, IntValue
 from holoso._eel import lower
-from holoso._value import FloatValue, IntValue
 
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, flatten_value, port_name
 from ._eel_corpus import INT_CASES, band_scan, convergence_steps, int_corpus_options

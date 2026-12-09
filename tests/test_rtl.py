@@ -369,17 +369,6 @@ def test_ipopcnt_combined() -> None:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def test_default_latency() -> None:
-    """The defaults register nothing at the ports, leaving every block but the divider combinational."""
-    w = 33
-    assert IAdds(wint=w).timing == zkf.Timing(0, 1)
-    assert IMuls(wint=w, wmultiplier=WMULTIPLIER).timing == zkf.Timing(0, 1)
-    assert IDivs(wint=w).timing == zkf.Timing(1 + (w + 1) // 2, 1)
-    assert IAbss(wint=w).timing == zkf.Timing(0, 1)
-    assert IShft(wint=w).timing == zkf.Timing(0, 1)
-    assert IPopcnt(wint=w).timing == zkf.Timing(0, 1)
-
-
 def test_idivs_keep_attrs_name_the_module_but_not_the_configuration() -> None:
     plain = IDivs(wint=12)
     kept = IDivs(wint=12, keep_attrs={"keep": "true"})

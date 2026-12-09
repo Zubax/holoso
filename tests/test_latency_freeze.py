@@ -7,34 +7,39 @@ omission.
 The differential fuzzer and the example-reference suite compare output VALUES only; they are structurally blind
 to cycle count, so a schedule that still computes the right result but takes longer -- a wasted cycle, a lost
 cross-block overlap, an over-pipelining congestion regression -- passes them silently. This test pins each
-kernel's (min latency, last microcode PC). The min latency is the cost of the shortest path; the last PC is the
-last microcode address -- the end of the static schedule across every block (a zero-based PC, not a word count) --
-so the full schedule is pinned even for a data-dependent branch/loop kernel whose public max latency is reported as
-None (its loop body would otherwise be unguarded). Both are fixed by the scheduler before register-
-allocation annealing, so they are independent of `HOLOSO_REGALLOC_EFFORT`. A deliberate schedule change is
-expected to update the frozen value in the same commit.
+kernel's (min latency, last microcode PC). The min latency is the cost of the shortest path, the public
+`SynthesisResult.latency[0]`; the last PC is the last address of the emitted microcode ROM -- the end of the static
+schedule across every block (a zero-based PC, not a word count) -- so the full schedule is pinned even for a
+data-dependent branch/loop kernel whose public max latency is reported as None (its loop body would otherwise be
+unguarded). Both are fixed by the scheduler before register-allocation annealing, so they are independent of
+`HOLOSO_REGALLOC_EFFORT`. A deliberate schedule change is expected to update the frozen value in the same commit.
+
+A few configurations outside the matrix -- the ones the fabric gate in `test_metrics` builds besides the matrix's own --
+are frozen the same way.
 
 It also folds in the chained-copy kernel shape -- a state assignment `self.a = self.b` where both sides are slots, so
 one slot's live-out reads another slot's live-in (the register allocator's `tapped_by_other` path). Two purpose-built
 kernels (a float delay line and a boolean shift register) pin it in both banks, and a behavioral check confirms the
-chained copy still captures each old value before it is overwritten -- which the value-blind schedule freeze cannot.
+chained copy still captures each old value before it is overwritten, and that `reset` reloads every tap -- which the
+value-blind schedule freeze cannot.
 
 A slot installed at the accepted-output edge from a Ret block that computes nothing is pinned relationally where it can
 be: such a kernel takes exactly as long as its stateless twin returning the live-out instead.
 """
 
+import dataclasses
 from collections.abc import Callable
 
 import pytest
 
 import holoso
-from holoso import FloatFormat
+from holoso import FloatFormat, Options
 from holoso._eel import lower as lower_frontend
 from holoso._lir import Boundary
 from holoso._lir._ir import InPlace
 from holoso._mir import lower as lower_to_mir
 
-from ._examples import ExampleSpec, SPECS
+from ._examples import ExampleSpec, ImuFusion, SPECS, ekf1_stateful, ekf1_stateless
 from ._modelref import (
     build_lir,
     mir_options,
@@ -48,6 +53,8 @@ from ._modelref import (
     OptionsCase,
     PIPELINE_OPTIONS_CASES,
 )
+from ._public import last_address
+from . import _options as lean
 
 # Kernel label -> frozen (min latency, last microcode PC). A spec listing two formats is frozen at both,
 # since the second exists precisely to exercise a different pipeline depth.
@@ -137,22 +144,13 @@ _CASES = [(spec, fmt) for spec in SPECS for fmt in spec.formats]
 
 @pytest.mark.parametrize("spec,fmt", [pytest.param(s, f, id=_label(s, f)) for s, f in _CASES])
 def test_schedule_length_is_frozen(spec: ExampleSpec, fmt: FloatFormat) -> None:
-    # The min latency column is the public `SynthesisResult.latency[0]`; the last PC has no public spelling
-    # (the public tuple reports None past a surviving branch), so it stays pinned on the LIR. Each spec is driven at
-    # its OWN configuration, since an integer-heavy kernel needs a word the shared default does not supply.
+    # Each spec is driven at its OWN configuration, since an integer-heavy kernel needs a word the shared default does
+    # not supply.
     label = _label(spec, fmt)
-    frozen_latency, frozen_last_pc = _FROZEN_SCHEDULE[label]
-    options = spec.options(fmt)
-    result = holoso.synthesize(spec.make_kernel(), options, name=spec.name)
-    assert result.latency[0] == frozen_latency, (
-        f"{label}: scheduling efficiency changed -- min latency {result.latency[0]} differs from the frozen "
-        f"{frozen_latency}. If this is a deliberate schedule improvement, update the frozen value."
-    )
-    lir = build_lir(
-        lower_to_mir(lower_frontend(spec.make_kernel(), DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), spec.name
-    )
-    assert (lir.min_latency, lir.last_pc) == (frozen_latency, frozen_last_pc), (
-        f"{label}: scheduling efficiency changed -- (min latency, last PC) differs from the frozen "
+    result = holoso.synthesize(spec.make_kernel(), spec.options(fmt), name=spec.name)
+    got = (result.latency[0], last_address(result.verilog_output.verilog))
+    assert got == _FROZEN_SCHEDULE[label], (
+        f"{label}: scheduling efficiency changed -- (min latency, last PC) {got} differs from the frozen "
         f"{_FROZEN_SCHEDULE[label]}. If this is a deliberate schedule improvement, update the frozen value."
     )
 
@@ -198,15 +196,15 @@ _CHAINED_COPY: list[tuple[str, type[_Delay3] | type[_BoolShift3], tuple[int, int
 def test_chained_copy_schedule_is_frozen(
     name: str, kernel_cls: type[_Delay3] | type[_BoolShift3], frozen: tuple[int, int]
 ) -> None:
-    result = holoso.synthesize(kernel_cls().__call__, default_options(_FMT), name=name)
-    assert result.latency[0] == frozen[0]
+    # The premise stays on the LIR: no reader of the emitted Verilog names how a slot installs.
     lir = build_lir(
         lower_to_mir(lower_frontend(kernel_cls().__call__, DEFAULT_UNROLL_MAX_TRIPS).hir, default_mir(_FMT)), name
     )
     assert all(
         not isinstance(slot.install, InPlace) for slot in lir.state_slots
     ), f"{name}: a chained-copy slot unexpectedly coalesced; the tapped_by_other path is no longer exercised"
-    got = (lir.min_latency, lir.last_pc)
+    result = holoso.synthesize(kernel_cls().__call__, default_options(_FMT), name=name)
+    got = (result.latency[0], last_address(result.verilog_output.verilog))
     assert got == frozen, (
         f"{name}: scheduling efficiency changed -- (min latency, last PC) {got} differs from the frozen {frozen}. "
         f"If this is a deliberate schedule improvement, update the frozen value."
@@ -274,18 +272,59 @@ def test_a_spill_into_an_empty_ret_schedule_is_frozen(
 def test_chained_copy_captures_old_values() -> None:
     """
     The chained copy must sample each slot's OLD value before the bundle overwrites it, so a 3-tap line delays its
-    input by exactly three transactions. A value-blind schedule freeze cannot see a read-after-write miscompile here.
+    input by exactly three transactions, and `reset` reloads every tap, so the line restarts emitting the initial
+    values. A value-blind schedule freeze cannot see a read-after-write miscompile here.
     """
     fmt = _FMT
     fmodel = holoso.synthesize(_Delay3().__call__, default_options(fmt), name="delay3").numerical_model.elaborate()
     fref = _Delay3()
-    for raw in (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0):
-        x = float(fmt.encode(raw))  # quantize so the model and the reference see the identical operand
+    for x in (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0):
         assert float(fmodel.run(x)[0]) == fref(x)
+    fmodel.reset()
+    fref = _Delay3()
+    for x in (9.0, 10.0, 11.0, 12.0):
+        assert float(fmodel.run(x)[0]) == fref(x), f"post-reset mismatch at x={x}"
 
     bmodel = holoso.synthesize(
         _BoolShift3().__call__, default_options(fmt), name="bool_shift3"
     ).numerical_model.elaborate()
     bref = _BoolShift3()
-    for b in (True, False, True, True, False, False, True, False):
+    for b in (True, False, True, True, False, True, True, True):  # every tap holds True when the reset comes
         assert bool(bmodel.run(b)[0]) == bref(b)
+    bmodel.reset()
+    bref = _BoolShift3()
+    for b in (True, True, False, True):
+        assert bool(bmodel.run(b)[0]) == bref(b), f"post-reset mismatch at b={b}"
+
+
+# Configurations outside the matrix, each frozen as (min latency, last PC): the matrix builds the majority voter at the
+# narrow format only, never gives the EKF a second multiplier, and builds the stateful EKF from a nondefault reset and
+# the IMU fusion filter from nondefault limits.
+_FROZEN_VARIANTS: dict[str, tuple[Callable[[], Callable[..., object]], Options, tuple[int, int]]] = {
+    "majority_voter_e8m36": (
+        next(s for s in SPECS if s.name == "majority_voter").make_kernel,
+        default_options(_FMT),
+        (10, 15),
+    ),
+    "ekf1_stateless_fmul2": (
+        lambda: ekf1_stateless.update_x_P,
+        dataclasses.replace(
+            default_options(_FMT),
+            operator=dataclasses.replace(default_options(_FMT).operator, fmul=lean.fmul(instances=2)),
+        ),
+        (78, 78),
+    ),
+    "ekf1_stateful_default_reset": (lambda: ekf1_stateful.Ekf1().update, default_options(_FMT), (125, 125)),
+    "imu_fusion_default_limits": (lambda: ImuFusion().update, default_options(_FMT), (188, 313)),
+}
+
+
+@pytest.mark.parametrize("name", list(_FROZEN_VARIANTS))
+def test_a_configuration_outside_the_matrix_keeps_its_schedule_length(name: str) -> None:
+    make_kernel, options, frozen = _FROZEN_VARIANTS[name]
+    result = holoso.synthesize(make_kernel(), options, name=name)
+    got = (result.latency[0], last_address(result.verilog_output.verilog))
+    assert got == frozen, (
+        f"{name}: scheduling efficiency changed -- (min latency, last PC) {got} differs from the frozen {frozen}. "
+        f"If this is a deliberate schedule improvement, update the frozen value."
+    )

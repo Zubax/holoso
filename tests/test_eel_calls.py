@@ -25,11 +25,8 @@ from holoso import (
     Options,
 )
 from holoso._eel import lower
-from holoso._eel._desugar import desugar
-from holoso._eel._pe import partial_evaluate
 
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, instantiated_modules
-from holoso._eel._print import print_eel
 from holoso._hir._evaluate import HirEvaluator
 
 from ._eeloracle import assert_hir_matches_reference
@@ -103,11 +100,6 @@ def test_a_slotted_capture_delegating_missing_attributes_reads_its_own() -> None
 def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
     compared = assert_hir_matches_reference(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, fn, vectors, label=fn.__name__)
     assert compared == len(vectors)
-
-
-def _residual_text(fn: Callable[..., object]) -> str:
-    assert isinstance(fn, types.FunctionType)
-    return print_eel(partial_evaluate(desugar(fn), fn, None, DEFAULT_UNROLL_MAX_TRIPS))
 
 
 def _residual(fn: Callable[..., object], options: Options) -> str:
@@ -262,13 +254,13 @@ def _pow_np(a: float, b: float) -> float:
     return np.power(a, b)  # type: ignore[no-any-return]
 
 
-def _body(fn: Callable[..., object]) -> str:
-    return _residual_text(fn).split("\n", 1)[1]
+def _body(fn: Callable[..., object], options: Options) -> str:
+    """The residual below its signature line, which names the kernel."""
+    return _residual(fn, options).split("\n", 1)[1]
 
 
 def test_every_pow_spelling_is_one_behavior() -> None:
-    reference = _body(_pow_op)
-    assert reference == _body(_pow_builtin) == _body(_pow_math) == _body(_pow_np)
+    assert len({_body(fn, _GENERAL_POW) for fn in (_pow_op, _pow_builtin, _pow_math, _pow_np)}) == 1
     _oracle(_pow_op, [{"a": 3.0, "b": 2.5}, {"a": 2.0, "b": 5.0}, {"a": 0.5, "b": -2.0}])
 
 
@@ -615,11 +607,15 @@ def test_an_operator_lowered_through_a_library_stub_spends_no_budget() -> None:
 
 
 def test_every_operator_spelling_is_its_operator() -> None:
-    assert _body(_spelled_ints) == _body(_operator_ints)
-    assert _body(_spelled_mixed) == _body(_operator_mixed) == _body(_library_mixed)
-    assert _body(_spelled_int_arithmetic) == _body(_operator_int_arithmetic) == _body(_library_int_arithmetic)
-    assert _body(_spelled_float_arithmetic) == _body(_operator_float_arithmetic)
-    assert _body(_spelled_logic) == _body(_operator_logic)
+    spellings: list[tuple[Callable[..., object], ...]] = [
+        (_spelled_ints, _operator_ints),
+        (_spelled_mixed, _operator_mixed, _library_mixed),
+        (_spelled_int_arithmetic, _operator_int_arithmetic, _library_int_arithmetic),
+        (_spelled_float_arithmetic, _operator_float_arithmetic),
+        (_spelled_logic, _operator_logic),
+    ]
+    for kernels in spellings:
+        assert len({_body(kernel, _OPERATORS) for kernel in kernels}) == 1, [kernel.__name__ for kernel in kernels]
 
 
 # ---------------------------------------------------------------------- user-function inlining
@@ -970,7 +966,7 @@ def _nullary_hypot(x: float) -> tuple[float, bool]:
 def test_the_library_answers_a_scalar_where_numpy_does() -> None:
     _oracle(_scalar_ravel, [{"x": 3.0, "n": -4}, {"x": -2.5, "n": 7}])
     _oracle(_nullary_hypot, [{"x": 3.0}, {"x": -2.5}])
-    assert "fhypot" not in _residual_text(_nullary_hypot)
+    assert "fhypot" not in _residual(_nullary_hypot, _OPERATORS)
 
 
 # ---------------------------------------------------------------------- annotations an inlined helper leaves unchecked

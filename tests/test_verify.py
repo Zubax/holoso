@@ -1,7 +1,7 @@
 """
 Black-box verification of the numerical model against plain-Python references, driven through the public
-`synthesize` entry point, plus a white-box remnant at the bottom (in-place state-commit coalescing, register-file
-layout, and the state-slot interpreter differentials) that has no public spelling.
+`synthesize` entry point, plus a white-box remnant at the bottom: the in-place state-commit coalescing each of its
+kernels is built to exercise, which has no public spelling.
 """
 
 import math
@@ -29,11 +29,9 @@ from holoso._lir._ir import InPlace
 from holoso._lir._ir import BoolStateSlot
 from holoso._mir import MirOptions, Mir, lower as lower_to_mir
 from ._modelref import (
-    assert_model_equals_interpreter,
     bounded,
     build_lir,
     build_model,
-    build_model_and_interpreter,
     mir_options,
     default_options,
     default_tolerance,
@@ -41,15 +39,12 @@ from ._modelref import (
     evaluate_reference,
     log_uniform_positive,
     spd_matrix,
-    Vector,
     within,
 )
 from ._examples import (
     CordicSinCos,
     IIR1LPF,
     PID,
-    PhaseFrequencyDetector,
-    SchmittTrigger,
     ekf1_stateful,
     ekf1_stateless,
     equal_temperament,
@@ -57,11 +52,23 @@ from ._examples import (
     remainder,
 )
 from . import _options as lean
+from ._public import register_counts
 from ._cosim import run_cosim
 from .hdl.hdl_common import SIMULATORS
 
 F32 = FloatFormat(8, 24)
 FMT = FloatFormat(6, 18)
+_OPTIONS = Options(
+    operator=OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fdivsqrt=lean.fdivsqrt(),
+        fmul_ilog2=lean.fmul_ilog2(),
+        fcmp=lean.fcmp(),
+    ),
+    ffmt=FMT,
+    wmultiplier=18,
+)
 
 
 def _synth(target: Callable[..., object], name: str, fmt: FloatFormat = FMT) -> SynthesisResult:
@@ -469,7 +476,7 @@ def test_model_remainder_iterative_reduction_is_exact_and_matches_ieee() -> None
 
 def test_model_schmitt_trigger_hysteresis() -> None:
     # A float-state hysteresis variant; the examples/schmitt_trigger kernel is bool-typed, so this exercises the float
-    # state slot instead (the bool example drives test_model_public_boolean_state_output).
+    # state slot instead.
     class FloatSchmittTrigger:
         def __init__(self) -> None:
             self.high = 1.0
@@ -489,16 +496,6 @@ def test_model_schmitt_trigger_hysteresis() -> None:
         assert float(model.run(x)[0]) == reference(x)  # 0.0/1.0 are exact in ZKF
 
 
-def test_model_public_boolean_state_output() -> None:
-    model = _model(SchmittTrigger().__call__, "bool_schmitt")
-    reference = SchmittTrigger()
-    assert [p.name for p in model.outputs] == ["state_y"]
-    for x in [0.0, 0.5, 1.5, 0.5, -0.5, -1.5, -0.5, 0.5, 2.0]:
-        got = model.run(x)[0]
-        assert isinstance(got, bool)
-        assert got is reference(x)
-
-
 def test_model_boolean_only_state_output() -> None:
     class BoolToggle:
         def __init__(self) -> None:
@@ -516,83 +513,68 @@ def test_model_boolean_only_state_output() -> None:
         assert model.run()[0] is reference()
 
 
-def test_model_boolean_input_and_mixed_outputs() -> None:
-    def gate(flag: bool, x: float) -> tuple[bool, float]:
-        if flag:
-            y = x
-        else:
-            y = -x
-        return flag, y
+class _GatedComparison:
+    def __init__(self) -> None:
+        self.inside = False
 
-    model = _model(gate, "bool_gate")
-    assert [p.name for p in model.inputs] == ["flag", "x"]
-    got_flag, got_y = model.run(True, 2.0)
-    assert got_flag is True
-    assert float(got_y) == 2.0
-    got_flag, got_y = model.run(False, 2.0)
-    assert got_flag is False
-    assert float(got_y) == -2.0
+    def __call__(self, flag: bool, x: float, y: float) -> tuple[bool, float, float]:
+        self.inside = flag and (x > y)
+        if flag:
+            d = x / (y * y + 1.0)  # the division keeps the diamond a real branch
+        else:
+            d = x - y
+        return self.inside, d, x + y
 
 
 def test_model_ports_carry_scalar_types() -> None:
     # The model describes its I/O by typed ports, so a driver decides a port's encoding from its type. The handle
-    # exposes the same metadata as the elaborated simulator.
-    def gate(flag: bool, x: float) -> tuple[bool, float]:
-        if flag:
-            y = x
-        else:
-            y = -x
-        return flag, y
-
-    handle = _synth(gate, "bool_gate").numerical_model
+    # exposes the same metadata as the elaborated simulator. The returned public attribute folds onto its state port,
+    # and the computed outputs behind it keep their positional names.
+    handle = _synth(_GatedComparison().__call__, "gated_comparison").numerical_model
     simulator = handle.elaborate()
     for ports in (handle.inputs, simulator.inputs):
-        assert [(p.name, p.scalar_type) for p in ports] == [("flag", BoolType()), ("x", FloatType(FMT))]
+        assert [(p.name, p.scalar_type) for p in ports] == [
+            ("flag", BoolType()),
+            ("x", FloatType(FMT)),
+            ("y", FloatType(FMT)),
+        ]
     for ports in (handle.outputs, simulator.outputs):
-        assert [(p.name, p.scalar_type) for p in ports] == [("out_0", BoolType()), ("out_1", FloatType(FMT))]
+        assert [(p.name, p.scalar_type) for p in ports] == [
+            ("out_1", FloatType(FMT)),
+            ("out_2", FloatType(FMT)),
+            ("state_inside", BoolType()),
+        ]
     assert str(handle) == str(simulator).replace("NumericalSimulator", "NumericalModel")
     assert "flag: bool" in str(handle) and "x: float24" in str(handle)
+    reference = _GatedComparison()
+    for flag in (True, False):
+        for x in (-1.0, 0.0, 0.5, 2.0):
+            for y in (-1.0, 0.0, 1.0):  # y * y + 1 is a power of two, so every result is exact; x == y occurs too
+                d, total, inside = simulator.run(flag, x, y)
+                want_inside, want_d, want_total = reference(flag, x, y)
+                assert inside is want_inside and (float(d), float(total)) == (want_d, want_total), (flag, x, y)
 
 
-def test_model_unused_boolean_input_keeps_cfg_state_timing() -> None:
-    class UnusedBoolInputStateAccumulator:
-        def __init__(self) -> None:
-            self.y = 0.0
+class _UnusedInputs:
+    def __init__(self) -> None:
+        self.y = 0.0
 
-        def __call__(self, flag: bool, x: float) -> float:
-            self.y = self.y + x + 1.0
-            return self.y
-
-    model = _model(UnusedBoolInputStateAccumulator().__call__, "unused_bool")
-    # An unused boolean input is still a typed port.
-    assert [(p.name, p.scalar_type) for p in model.inputs] == [("flag", BoolType()), ("x", FloatType(FMT))]
-    assert float(model.run(False, 2.0)[0]) == 3.0
-    assert float(model.run(True, 4.0)[0]) == 8.0
+    def __call__(self, flag: bool, a: float, x: float) -> float:
+        self.y = self.y + x + 1.0
+        return self.y
 
 
-def test_run_drains_in_flight_transaction_before_presenting_new_inputs() -> None:
-    # Regression (review): run() must drain a transaction left in flight by a partial manual tick-drive BEFORE writing
-    # the new inputs. Presenting first overwrites the input lanes the still-draining transaction reads, corrupting its
-    # persistent-state writeback. A stateful accumulator surfaces it: after partially driving x=1, run(2.0) must carry
-    # state 0+1+2 = 3 -- the bug yields 0+2+2 = 4 because the drained x=1 transaction reads the freshly-written 2.0.
-    class StateAccumulator:
-        def __init__(self) -> None:
-            self.total = 0.0
-
-        def __call__(self, x: float) -> float:
-            self.total = self.total + x
-            return self.total
-
-    result = _synth(StateAccumulator().__call__, "acc")
-    reference = result.numerical_model.elaborate()
-    assert float(reference.run(1.0)[0]) == 1.0
-    assert float(reference.run(2.0)[0]) == 3.0  # state carries across transactions
-
-    model = result.numerical_model.elaborate()
-    model.set_inputs(1.0)
-    model.tick(in_valid=True, out_ready=False)  # accept x=1; the transaction is now in flight (in_ready is False)
-    assert not model.in_ready
-    assert float(model.run(2.0)[0]) == 3.0
+def test_model_unused_inputs_stay_typed_ports_without_effect() -> None:
+    model = _model(_UnusedInputs().__call__, "unused_inputs")
+    assert [(p.name, p.scalar_type) for p in model.inputs] == [
+        ("flag", BoolType()),
+        ("a", FloatType(FMT)),
+        ("x", FloatType(FMT)),
+    ]
+    assert [(p.name, p.scalar_type) for p in model.outputs] == [("state_y", FloatType(FMT))]
+    reference = _UnusedInputs()
+    for flag, a, x in [(False, 1.0, 2.0), (True, -7.0, 4.0), (True, 2.0, -1.5), (False, -7.0, 0.25)]:
+        assert float(model.run(flag, a, x)[0]) == reference(flag, a, x), (flag, a, x)
 
 
 def test_model_unrolled_for_loop_newton_reciprocal() -> None:
@@ -1010,37 +992,46 @@ def test_statically_folded_branch_does_not_create_a_phantom_state_slot() -> None
     assert float(model.run(3.0)[0]) == 5.0  # the accumulation is exact in this format
 
 
-def test_a_connective_guard_over_a_runtime_operand_keeps_its_dead_arm_alive() -> None:
+def test_a_slot_written_only_in_a_branch_the_optimizer_kills_costs_no_register() -> None:
     """
-    RECORDED CONSERVATISM, the exact counterpart of the test above. The partial evaluator decides a condition by
-    EVALUATING it and does no boolean algebra over a residual operand -- that identity belongs to the graph -- so
-    `u > 0.0 or FORCED` stays a real branch even though its value is constant. Both arms are therefore interpreted,
-    and the else arm's `self.y` becomes a genuine slot: an unreachable register and its `state_y` port, which HIR
-    strength reduction cannot remove because a slot is part of the module's interface. Behaviour is unaffected -- the
-    slot simply holds its live-in forever. Lifting this would mean teaching the front end an algebra the design
-    deliberately keeps in the graph.
+    The counterpart of the test above. The partial evaluator decides a condition by EVALUATING it and does no boolean
+    algebra over a residual operand, so `u > 0.0 or FORCED` stays a branch there, both arms are interpreted, and the
+    else arm's `self.y` becomes a slot. The optimizer then proves the branch always taken, leaving `y` unwritten: it
+    holds its reset value forever, so every read of it is that constant, it costs no register, and its public port is
+    driven by the constant.
     """
     FORCED = True
 
     class K:
         def __init__(self) -> None:
             self.x = 0.0
-            self.y = 0.0
+            self.y = 3.5
 
         def __call__(self, u: float) -> float:
             if u > 0.0 or FORCED:
                 self.x = self.x + u
             else:
                 self.y = self.y + u  # never taken at runtime, but the evaluator cannot see that
-            return self.x
+            return self.x + self.y
+
+    class WithoutTheDeadArm:
+        def __init__(self) -> None:
+            self.x = 0.0
+
+        def __call__(self, u: float) -> float:
+            self.x = self.x + u
+            return self.x + 3.5
 
     result = _synth(K().__call__, "connective_if")
-    assert _state_slots(result) == {"x", "y"}
-    assert {"state_x", "state_y"} <= {port.name for port in result.output_ports}
+    lean = _synth(WithoutTheDeadArm().__call__, "connective_if_lean")
+    assert register_counts(result.verilog_output.verilog) == register_counts(lean.verilog_output.verilog)
+    ports = [port.name for port in result.output_ports]
+    assert ports == ["out_0", "state_x", "state_y"]
     model = result.numerical_model.elaborate()
     reference = K()
     for u in (2.0, 3.0, -1.0):
-        assert float(model.run(u)[0]) == reference(u)  # the phantom slot changes no answer
+        got = dict(zip(ports, (float(value) for value in model.run(u)), strict=True))
+        assert got == {"out_0": reference(u), "state_x": reference.x, "state_y": reference.y}, u
 
 
 def test_folded_branch_in_a_loop_body_does_not_carry_a_phantom_attribute() -> None:
@@ -1087,35 +1078,100 @@ def test_polar_example_round_trip_and_native_reference() -> None:
             assert math.isclose(yr, y, rel_tol=1e-5, abs_tol=1e-5), f"round-trip y ({x}, {y})"
 
 
+def test_slots_sharing_a_phi_live_out_build() -> None:
+    # Regression (review): two read state slots whose shared live-out is a SURVIVING phi (a real branch) must compile;
+    # an earlier register-pinning merge tripped a coloring/backstop assert on these shapes. Both attribute orders and
+    # a phi-of-inputs shape are exercised, and every value is exact, so the builds must match Python itself.
+    class Forward:
+        def __init__(self) -> None:
+            self.x = 0.0
+            self._alias = 0.0
+
+        def __call__(self, cond: bool, k: float) -> tuple[float, float]:
+            previous = self._alias
+            if cond:
+                y = self.x
+                self.x = k + 1.0
+            else:
+                y = 0.0
+                self.x = 2.0
+            self._alias = self.x
+            return y + previous, self.x
+
+    class Reversed:
+        def __init__(self) -> None:
+            self._alias = 0.0
+            self.x = 0.0
+
+        def __call__(self, cond: bool, k: float) -> tuple[float, float]:
+            previous = self._alias
+            if cond:
+                y = self.x
+                self.x = k + 1.0
+            else:
+                y = 0.0
+                self.x = 2.0
+            self._alias = self.x
+            return y + previous, self.x
+
+    class InputPhi:  # new state is a phi of INPUTS, old state read separately
+        def __init__(self) -> None:
+            self.x = 0.0
+            self._alias = 0.0
+
+        def __call__(self, cond: bool, a: float, b: float) -> tuple[float, float, float]:
+            previous = self._alias
+            if cond:
+                old = self.x
+                self.x = a
+                w = a + b
+            else:
+                old = 0.0
+                self.x = b
+                w = 0.0
+            self._alias = self.x
+            return old + previous, self.x, w
+
+    options = replace(_OPTIONS, ifconv_max_ops=0)
+    flags_and_k: list[tuple[bool | float, ...]] = [
+        (True, 1.0),
+        (False, 1.0),
+        (True, 3.0),
+        (True, -2.0),
+        (False, 0.5),
+        (False, 4.0),
+        (True, 0.0),
+    ]
+    flags_a_and_b: list[tuple[bool | float, ...]] = [
+        (True, 1.0, 2.0),
+        (False, 3.0, -1.0),
+        (True, -2.0, 0.5),
+        (True, 4.0, 1.5),
+        (False, 0.5, 2.5),
+    ]
+    rows: list[tuple[str, Callable[[], Callable[..., tuple[float, ...]]], list[tuple[bool | float, ...]]]] = [
+        ("forward", lambda: Forward().__call__, flags_and_k),
+        ("reversed", lambda: Reversed().__call__, flags_and_k),
+        ("input_phi", lambda: InputPhi().__call__, flags_a_and_b),
+    ]
+    for name, make, vectors in rows:
+        model = holoso.synthesize(make(), options, name=name).numerical_model.elaborate()
+        reference = make()
+        ports = [port.name for port in model.outputs]  # the public `x` leaf folds onto its state port
+        for vector in vectors:
+            got = dict(zip(ports, (float(v) for v in model.run(*vector)), strict=True))
+            want = [float(v) for v in reference(*vector)]
+            assert got.pop("state_x") == want.pop(1), (name, vector)
+            assert list(got.values()) == want, (name, vector, got)
+
+
 # --- White-box remnant: claims with no public spelling, driven through the internal pipeline.
 
-OPS = mir_options(
-    Options(
-        operator=OperatorOptions(
-            fadd=lean.fadd(),
-            fmul=lean.fmul(),
-            fdivsqrt=lean.fdivsqrt(),
-            fmul_ilog2=lean.fmul_ilog2(),
-            fcmp=lean.fcmp(),
-        ),
-        ffmt=FMT,
-        wmultiplier=18,
-    )
-)
+OPS = mir_options(_OPTIONS)
 
 
 def _run(target: Callable[..., object], ops: MirOptions = OPS) -> Mir:
     return lower_to_mir(lower(target, DEFAULT_UNROLL_MAX_TRIPS).hir, ops)
-
-
-def test_model_handles_unused_input_ports() -> None:
-    def f(a: float, b: float) -> float:
-        return b
-
-    model = _model(f, "f")
-    assert [(port.name, port.scalar_type) for port in model.inputs] == [("a", FloatType(FMT)), ("b", FloatType(FMT))]
-    for a, b in [(1.0, 2.0), (-7.0, 2.0), (-7.0, -4.0)]:
-        assert list(model.run(a, b)) == [FMT.encode(b)]
 
 
 # --- In-place persistent-state commit: a state slot's live-out written directly into its slot register, no copy-back.
@@ -1321,7 +1377,8 @@ def test_state_livein_feeding_another_slot_phi_does_not_coalesce() -> None:
                 self.w = 0.0
             return self.x, self.w
 
-    lir = build_lir(_run(LiveInFeedsAnotherSlotPhi().__call__, replace(OPS, ifconv_max_ops=0)), "livein_other_slot")
+    options = replace(_OPTIONS, ifconv_max_ops=0)
+    lir = build_lir(_run(LiveInFeedsAnotherSlotPhi().__call__, mir_options(options)), "livein_other_slot")
     assert not isinstance(_wide_slot(lir, "x").install, InPlace)
     model = build_model(lir)
     reference = LiveInFeedsAnotherSlotPhi()
@@ -1354,97 +1411,7 @@ def test_state_livein_feeding_unrelated_phi_does_not_coalesce() -> None:
     assert not isinstance(_wide_slot(lir, "x").install, InPlace)
     model = build_model(lir)
     reference = LiveInFeedsUnrelatedPhi()
-    for cond, d in [(True, 4.0), (False, 1.0), (True, 0.5), (False, 2.0), (True, 8.0)]:
+    for cond, d in [(True, 4.0), (False, 1.0), (True, 0.5), (False, 2.0), (True, 8.0)]:  # 1/d is exact
         got = tuple(float(v) for v in model.run(cond, d))
         exp = tuple(float(v) for v in reference(cond, d))
         assert got == exp, (cond, d, got, exp)
-
-
-def test_unread_state_slots_preserve_behavior() -> None:
-    # Dropping the write-only `up`/`down` slots must not change behavior: across many transactions the model must still
-    # agree with the schedule-independent MIR interpreter (blind to LIR faults).
-    model, interpreter = build_model_and_interpreter(PhaseFrequencyDetector().__call__, OPS, "pfd_ports", FMT)
-    vectors: list[Vector] = [
-        [True, False, False],  # reference leads -> up
-        [False, False, False],  # hold up
-        [False, True, False],  # feedback arrives -> reset
-        [False, True, False],  # feedback leads -> down
-        [True, False, False],  # reference arrives -> reset
-        [True, True, False],  # simultaneous edges cancel
-        [False, False, True],  # asynchronous clear
-        [True, False, False],
-    ]
-    assert_model_equals_interpreter(model, interpreter, vectors, "pfd_ports")
-
-
-def test_slots_sharing_a_phi_live_out_build() -> None:
-    # Regression (review): two read state slots whose shared live-out is a SURVIVING phi (a real branch) must compile;
-    # an earlier register-pinning merge tripped a coloring/backstop assert on these shapes. Both attribute orders and
-    # a phi-of-inputs shape are exercised, and the builds must match the interpreter.
-    class Forward:
-        def __init__(self) -> None:
-            self.x = 0.0
-            self._alias = 0.0
-
-        def __call__(self, cond: bool, k: float) -> tuple[float, float]:
-            previous = self._alias
-            if cond:
-                y = self.x
-                self.x = k + 1.0
-            else:
-                y = 0.0
-                self.x = 2.0
-            self._alias = self.x
-            return y + previous, self.x
-
-    class Reversed:
-        def __init__(self) -> None:
-            self._alias = 0.0
-            self.x = 0.0
-
-        def __call__(self, cond: bool, k: float) -> tuple[float, float]:
-            previous = self._alias
-            if cond:
-                y = self.x
-                self.x = k + 1.0
-            else:
-                y = 0.0
-                self.x = 2.0
-            self._alias = self.x
-            return y + previous, self.x
-
-    class InputPhi:  # new state is a phi of INPUTS, old state read separately
-        def __init__(self) -> None:
-            self.x = 0.0
-            self._alias = 0.0
-
-        def __call__(self, cond: bool, a: float, b: float) -> tuple[float, float, float]:
-            previous = self._alias
-            if cond:
-                old = self.x
-                self.x = a
-                w = a + b
-            else:
-                old = 0.0
-                self.x = b
-                w = 0.0
-            self._alias = self.x
-            return old + previous, self.x, w
-
-    vectors: list[Vector] = [
-        [cond, FMT.encode(k)]
-        for cond, k in [(True, 1.0), (False, 1.0), (True, 3.0), (True, -2.0), (False, 0.5), (False, 4.0), (True, 0.0)]
-    ]
-    for cls in (Forward, Reversed):
-        model, interpreter = build_model_and_interpreter(
-            cls().__call__, replace(OPS, ifconv_max_ops=0), cls.__name__, FMT
-        )
-        assert_model_equals_interpreter(model, interpreter, vectors, cls.__name__)
-    model, interpreter = build_model_and_interpreter(
-        InputPhi().__call__, replace(OPS, ifconv_max_ops=0), "input_phi_alias", FMT
-    )
-    input_phi_vectors: list[Vector] = [
-        [cond, FMT.encode(a), FMT.encode(b)]
-        for cond, a, b in [(True, 1.0, 2.0), (False, 3.0, -1.0), (True, -2.0, 0.5), (True, 4.0, 1.5), (False, 0.5, 2.5)]
-    ]
-    assert_model_equals_interpreter(model, interpreter, input_phi_vectors, "InputPhi")

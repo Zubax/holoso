@@ -318,38 +318,8 @@ def test_coalescing_soundness_corner_matches_reference() -> None:
         assert _close(got, want, op_count=2 * max(1, int(n)) + 2), f"x={x} n={n}: {got} vs {want}"
 
 
-def _mixed_tuple_io(flag: bool, x: float, y: float) -> tuple[bool, float, float]:
-    # The two float outputs are exact (sum/difference of representable inputs).
-    inside = flag and (x > y)
-    return inside, x + y, x - y
-
-
-def test_mixed_tuple_io_metadata_and_values() -> None:
-    sim = _sim(_mixed_tuple_io, "mixed_tuple")
-    assert [(p.name, p.scalar_type) for p in sim.inputs] == [
-        ("flag", BoolType()),
-        ("x", FloatType(FMT)),
-        ("y", FloatType(FMT)),
-    ]
-    assert [(p.name, p.scalar_type) for p in sim.outputs] == [
-        ("out_0", BoolType()),
-        ("out_1", FloatType(FMT)),
-        ("out_2", FloatType(FMT)),
-    ]
-    for flag in (True, False):
-        for x in (-1.0, 0.5, 2.0):
-            for y in (0.5, 2.0):
-                for xy in ((x, y), (x, x)):  # include x == y, where x > y is False
-                    got = sim.run(flag, *xy)
-                    inside, total, diff = _mixed_tuple_io(flag, *xy)
-                    assert got[0] is inside, f"flag={flag} xy={xy}: bool {got[0]} vs {inside}"
-                    assert float(got[1]) == total, f"flag={flag} xy={xy}: {float(got[1])} vs {total}"
-                    assert float(got[2]) == diff, f"flag={flag} xy={xy}: {float(got[2])} vs {diff}"
-
-
 def _mixed_list_io(flag: bool, x: float) -> tuple[float, ...]:
-    # A LIST-literal return (vs the tuple above): the same aggregate-flattening path through a list, with a bool cast
-    # into a float lane.
+    # A LIST-literal return: the aggregate-flattening path through a list, with a bool cast into a float lane.
     return [x + 1.0, float(flag)]  # type: ignore[return-value]  # a list literal is the point; sequences are one kind
 
 
@@ -362,27 +332,6 @@ def test_mixed_list_io_metadata_and_values() -> None:
             got = sim.run(flag, x)
             assert float(got[0]) == x + 1.0, f"flag={flag} x={x}: {float(got[0])}"
             assert float(got[1]) == float(flag), f"flag={flag} x={x}: {float(got[1])}"
-
-
-def _unused_bool_input(flag: bool, x: float, y: float) -> float:
-    # An UNUSED boolean input: it is a real port but the float result must not depend on it at all.
-    return x * y + 1.0
-
-
-def test_unused_bool_input_is_neutral() -> None:
-    sim = _sim(_unused_bool_input, "unused_bool")
-    assert [(p.name, p.scalar_type) for p in sim.inputs] == [
-        ("flag", BoolType()),
-        ("x", FloatType(FMT)),
-        ("y", FloatType(FMT)),
-    ]
-    assert [(p.name, p.scalar_type) for p in sim.outputs] == [("out_0", FloatType(FMT))]
-    for x in (-2.0, 0.5, 3.0):
-        for y in (-1.0, 2.0):
-            with_true = float(sim.run(True, x, y)[0])
-            with_false = float(sim.run(False, x, y)[0])
-            want = _unused_bool_input(True, x, y)
-            assert with_true == with_false == want, f"x={x} y={y}: {with_true}, {with_false} vs {want}"
 
 
 class _BoolStateMachine:

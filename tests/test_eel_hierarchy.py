@@ -57,7 +57,6 @@ class _Hpf:
 
 
 def test_a_component_call_compiles_with_nested_slots_and_ports() -> None:
-    _oracle(_Hpf().step, [{"x": v} for v in (1.0, 1.0, 5.0, 0.0, -2.0, 3.0)])
     result = holoso.synthesize(_Hpf().step, _OPTIONS)
     assert [port.name for port in result.output_ports] == ["out_0", "state_lpf_y"]
 

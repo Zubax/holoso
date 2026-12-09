@@ -2,13 +2,16 @@
 Plain-Python numerical verification of the library stubs: each composite stub is executed directly (no compiler
 involved) and compared against the math/numpy function it substitutes at host binary64 precision. This checks the
 ALGORITHM (the identity the stub encodes) at rel~1e-12, apart from the rounding of the operators every synthesized
-kernel composes it with, and without synthesizing anything: a kernel at FloatFormat(11, 52) resolves about as far,
+kernel composes it with: a kernel at FloatFormat(11, 52) resolves about as far,
 the large-|x| inverse-hyperbolic branches included, but spends seconds building its binary64-wide exp2/log2 tables,
 while the narrower formats of the synthesizable counterparts in test_extended_operators resolve only ~1e-4..1e-7. The
-lowering of the same stubs is checked end-to-end in test_extended_operators / test_matrix / test_cosim.
+lowering of the same stubs is checked end-to-end in test_extended_operators / test_matrix / test_cosim, and here the
+stubs that compute exactly (the extrema, clipping, norms of exact roots, the linear algebra) are synthesized and
+driven at representable inputs against the host itself.
 """
 
 import builtins
+import dataclasses
 import math
 import warnings
 import operator
@@ -20,6 +23,8 @@ import numpy as np
 import pytest
 from jaxtyping import Float64
 
+import holoso
+from holoso import FloatFormat
 from holoso._eel import lower
 from holoso._eel._lib import Array, Spelling, VariadicFunction, resolve
 from holoso._eel._lib._registry import (
@@ -43,8 +48,10 @@ from holoso._eel._lib._reductions import amax, amin, mean, prod, sum_
 from holoso._hir import BoolType, Const, FloatMul, Operator, const_value, make_const
 from holoso._hir._types import Signature
 
-from ._eeloracle import assert_hir_matches_reference
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, spd_matrix
+from ._eeloracle import assert_hir_matches_reference, expected_input_names
+from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, default_options, spd_matrix
+from ._refdrive import BoolLane, FloatLane, IntLane, drive
+from . import _options as lean
 from holoso._eel._lib._pow import pow_, pow_chain_float, pow_chain_int, pow_reciprocal
 from holoso._eel._lib._numpy import (
     polyval,
@@ -71,6 +78,10 @@ from holoso._eel._lib._numpy import (
 )
 
 _INF = float("inf")
+_FMT = FloatFormat(8, 36)
+_OPTIONS = dataclasses.replace(
+    default_options(_FMT), operator=dataclasses.replace(default_options(_FMT).operator, ffromint=lean.ffromint())
+)
 
 
 # Enumerated, so dropping a spelling or a domain fails here rather than going unnoticed.
@@ -369,40 +380,43 @@ def test_cross_stub_matches_numpy() -> None:
     assert ints.dtype == np.int64 and np.array_equal(ints, [0, 0, 1])
 
 
+def _model_against_host(
+    kernel: Callable[..., object], vectors: Sequence[_Row], reference: Callable[..., object] | None = None
+) -> list[tuple[str, object, object]]:
+    """
+    Every output of the synthesized kernel over `vectors`, paired by port with the host's answer (the kernel's own
+    unless a `reference` stands in), both as plain values; the inputs are representable, so the pairs are exact.
+    """
+    model = holoso.synthesize(kernel, _OPTIONS, name=kernel.__name__).numerical_model.elaborate()
+    inputs = tuple(expected_input_names(kernel))
+    pairs: list[tuple[str, object, object]] = []
+    for lane in drive(kernel.__name__, model, reference or kernel, inputs, [dict(row) for row in vectors], _FMT):
+        match lane:
+            case BoolLane(got=got_bool, want=want_bool):
+                pairs.append((lane.port, got_bool, want_bool))
+            case IntLane(got=got_int, want=want_int):
+                pairs.append((lane.port, int(got_int), want_int))
+            case FloatLane(got=got_float, want=want_float):
+                pairs.append((lane.port, float(got_float), want_float))
+    assert len(pairs) == len(vectors) * len(model.outputs)
+    return pairs
+
+
 def test_cross_inlining_matches_the_host() -> None:
-    def kernel(u: Float64[np.ndarray, "3"], v: Float64[np.ndarray, "3"]) -> Float64[np.ndarray, "3"]:
+    def kernel(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "1"]:
         return np.cross(u, v)
 
-    rng = np.random.default_rng(2718)
-    vectors = [
-        {"u_0": 1.0, "u_1": 0.0, "u_2": 0.0, "v_0": 0.0, "v_1": 1.0, "v_2": 0.0},
-        *(
-            {
-                name: float(value)
-                for name, value in zip(("u_0", "u_1", "u_2", "v_0", "v_1", "v_2"), rng.uniform(-3, 3, 6))
-            }
-            for _ in range(6)
-        ),
-    ]
-    assert assert_hir_matches_reference(
-        lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, kernel, vectors, label="cross"
-    ) == len(vectors)
-
-    def kernel2(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "1"]:
-        return np.cross(u, v)
-
-    def reference2(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "1"]:
+    def reference(u: Float64[np.ndarray, "2"], v: Float64[np.ndarray, "2"]) -> Float64[np.ndarray, "1"]:
         # numpy >= 2 removed the 2-vector form, so the reference is the scalar it reduces to, written out.
         return np.asarray([u @ np.array([v[1], -v[0]])])
 
-    vectors2 = [
+    vectors = [
         {"u_0": 1.0, "u_1": 0.0, "v_0": 0.0, "v_1": 1.0},
         {"u_0": 2.0, "u_1": -3.0, "v_0": 0.5, "v_1": 1.25},
         {"u_0": -1.5, "u_1": -1.5, "v_0": -1.5, "v_1": -1.5},
     ]
-    assert assert_hir_matches_reference(
-        lower(kernel2, DEFAULT_UNROLL_MAX_TRIPS).hir, reference2, vectors2, label="cross2"
-    ) == len(vectors2)
+    for port, got, want in _model_against_host(kernel, vectors, reference):
+        assert got == want, port
 
 
 def test_numpy2_linalg_spellings_match_the_host() -> None:
@@ -413,19 +427,12 @@ def test_numpy2_linalg_spellings_match_the_host() -> None:
         return np.linalg.trace(g) + w[0] * np.linalg.outer(u, v)[2][1]  # type: ignore[no-any-return]
 
     rng = np.random.default_rng(1234)
-    vectors = [
-        {
-            name: float(value)
-            for name, value in zip(
-                ("m_0_0", "m_0_1", "m_1_0", "m_1_1", "u_0", "u_1", "u_2", "v_0", "v_1", "v_2"),
-                rng.uniform(-2.0, 2.0, 10),
-            )
-        }
-        for _ in range(4)
+    names = ("m_0_0", "m_0_1", "m_1_0", "m_1_1", "u_0", "u_1", "u_2", "v_0", "v_1", "v_2")
+    vectors = [  # quarters, so every product and sum is exact
+        {name: int(value) / 4.0 for name, value in zip(names, rng.integers(-8, 9, len(names)))} for _ in range(4)
     ]
-    assert assert_hir_matches_reference(
-        lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, kernel, vectors, label="linalg_aliases"
-    ) == len(vectors)
+    for port, got, want in _model_against_host(kernel, vectors):
+        assert got == want, port
 
 
 def test_reduction_stubs_match_numpy() -> None:
@@ -510,23 +517,23 @@ def test_norm_inlining_matches_the_host() -> None:
             np.linalg.norm(v, -np.inf),
         )
 
-    rng = np.random.default_rng(1616)
-    vectors = [
+    vectors = [  # Pythagorean quadruples, so every root is exact
         {"v_0": 3.0, "v_1": -4.0, "v_2": 12.0},
         {"v_0": 0.0, "v_1": 0.0, "v_2": 0.0},
-        *({name: float(value) for name, value in zip(("v_0", "v_1", "v_2"), rng.uniform(-5, 5, 3))} for _ in range(5)),
+        {"v_0": 1.0, "v_1": 2.0, "v_2": -2.0},
+        {"v_0": -2.0, "v_1": 3.0, "v_2": 6.0},
+        {"v_0": 0.5, "v_1": -1.0, "v_2": 1.0},
     ]
-    assert assert_hir_matches_reference(
-        lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, kernel, vectors, label="norm"
-    ) == len(vectors)
+    for port, got, want in _model_against_host(kernel, vectors):
+        assert got == want, port
 
     def int_kernel(a: int, b: int) -> float:
         return np.linalg.norm(np.array([a, b]))  # type: ignore[no-any-return]  # int elements answer a float norm
 
-    int_vectors = [{"a": a, "b": b} for a, b in [(3, 4), (0, 0), (-5, 12), (10000, 10000)]]
-    assert assert_hir_matches_reference(
-        lower(int_kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, int_kernel, int_vectors, label="int_norm"
-    ) == len(int_vectors)
+    # The last squares overflow the machine word, so they must be taken as floats.
+    int_vectors = [{"a": a, "b": b} for a, b in [(3, 4), (0, 0), (-5, 12), (3000000, -4000000)]]
+    for port, got, want in _model_against_host(int_kernel, int_vectors):
+        assert got == want, port
 
 
 def test_minimum_maximum_inlining_matches_the_host() -> None:
@@ -536,9 +543,8 @@ def test_minimum_maximum_inlining_matches_the_host() -> None:
         return np.minimum(np.maximum(v, -1.0), 1.5)  # type: ignore[no-any-return]
 
     vectors = [{"v_0": a, "v_1": b} for a, b in [(0.0, 2.0), (-3.0, 1.5), (1.5, -1.0), (7.0, -7.0)]]
-    assert assert_hir_matches_reference(
-        lower(clamp2, DEFAULT_UNROLL_MAX_TRIPS).hir, clamp2, vectors, label="clamp2"
-    ) == len(vectors)
+    for port, got, want in _model_against_host(clamp2, vectors):
+        assert got == want, port
 
     def clamp22(m: Float64[np.ndarray, "2 2"]) -> Float64[np.ndarray, "2 2"]:
         return np.minimum(np.maximum(m, -1.0), 1.5)  # type: ignore[no-any-return]
@@ -547,9 +553,8 @@ def test_minimum_maximum_inlining_matches_the_host() -> None:
         {"m_0_0": 0.0, "m_0_1": 2.0, "m_1_0": -3.0, "m_1_1": 1.5},
         {"m_0_0": 7.0, "m_0_1": -7.0, "m_1_0": 0.5, "m_1_1": -0.5},
     ]
-    assert assert_hir_matches_reference(
-        lower(clamp22, DEFAULT_UNROLL_MAX_TRIPS).hir, clamp22, matrix_vectors, label="clamp22"
-    ) == len(matrix_vectors)
+    for port, got, want in _model_against_host(clamp22, matrix_vectors):
+        assert got == want, port
 
     def int_extrema(a: int, b: int) -> int:
         v = np.minimum(np.array([a, b]), np.array([3, -2]))
@@ -557,9 +562,8 @@ def test_minimum_maximum_inlining_matches_the_host() -> None:
         return w[0] * 100 + w[1]  # type: ignore[no-any-return]
 
     int_vectors = [{"a": a, "b": b} for a, b in [(0, 0), (5, -7), (-20, 4), (3, -2)]]
-    assert assert_hir_matches_reference(
-        lower(int_extrema, DEFAULT_UNROLL_MAX_TRIPS).hir, int_extrema, int_vectors, label="int_extrema"
-    ) == len(int_vectors)
+    for port, got, want in _model_against_host(int_extrema, int_vectors):
+        assert got == want, port
 
 
 def test_clip_stub_matches_numpy() -> None:
@@ -593,18 +597,16 @@ def test_clip_inlining_matches_the_host() -> None:
         {"v_0": a, "v_1": b, "c": c}
         for a, b, c in [(0.0, 2.0, 1.0), (-3.0, 1.5, 2.0), (1.5, -1.0, 0.5), (7.0, -7.0, 0.0)]
     ]
-    assert assert_hir_matches_reference(
-        lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, kernel, vectors, label="clip"
-    ) == len(vectors)
+    for port, got, want in _model_against_host(kernel, vectors):
+        assert got == want, port
 
     def int_kernel(a: int, b: int) -> int:
         w = np.clip(np.array([a, b]), -10, np.array([3, -2]))
         return w[0] * 100 + w[1]  # type: ignore[no-any-return]
 
     int_vectors = [{"a": a, "b": b} for a, b in [(0, 0), (5, -7), (-20, 4), (3, -2)]]
-    assert assert_hir_matches_reference(
-        lower(int_kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, int_kernel, int_vectors, label="int_clip"
-    ) == len(int_vectors)
+    for port, got, want in _model_against_host(int_kernel, int_vectors):
+        assert got == want, port
 
 
 def test_composite_stub_inlining_matches_the_host_at_binary64() -> None:

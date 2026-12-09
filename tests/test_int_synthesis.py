@@ -562,19 +562,13 @@ def shift_pair(x: int, n: int) -> tuple[int, int]:
 
 
 @pytest.fixture(scope="module")
-def shift_pair_sim() -> holoso.NumericalSimulator:
-    return _elaborate(shift_pair, "ShiftPair")
+def shift_pair_result() -> holoso.SynthesisResult:
+    return holoso.synthesize(shift_pair, _INT16, name="ShiftPair")
 
 
-def test_a_shift_answers_as_python_does_once_the_word_truncates_it(shift_pair_sim: holoso.NumericalSimulator) -> None:
-    """
-    The shifter clamps its count at the word, which is exactly where an unbounded shift stops saying anything new:
-    a right shift past the word is the sign fill CPython also gives, and a left shift past it drops every bit either
-    way. So CPython is the reference for every non-negative count, with only the left shift's wrap applied.
-    """
-    for x in (0, 1, -1, 5, -5, 12345, -12345, MIN, MAX):
-        for n in (0, 1, 3, 14, 15, 16, 17, 40):
-            assert _run(shift_pair_sim, x, n) == [_wrap(x << n), x >> n], (x, n)
+@pytest.fixture(scope="module")
+def shift_pair_sim(shift_pair_result: holoso.SynthesisResult) -> holoso.NumericalSimulator:
+    return shift_pair_result.numerical_model.elaborate()
 
 
 @pytest.mark.parametrize(
@@ -626,12 +620,16 @@ def _shift_pair_reference(x: int, n: int) -> list[int]:
     return [signed(ishl(x_bits, n_bits, 16), 16), signed(ishr(x_bits, n_bits, 16), 16)]
 
 
-def test_both_directions_of_one_operand_pair_time_share_one_shifter() -> None:
+def test_both_directions_of_one_operand_pair_time_share_one_shifter(shift_pair_result: holoso.SynthesisResult) -> None:
     """
     `x << n` and `x >> n` are two firings of the one module, told apart by its direction bit alone, so the pair costs
     a single shifter and one cycle over a single shift. A second instance buys that cycle back.
+
+    The shifter clamps its count at the word, which is exactly where an unbounded shift stops saying anything new: a
+    right shift past the word is the sign fill CPython also gives, and a left shift past it drops every bit either way.
+    So CPython is a second reference for every non-negative count, with only the left shift's wrap applied.
     """
-    shared = holoso.synthesize(shift_pair, _INT16, name="ShiftPairShared")
+    shared = shift_pair_result
     assert _modules(shared) == ["ishft"] and instance_count(shared.verilog_output.verilog, "ishft") == 1
     assert shared.latency == (4, 4)
     operators = dataclasses.replace(_INT16.operator, ishft=holoso.IShftOptions(instances=2))
@@ -642,7 +640,10 @@ def test_both_directions_of_one_operand_pair_time_share_one_shifter() -> None:
         sim = result.numerical_model.elaborate()
         for x in _SHIFT_OPERANDS:
             for n in _SHIFT_COUNTS:
-                assert _run(sim, x, n) == _shift_pair_reference(x, n), (x, n)
+                got = _run(sim, x, n)
+                assert got == _shift_pair_reference(x, n), (x, n)
+                if n >= 0:
+                    assert got == [_wrap(x << n), x >> n], (x, n)
 
 
 def shift_past_every_word(x: int) -> tuple[int, int]:
@@ -971,10 +972,6 @@ def negated_then_floored_to_int(x: float) -> int:
 
 def negated_crossing(x: float) -> int:
     return int(-x)
-
-
-def floored_for_two_readers(x: float) -> tuple[int, float]:
-    return int(math.floor(x)), math.floor(x) + 1.0
 
 
 def truncated_and_floored(x: float) -> tuple[int, int]:

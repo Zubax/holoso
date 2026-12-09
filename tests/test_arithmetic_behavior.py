@@ -663,16 +663,9 @@ def test_bounded_for_loop_unrolls_to_straight_line_bit_identical() -> None:
         assert (
             looped.bits == flat.bits
         ), f"unrolled loop != straight-line at x={x}: 0x{looped.bits:x} vs 0x{flat.bits:x}"
-
-
-def test_bounded_for_loop_polynomial_matches_reference() -> None:
-    # An independent float64 reference backs up the reference-free bit-identical check above; at these operands every
-    # partial result is exact in the format, so the two must agree exactly.
-    sim = _sim(_horner_loop, "horner_ref")
-    for x in (-2.0, -0.5, 0.5, 1.0, 1.5, 2.0):
-        got = float(sim.run(FMT.encode(x))[0])
+        # An independent float64 reference: at these operands every partial result is exact in the format.
         want = (((1.0 * x + 1.0) * x + 1.0) * x + 1.0) * x + 1.0
-        assert got == want, f"horner x={x}: {got} vs {want}"
+        assert float(looped) == want, f"horner x={x}: {float(looped)} vs {want}"
 
 
 _TINY = math.ldexp(1.0, -1022)  # module scope: a kernel resolves module-level constants, not enclosing locals

@@ -3,8 +3,9 @@ Statically-shaped matrix/vector support: the `@` operator, elementwise aggregate
 subscripts, jaxtyping-annotated parameters/returns, matrix state, and ndarray module constants. Structure
 is checked through the public synthesis artifacts (ports, latency, emitted Verilog, residual
 `frontend_ir`); numerical behavior is checked black-box through the public API against numpy executing the very
-same kernel. The binding-time tests pinning what folds statically stay on the lowered HIR, and the FMA tests keep
-a compact MIR population sentinel for the exact operation count that module pooling erases from the Verilog.
+same kernel. The FMA tests count the firings the emitted microcode lists, since an operator is one module however many
+times it fires. The magnitude test alone keeps a MIR population sentinel: its kernel holds both an integer and a float
+adder, and the microcode spells their sums alike.
 """
 
 import dataclasses
@@ -24,12 +25,11 @@ import holoso
 from holoso import FAddOptions, FloatFormat
 from holoso._eel import lower
 from holoso._mir import MirOperation, MirOptions, lower as lower_to_mir
-from holoso._operators import FMaxPrimitive, FMinPrimitive
 
 from ._examples import _FUSION_ACCEL_CAL, _FUSION_GYRO_CAL, ImuFusion
 from ._modelref import default_mir, default_options, mir_options, hardware_name, unit_roundoff, DEFAULT_UNROLL_MAX_TRIPS
 from ._modelref import instantiated_modules
-from ._public import knob_table, landings, strip_locations
+from ._public import instance_count, issues, knob_table, landings, strip_locations
 from . import _options as lean
 
 # Wide enough that the model's arithmetic coincides with float64 up to the final rounding, so kernels can be compared
@@ -129,6 +129,18 @@ _DEEP_WITH_FFMA = _with_operators(
 )
 
 
+def _pinned(fn: Callable[..., object], options: holoso.Options) -> holoso.SynthesisResult:
+    """
+    A build whose firings are read. The register allocator decides the order in which a commutative firing reads its
+    operands, which the microcode spells, so its effort is pinned.
+    """
+    return holoso.synthesize(fn, dataclasses.replace(options, regalloc_effort=0), name="kernel")
+
+
+def _issued(result: holoso.SynthesisResult) -> list[str]:
+    return sorted(tap for firing in issues(result.verilog_output.verilog) for tap in firing)
+
+
 def _mnemonic_counts(fn: Callable[..., object], ops: MirOptions) -> dict[str, int]:
     mir = lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, ops)
     counts: dict[str, int] = {}
@@ -202,7 +214,6 @@ def test_matmul_shapes_and_port_layout() -> None:
 
 
 def test_dot_product_fuses_pairs_of_terms_and_sums_them_as_a_tree() -> None:
-    # The MIR counts pin the shape since pooling erases operation counts from the Verilog.
     def dot(v: Float64[np.ndarray, "4"], w: Float64[np.ndarray, "4"]) -> float:
         return v @ w  # type: ignore[no-any-return]
 
@@ -212,12 +223,16 @@ def test_dot_product_fuses_pairs_of_terms_and_sums_them_as_a_tree() -> None:
     def int_dot(a: int, b: int, c: int, d: int) -> int:
         return np.array([a, b]) @ np.array([c, d])  # type: ignore[no-any-return]
 
-    assert _mnemonic_counts(dot, mir_options(_WITH_FFMA)) == {"fmul": 2, "ffma": 2, "fadd": 1}
-    assert _mnemonic_counts(dot, default_mir(_FMT)) == {"fmul": 4, "fadd": 3}
-    assert _mnemonic_counts(odd, mir_options(_WITH_FFMA)) == {"fmul": 2, "ffma": 3, "fadd": 1}
-    assert _mnemonic_counts(int_dot, mir_options(_WITH_FFMA)) == {"imuls": 2, "iadds": 1}
+    fused = _pinned(dot, _WITH_FFMA)
+    assert _issued(fused) == ["r+r", "r×r", "r×r", "r×r+r", "r×r+r"]
+    assert _issued(_pinned(dot, default_options(_FMT))) == ["r+r"] * 3 + ["r×r"] * 4
+    assert _issued(_pinned(odd, _WITH_FFMA)) == ["r+r", "r×r", "r×r", "r×r+r", "r×r+r", "r×r+r"]
+    integer = _pinned(int_dot, _WITH_FFMA)
+    assert _issued(integer) == ["r+r", "r×r", "r×r"]
+    assert instance_count(integer.verilog_output.verilog, "imuls") == 1
+    assert instance_count(integer.verilog_output.verilog, "iadds") == 1
 
-    residual = strip_locations(holoso.synthesize(dot, _WITH_FFMA, name="kernel").frontend_ir[-1])
+    residual = strip_locations(fused.frontend_ir[-1])
     assert "    %1: float = intrinsic ffma(v_1, w_1, %0)\n" in residual
     assert "    %3: float = intrinsic ffma(v_3, w_3, %2)\n" in residual
     assert "    %4: float = intrinsic fadd(%1, %3)\n" in residual
@@ -261,9 +276,10 @@ def test_a_dot_product_is_fused_where_the_same_sum_written_apart_is_not() -> Non
     def apart(v: Float64[np.ndarray, "3"], w: Float64[np.ndarray, "3"]) -> tuple[float, float, float]:
         return v[0] * w[0] + v[1] * w[1] + v[2] * w[2], v[0] * w[0], v[1] * w[1]
 
-    assert _mnemonic_counts(observed, mir_options(_WITH_FFMA)) == {"fmul": 2, "ffma": 2}
-    assert _mnemonic_counts(apart, mir_options(_WITH_FFMA)) == {"fmul": 3, "fadd": 2}
-    observed_sim = holoso.synthesize(observed, _WITH_FFMA, name="observed").numerical_model.elaborate()
+    observed_result = _pinned(observed, _WITH_FFMA)
+    assert _issued(observed_result) == ["r×r", "r×r", "r×r+r", "r×r+r"]
+    assert _issued(_pinned(apart, _WITH_FFMA)) == ["r+r", "r+r", "r×r", "r×r", "r×r"]
+    observed_sim = observed_result.numerical_model.elaborate()
     spelled_sim = holoso.synthesize(spelled, _WITH_FFMA, name="spelled").numerical_model.elaborate()
     rng = np.random.default_rng(7)
     for _ in range(50):
@@ -279,8 +295,9 @@ def test_a_degrading_coefficient_of_a_dot_product_takes_the_scaler_with_ffma() -
     # exact, and the product by its significand stays fused; left as one constant, the kernel would be refused.
     fmt = FloatFormat(6, 18)
     options = _with_operators(default_options(fmt), ffma=lean.ffma())
-    assert _mnemonic_counts(dot, mir_options(options)) == {"fmul_ilog2": 1, "ffma": 2}
-    built = holoso.synthesize(dot, options, name="degrading").numerical_model.elaborate()
+    result = _pinned(dot, options)
+    assert _issued(result) == ["r×2^c", "r×c+r", "r×c+r"]
+    built = result.numerical_model.elaborate()
 
     fma = zkf.Fma(fmt=fmt, wmultiplier=lean.WMULTIPLIER)
     fraction, exponent = math.frexp(1e-10)
@@ -299,8 +316,9 @@ def test_a_term_cancels_across_a_constant_dot_product_with_ffma() -> None:
     # `x[0]` cancels across the dot product and the subtraction, leaving the one product. Left fused, the sum would
     # round `x[0] + 1e-3*x[1]` to the digits of `x[0]` and answer 0.0009765625 here.
     binary32 = _with_operators(default_options(FloatFormat(8, 24)), ffma=lean.ffma())
-    assert _mnemonic_counts(cancelling, mir_options(binary32)) == {"fmul": 1}
-    model = holoso.synthesize(cancelling, binary32, name="cancelling").numerical_model.elaborate()
+    result = _pinned(cancelling, binary32)
+    assert _issued(result) == ["r×c"]
+    model = result.numerical_model.elaborate()
     assert _run(model, np.array([1000.0, 1.0]))[0] == float(np.float32(1e-3))
 
 
@@ -421,7 +439,8 @@ def test_readonly_ndarray_attribute_element_folds_a_branch() -> None:
 
 def test_sliced_and_transposed_constant_folds_in_static_position() -> None:
     # Regression: the static evaluator must fold every constant-array operation the value lowerer supports -- including
-    # slicing and transpose -- or a statically-known guard reads as dynamic and creates a spurious state slot.
+    # slicing and transpose -- or a statically-known guard reads as dynamic and creates a spurious state slot, which
+    # the public attribute `y` would surface as a `state_y` port.
     @dataclasses.dataclass
     class WithSlice:
         y: float
@@ -432,9 +451,9 @@ def test_sliced_and_transposed_constant_folds_in_static_position() -> None:
             self.y = a  # statically dead
             return self.y
 
-    hir_slice = lower(WithSlice(0.0).step, DEFAULT_UNROLL_MAX_TRIPS).hir
-    assert [s.name for s in hir_slice.state_slots] == []
-    assert [o.name for o in hir_slice.outputs] == ["out_0"]
+    with_slice = _synth(WithSlice(0.0).step)
+    assert [port.name for port in with_slice.output_ports] == ["out_0"]
+    assert float(with_slice.numerical_model.elaborate().run(3.0)[0]) == 6.0
 
     @dataclasses.dataclass
     class WithTranspose:
@@ -445,9 +464,9 @@ def test_sliced_and_transposed_constant_folds_in_static_position() -> None:
                 self.y = a  # statically dead
             return a
 
-    hir_t = lower(WithTranspose(0.0).step, DEFAULT_UNROLL_MAX_TRIPS).hir
-    assert [s.name for s in hir_t.state_slots] == []
-    assert [o.name for o in hir_t.outputs] == ["out_0"]
+    with_transpose = _synth(WithTranspose(0.0).step)
+    assert [port.name for port in with_transpose.output_ports] == ["out_0"]
+    assert float(with_transpose.numerical_model.elaborate().run(3.0)[0]) == 3.0
 
     @dataclasses.dataclass
     class WithFlatten:
@@ -459,9 +478,9 @@ def test_sliced_and_transposed_constant_folds_in_static_position() -> None:
             self.y = a  # statically dead
             return self.y
 
-    hir_f = lower(WithFlatten(0.0).step, DEFAULT_UNROLL_MAX_TRIPS).hir
-    assert [s.name for s in hir_f.state_slots] == []
-    assert [o.name for o in hir_f.outputs] == ["out_0"]
+    with_flatten = _synth(WithFlatten(0.0).step)
+    assert [port.name for port in with_flatten.output_ports] == ["out_0"]
+    assert float(with_flatten.numerical_model.elaborate().run(3.0)[0]) == 6.0
 
     def via_identity(a: float) -> float:
         if np.asarray(_GATE_CONST2)[0, 1] > 0.0:  # array-identity wrapper then index, statically true
@@ -834,9 +853,8 @@ def test_float_extrema_reductions_across_spellings() -> None:
     for vec in (np.array([1.5, -2.0, 8.25, 0.5]), np.array([-1.0, -1.0, -3.5, -0.25])):
         _assert_python_matches_holoso(extrema, vec, options=options)
     # The extrema must reach the comparator's sort, not a compare/select fallback.
-    mir = lower_to_mir(lower(extrema, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options))
-    primitives = {type(node.primitive) for node in mir.nodes.values() if isinstance(node, MirOperation)}
-    assert primitives == {FMinPrimitive, FMaxPrimitive}
+    verilog = holoso.synthesize(extrema, options, name="kernel").verilog_output.verilog
+    assert {tap for firing in issues(verilog) for tap in firing} == {"max(r,r)", "min(r,r)"}
 
 
 def test_sum_and_mean_reductions_across_spellings() -> None:
@@ -1168,10 +1186,13 @@ def test_polyval_is_a_horner_chain_of_fused_multiply_adds() -> None:
         return np.polyval(np.array([a, b, c]), x)  # type: ignore[return-value]
 
     # The zero seed folds away entirely, its step being an fma by zero.
-    assert _mnemonic_counts(kernel, mir_options(_WITH_FFMA)) == {"ffma": 3}
-    assert _mnemonic_counts(kernel, default_mir(_FMT)) == {"fmul": 3, "fadd": 3}
-    assert _mnemonic_counts(over_array, mir_options(_WITH_FFMA)) == {"ffma": 4}
-    assert _mnemonic_counts(int_poly, mir_options(_WITH_FFMA)) == {"imuls": 2, "iadds": 2}
+    assert _issued(_pinned(kernel, _WITH_FFMA)) == ["r×r+r"] * 3
+    assert _issued(_pinned(kernel, default_options(_FMT))) == ["r+r"] * 3 + ["r×r"] * 3
+    assert _issued(_pinned(over_array, _WITH_FFMA)) == ["r×r+r"] * 4
+    integer = _pinned(int_poly, _WITH_FFMA)
+    assert _issued(integer) == ["r+r"] * 2 + ["r×r"] * 2
+    assert instance_count(integer.verilog_output.verilog, "imuls") == 1
+    assert instance_count(integer.verilog_output.verilog, "iadds") == 1
     _assert_python_matches_holoso(kernel, np.array([2.0, -1.0, 0.5, 3.0]), 1.5, options=_WITH_FFMA)
     _assert_python_matches_holoso(over_array, np.array([1.0, -2.0, 0.5]), np.array([0.5, -3.0]), options=_WITH_FFMA)
 
@@ -1360,22 +1381,26 @@ def test_np_cross_is_kahans_difference_of_products() -> None:
         return r[0], r[1], r[2]
 
     # Without the operator the recovered rounding error is nothing, and over integers this is the integer difference.
-    assert _mnemonic_counts(cross, mir_options(_WITH_FFMA)) == {"fmul": 3, "ffma": 6, "fadd": 3}
-    assert _mnemonic_counts(cross, default_mir(_FMT)) == {"fmul": 6, "fadd": 3}
-    assert _mnemonic_counts(int_cross, mir_options(_WITH_FFMA)) == {"imuls": 6, "iadds": 3}
+    fused = _pinned(cross, _WITH_FFMA)
+    assert _issued(fused) == ["-r×r+r"] * 3 + ["r+r"] * 3 + ["r×r"] * 3 + ["r×r+-r"] * 3
+    assert _issued(_pinned(cross, default_options(_FMT))) == ["r+-r"] * 3 + ["r×r"] * 6
+    integer = _pinned(int_cross, _WITH_FFMA)
+    assert _issued(integer) == ["r-r"] * 3 + ["r×r"] * 6
+    assert instance_count(integer.verilog_output.verilog, "imuls") == 1
+    assert instance_count(integer.verilog_output.verilog, "iadds") == 1
     _assert_python_matches_holoso(cross, np.array([1.5, -2.0, 0.25]), np.array([0.5, 4.0, -8.0]), options=_WITH_FFMA)
-    sim = holoso.synthesize(int_cross, _WITH_FFMA, name="int_cross").numerical_model.elaborate()
+    sim = integer.numerical_model.elaborate()
     got = [value for value in sim.run(3, -7, 5, 2, 11, -4) if isinstance(value, holoso.IntValue)]
     assert [int(value) for value in got] == np.cross([3, -7, 5], [2, 11, -4]).tolist()
 
     # What fusing one product alone gets wrong: a vector's product with itself, and a nearly parallel pair.
-    fused = holoso.synthesize(cross, _WITH_FFMA, name="kahan_cross").numerical_model.elaborate()
+    fused_sim = fused.numerical_model.elaborate()
     u = np.array([float(_FMT.encode(x)) for x in (1.1, 0.3, 7.7)])
-    assert _run(fused, u, u).tolist() == [0.0, 0.0, 0.0]
+    assert _run(fused_sim, u, u).tolist() == [0.0, 0.0, 0.0]
     nearly_parallel = u * (1.0 + 2.0**-30) + np.array([2.0**-40, 0.0, -(2.0**-41)])
     v = np.array([float(_FMT.encode(float(x))) for x in nearly_parallel])
     exact = [Fraction(u[i]) * Fraction(v[j]) - Fraction(u[j]) * Fraction(v[i]) for i, j in ((1, 2), (2, 0), (0, 1))]
-    for got_component, want in zip(_run(fused, u, v).tolist(), exact):
+    for got_component, want in zip(_run(fused_sim, u, v).tolist(), exact):
         assert abs(Fraction(got_component) - want) <= 2 * Fraction(unit_roundoff(_FMT)) * abs(want), float(want)
 
 
@@ -1402,10 +1427,13 @@ def test_np_linalg_inv_eliminates_by_fused_multiply_adds() -> None:
     def inv2(m: Float64[np.ndarray, "2 2"]) -> Float64[np.ndarray, "2 2"]:
         return np.linalg.inv(m)
 
-    # Each elimination step is `row - factor*pivot_row`, one firing with the fused operator and two without.
-    shared = {"fcmp": 1, "SelectPrimitive": 6, "fdivsqrt": 5}
-    assert _mnemonic_counts(inv2, mir_options(_WITH_FFMA)) == {**shared, "ffma": 5}
-    assert _mnemonic_counts(inv2, default_mir(_FMT)) == {**shared, "fmul": 5, "fadd": 5}
+    # Each elimination step is `row - factor*pivot_row`, one firing with the fused operator and two without. The pivot
+    # swap is one comparison and six selects either way.
+    fused, apart = _pinned(inv2, _WITH_FFMA), _pinned(inv2, default_options(_FMT))
+    assert _issued(fused) == ["-r×r+r"] * 5 + ["r/r"] * 5 + ["|r|>|r|"]
+    assert _issued(apart) == ["r+-r"] * 5 + ["r/r"] * 5 + ["r×r"] * 5 + ["|r|>|r|"]
+    for result in (fused, apart):
+        assert sum("?" in landing for landing in landings(result.verilog_output.verilog)) == 6
     _assert_python_matches_holoso(inv2, np.array([[0.0, 1.0], [1.0, 0.0]]), options=_WITH_FFMA)
     _assert_python_matches_holoso(inv2, np.array([[4.0, 1.0], [-2.0, 3.0]]), options=_WITH_FFMA)
 

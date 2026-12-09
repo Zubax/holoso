@@ -1,12 +1,10 @@
 """
 Desugarer behavior pins: name classification, evaluation-order materialization, and guarded conditional shapes.
 Assertions are on the canonical printed Eel text — the desugarer's public contract — observed through the public
-`frontend_ir[0]` artifact wherever the kernel synthesizes; kernels the pipeline refuses for reasons unrelated to the
-printed shape under test (sequence parameter annotations, out-of-word literals, unbound reads) pin the same text on
-the direct desugar dump.
+`frontend_ir[0]` artifact.
 """
 
-import inspect
+import dataclasses
 import types
 from collections.abc import Callable
 
@@ -14,8 +12,6 @@ import numpy as np
 from jaxtyping import Float64
 
 import holoso
-from holoso._eel._desugar import desugar
-from holoso._eel._print import print_eel
 
 from ._public import strip_locations
 from . import _options as lean
@@ -36,21 +32,6 @@ def _text(target: object) -> str:
 
 def _lines(target: object) -> list[str]:
     return _text(target).splitlines()
-
-
-def _fn(target: object) -> types.FunctionType:
-    fn = target.__func__ if inspect.ismethod(target) else target
-    assert isinstance(fn, types.FunctionType)
-    return fn
-
-
-def _desugared_text(target: object) -> str:
-    """For the kernels the pipeline refuses for reasons unrelated to the printed shape under test."""
-    return print_eel(desugar(_fn(target)))
-
-
-def _desugared_lines(target: object) -> list[str]:
-    return _desugared_text(target).splitlines()
 
 
 def test_closure_shadowed_by_module_global_is_free() -> None:
@@ -108,11 +89,13 @@ def test_assert_captured_cellvar_is_still_local() -> None:
 
 
 def test_assert_only_binding_is_local_not_global() -> None:
-    def kernel() -> float:
+    def kernel(x: float) -> float:
         assert (w := 1.0) > 0.0
-        return w
+        if False:
+            return w
+        return x
 
-    text = _desugared_text(kernel)  # synthesize refuses the unrelated unbound read of the assert-only binding
+    text = _text(kernel)
     assert "return w" in text
     assert "env w" not in text
 
@@ -178,30 +161,52 @@ def test_multi_target_assignment_uses_one_temp() -> None:
     assert any(line.strip() == "b = %0" for line in lines)
 
 
-def test_mixed_multi_target_index_reads_new_binding() -> None:
-    def kernel(t: list[float], i: int) -> None:
-        i = t[i] = i + 1
+def _temp(lines: list[str], expression: str) -> str:
+    """The temporary the one statement computing `expression` binds."""
+    (temp,) = [line.removesuffix(f" = {expression}") for line in lines if line.endswith(f" = {expression}")]
+    assert temp.startswith("%")
+    return temp
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
-    assert lines.index("i = %0") < lines.index("t[i] = %0")  # the store's index read sees the rebound i
+
+def test_mixed_multi_target_index_reads_new_binding() -> None:
+    def kernel() -> tuple[int, Float64[np.ndarray, "3"]]:
+        t = np.zeros(3)
+        i = 0
+        i = t[i] = i + 1
+        return i, t
+
+    result = holoso.synthesize(kernel, _OPTIONS, name="k")
+    lines = [line.strip() for line in strip_locations(result.frontend_ir[0]).splitlines()]
+    value = _temp(lines, "i + 1")
+    assert lines.index(f"i = {value}") < lines.index(f"t[i] = {value}")  # the store's index read sees the rebound i
+    i, t = kernel()
+    assert [float(v) for v in result.numerical_model.elaborate().run()] == [i, *t]
 
 
 def test_plain_store_evaluates_value_before_index() -> None:
-    def kernel(t: list[float], i: int, v: float) -> None:
+    def kernel(v: float) -> Float64[np.ndarray, "3"]:
+        t = np.zeros(3)
+        i = 0
         t[i + 1] = v + 1.0
+        return t
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
-    assert lines.index("%0 = v + 1.0") < lines.index("%1 = i + 1")
-    assert "t[%1] = %0" in lines
+    lines = [line.strip() for line in _lines(kernel)]
+    value, index = _temp(lines, "v + 1.0"), _temp(lines, "i + 1")
+    assert lines.index(f"{value} = v + 1.0") < lines.index(f"{index} = i + 1")
+    assert f"t[{index}] = {value}" in lines
 
 
 def test_aug_store_evaluates_index_before_value() -> None:
-    def kernel(t: list[float], i: int, v: float) -> None:
+    def kernel(v: float) -> Float64[np.ndarray, "3"]:
+        t = np.zeros(3)
+        i = 0
         t[i + 1] += v + 1.0
+        return t
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
-    assert lines.index("%0 = i + 1") < lines.index("mark !0") < lines.index("%1 = v + 1.0")
-    assert "t[%0] += %1 !0" in lines
+    lines = [line.strip() for line in _lines(kernel)]
+    index, value = _temp(lines, "i + 1"), _temp(lines, "v + 1.0")
+    assert lines.index(f"{index} = i + 1") < lines.index("mark !0") < lines.index(f"{value} = v + 1.0")
+    assert f"t[{index}] += {value} !0" in lines
 
 
 def test_attribute_aug_store() -> None:
@@ -286,12 +291,12 @@ def test_multi_target_atomic_rhs_still_evaluates_once() -> None:
         t, second = out = t  # type: ignore[assignment]  # noqa: F841
         return out
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
+    result = holoso.synthesize(kernel, _OPTIONS, name="k")
+    lines = [line.strip() for line in strip_locations(result.frontend_ir[0]).splitlines()]
     assert "%0 = t" in lines  # the atomic RHS is captured before the first target rebinds t
     assert "t, second = %0" in lines
     assert "out = %0" in lines
-    model = holoso.synthesize(kernel, _OPTIONS, name="k").numerical_model.elaborate()
-    assert [float(v) for v in model.run(3.0, 7.0)] == [3.0, 7.0]
+    assert [float(v) for v in result.numerical_model.elaborate().run(3.0, 7.0)] == [3.0, 7.0]
 
 
 # fmt: off
@@ -329,7 +334,7 @@ def test_single_target_unpack_prints_distinctly() -> None:
         (x,) = t
         return x
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
+    lines = [line.strip() for line in _lines(kernel)]
     assert "x, = t" in lines  # must not print identically to the plain assignment `x = t`
 
 
@@ -337,7 +342,9 @@ def test_huge_integer_literals_print_without_a_digit_limit() -> None:
     def kernel() -> int:
         return 0x1_0000_0000_0000_0000_0000  # past 64 bits: prints hex, immune to the CPython repr digit cap
 
-    assert "0x100000000000000000000" in _desugared_text(kernel)  # synthesize refuses the out-of-word literal
+    result = holoso.synthesize(kernel, dataclasses.replace(_OPTIONS, wint_min=82), name="k")
+    assert "0x100000000000000000000" in strip_locations(result.frontend_ir[0])
+    assert [int(v) for v in result.numerical_model.elaborate().run()] == [2**80]
 
 
 def test_nonfinite_float_literal_prints_unambiguously() -> None:
@@ -369,7 +376,7 @@ def test_a_tuple_subscript_of_one_axis_or_none_prints_as_the_tuple_it_is() -> No
         return m[1,], m[()], m[2][0]
 
     # `m[1,]` is a multi-axis read and `m[1]` a plain one, so the printed forms must differ as the sources do.
-    lines = [line.strip() for line in _desugared_lines(kernel)]
+    lines = [line.strip() for line in _lines(kernel)]
     assert "%0 = m[1,]" in lines
     assert "%1 = m[()]" in lines
     assert "%2 = m[2][0]" in lines
@@ -382,7 +389,7 @@ def test_a_tuple_subscript_store_prints_as_the_tuple_it_is() -> None:
         m[1,][0] = x
         return float(m[0, 1] + m[1, 0])
 
-    lines = [line.strip() for line in _desugared_lines(kernel)]
+    lines = [line.strip() for line in _lines(kernel)]
     assert any(line.startswith("m[()][") and line.endswith("] = x") for line in lines), lines
     assert any(line.startswith("m[") and ",][" in line for line in lines), lines
 

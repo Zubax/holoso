@@ -311,8 +311,11 @@ method, just as calling the instance would invoke it, even when `__call__` is a 
 the compilation target is resolved exactly as a callee inside a kernel would be. The live-out of a state slot costs a
 register only if a later transaction reads the slot, so an attribute that nothing reads holds no state. A public
 attribute, one whose path contains no name starting with an underscore, is also an output of the module, so it keeps its
-port and the computation that feeds it. A private attribute that nothing reads costs nothing at all. If every return
-site returns the value of the same public attribute, the return value shares that attribute's port.
+port and the computation that feeds it. A private attribute that nothing reads costs nothing at all. A slot that no path
+writes holds its reset value forever, which the front end cannot always see: the only write may sit in a branch that the
+optimizer later proves never runs. Every read of such a slot is therefore its reset value, so it costs no register, and
+a public one keeps its port, driven by that constant. If every return site returns the value of the same public
+attribute, the return value shares that attribute's port.
 
 ## Types
 

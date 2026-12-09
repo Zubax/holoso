@@ -15,10 +15,7 @@ import pytest
 
 import holoso
 from holoso import OperatorOptions, Options
-from holoso._eel import lower
-from holoso._hir._evaluate import HirEvaluator
 from . import _options as lean
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
 
 _OPTIONS = Options(
     operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(), fmul_ilog2=lean.fmul_ilog2()), wmultiplier=18
@@ -93,9 +90,10 @@ def test_generated_units_are_kept_apart() -> None:
 def test_a_long_lookup_chain_stays_within_the_recursion_limit() -> None:
     arms = "".join(f"    {'elif' if i else 'if'} code == {i}:\n        return {3 * i + 100}\n" for i in range(400))
     fn = _define(f"def _generated(code: int) -> int:\n{arms}    return -1\n")
-    evaluator = HirEvaluator(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir)
+    options = Options(operator=OperatorOptions(), wmultiplier=18)
+    sim = holoso.synthesize(fn, options, name="gen_lookup").numerical_model.elaborate()
     for code in (-1, 0, 200, 399, 400):
-        assert evaluator.run(code) == [fn(code)]
+        assert int(sim.run(code)[0]) == fn(code), code
 
 
 _DATACLASS = """from dataclasses import dataclass

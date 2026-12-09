@@ -3,21 +3,18 @@ Public-API, black-box behavioral tests for the cross-block-overlap / cycle-model
 
 Every test here drives the compiler ONLY through the public API: `holoso.synthesize(fn, ops) -> SynthesisResult`,
 then `result.numerical_model.elaborate() -> NumericalSimulator`, then exercises the simulator
-(`run` / `reset` / `set_inputs` / `tick` / `in_ready` / `out_valid` / `output_values` and the typed
-`inputs` / `outputs` metadata). Assertions are on OBSERVABLE behavior only -- output values against a Python
-reference (floats within a reduced-precision tolerance, bools exact), multi-transaction persistent-state correctness,
-and the in_ready/out_valid handshake under back-pressure. No internal LIR structure is inspected, so these survive a
-deep refactor of the schedule, register allocation, or block layout. The white-box twins that pin the corners actually
-trigger live in test_schedule.py / test_cosim.py; this is the complementary black-box layer.
+(`run` / `reset` / `set_inputs` / `tick` / `in_ready` / `out_valid` / `output_values`). Assertions are on OBSERVABLE
+behavior only -- output values against a Python reference (floats within a reduced-precision tolerance, bools exact),
+multi-transaction persistent-state correctness, and the in_ready/out_valid handshake under back-pressure. No internal
+LIR structure is inspected, so these survive a deep refactor of the schedule, register allocation, or block layout.
+The white-box twins that pin the corners actually trigger live in test_schedule.py / test_cosim.py; this is the
+complementary black-box layer.
 
 The genuine gaps these fill (the white-box twins and the stateless overlap kernels are covered elsewhere):
   - cross-block software pipelining carrying PERSISTENT STATE across many transactions, including back-pressure;
   - the model-level handshake under sustained back-pressure (the cosim has it; nothing exercised it via `tick` alone);
-  - a two-deep shift register (non-coalesced copy slots) over many transactions plus `reset` (model path; cosim-only
-    before);
   - nested diamonds (pure -> select, and division-bearing -> real branch) and a mixed select+branch kernel, checked by
     output value rather than by HIR block counts;
-  - multi-output mixed float+bool I/O with the typed-port metadata read from the elaborated simulator;
   - slots installed at the accepted-output edge from a Ret block that computes nothing.
 """
 
@@ -28,9 +25,7 @@ import pytest
 
 import holoso
 from holoso import (
-    BoolType,
     FloatFormat,
-    FloatType,
     OperatorOptions,
     Options,
 )
@@ -48,6 +43,7 @@ from ._modelref import (
     within,
 )
 from . import _options as lean
+from ._examples import LatchingFaultRegister
 
 FMT = FloatFormat(6, 18)
 
@@ -162,49 +158,21 @@ def test_backpressure_holds_output_and_advances_state_once_through_overlap() -> 
         assert _close(got, want), f"vector={vector} stall={2 * index}: {got} vs {want}"
 
 
-def test_run_drains_partial_overlap_transaction_before_presenting_new_inputs() -> None:
-    # The drain-before-present ordering on the overlapping stateful kernel: a transaction accepted by a partial manual
-    # `tick` must complete with its OWN latched inputs (advancing state) before `run` presents the next inputs, so
-    # the carried accumulator must reflect BOTH the drained transaction and the freshly-run one.
+def test_run_drains_partial_overlap_transaction_before_accepting_new_inputs() -> None:
+    # A transaction accepted by a partial manual `tick` completes on its own latched inputs and advances the state
+    # before `run` accepts the next one. Every value here is dyadic and every divisor a power of two, so the carried
+    # accumulator is exact.
     simulator = holoso.synthesize(
         _OverlapAccumulator().__call__, _ops(), name="overlap_drain"
     ).numerical_model.elaborate()
     reference = _OverlapAccumulator()
-    assert _close(float(simulator.run(1.0, 2.0, 0.5)[0]), reference(1.0, 2.0, 0.5))
+    assert float(simulator.run(1.0, 2.0, 0.5)[0]) == reference(1.0, 2.0, 0.5)
     simulator.set_inputs(3.0, 1.0, 2.0)
     simulator.tick(in_valid=True, out_ready=False)  # accept (3, 1, 2); it is now in flight, in_ready is False
     assert not simulator.in_ready
     reference(3.0, 1.0, 2.0)  # the drained transaction advances the reference state too (its output is discarded)
     want = reference(0.5, 4.0, 1.0)  # the transaction run() actually returns
-    got = float(simulator.run(0.5, 4.0, 1.0)[0])
-    assert _close(got, want), f"drain ordering: {got} vs {want}"
-
-
-def test_two_deep_shift_register_delays_by_two_and_resets() -> None:
-    # The copy slots advance once per accepted transaction, so the output stream is the input stream delayed by two
-    # (exact: every value is representable and only copied, never arithmetically combined). reset reloads both slots
-    # to their snapshot, so the delay line restarts emitting the reset value for two samples.
-    class ShiftRegister2:
-        """Two-deep delay line: returns the input from two transactions ago. Both slots are non-coalesced copy slots."""
-
-        def __init__(self) -> None:
-            self._a = 0.0
-            self._b = 0.0
-
-        def __call__(self, x: float) -> float:
-            out = self._b
-            self._b = self._a
-            self._a = x
-            return out
-
-    simulator = holoso.synthesize(ShiftRegister2().__call__, _ops(), name="shift2").numerical_model.elaborate()
-    reference = ShiftRegister2()
-    for x in [1.0, 2.0, 3.0, 4.0, 5.0, -1.0, -2.0, 0.5]:
-        assert float(simulator.run(x)[0]) == reference(x), f"delay mismatch at x={x}"
-    simulator.reset()
-    fresh = ShiftRegister2()
-    for x in [7.0, 8.0, 9.0, 10.0]:
-        assert float(simulator.run(x)[0]) == fresh(x), f"post-reset mismatch at x={x}"
+    assert float(simulator.run(0.5, 4.0, 1.0)[0]) == want
 
 
 def test_nested_pure_diamond_output_matches_reference() -> None:
@@ -354,95 +322,21 @@ def test_diamond_inside_loop_output_matches_reference() -> None:
         assert _close(got, want, op_count=8 * max(1, int(n))), f"x={x} n={n}: {got} vs {want}"
 
 
-# Unlike the existing typed-port test (which reads metadata from the handle), this reads it from the simulator's view.
-
-
-def test_multi_output_mixed_io_metadata_and_values() -> None:
-    def multi_io(flag: bool, x: float, y: float) -> tuple[bool, float, float]:
-        # A boolean input gating a division branch, a tuple return mixing a bool and two floats: the divisor y*y + 1 is
-        # structurally nonzero, so the flag-true arm is always valid.
-        inside = flag and (x > y)
-        if flag:
-            d = x / (y * y + 1.0)
-        else:
-            d = x - y
-        return inside, d, x + y
-
-    simulator = holoso.synthesize(multi_io, _ops(), name="multi_io").numerical_model.elaborate()
-    assert [(p.name, p.scalar_type) for p in simulator.inputs] == [
-        ("flag", BoolType()),
-        ("x", FloatType(FMT)),
-        ("y", FloatType(FMT)),
-    ]
-    assert [(p.name, p.scalar_type) for p in simulator.outputs] == [
-        ("out_0", BoolType()),
-        ("out_1", FloatType(FMT)),
-        ("out_2", FloatType(FMT)),
-    ]
-    for flag in (True, False):
-        for x in (-1.0, 0.5, 2.0):
-            for y in (1.0, 3.0):
-                got = simulator.run(flag, x, y)
-                inside, d, total = multi_io(flag, x, y)
-                assert got[0] is inside, f"flag={flag} x={x} y={y}: bool {got[0]} vs {inside}"
-                assert _close(float(got[1]), d), f"flag={flag} x={x} y={y}: {float(got[1])} vs {d}"
-                assert float(got[2]) == total, f"flag={flag} x={x} y={y}: {float(got[2])} vs {total}"
-
-
-# Cross-bank cycle-model coverage: the model commits each PC's landings before evaluating that PC's reads, so a wrong
-# inline read step or dependency edge would read a stale/not-yet-landed value and diverge.
-
-
-def test_latching_fault_register_streams_and_resets() -> None:
-    # Each channel latches on its first trip and HOLDS until reset; `any_fault` summarizes the just-updated channels.
-    # Demonstrates the edge guard (a): on the FIRST-TRIP vector (True, False, False) the correct summary is
-    # True -- it ORs the channel just latched THIS transaction. A wrong edge that read the channel's stale (pre-update)
-    # value would yield False there, which the assertion below would catch. Persistent state across many transactions
-    # plus a mid-stream `reset()` clearing every sticky latch is the load-bearing observable.
-    class LatchingFaultRegister:
-        """
-        Three independent sticky OR-latches plus a combinational `any_fault` summary -- a multi-channel boolean state
-        kernel whose new-state producers (`self._x = self._x or x`) read only resident values and so are the entry
-        block's cycle-0-eligible inline ops. The summary ORs the THREE freshly-latched channels in the same block, so
-        its value depends on the commit ordering being right: a stale read of any channel would drop a just-latched
-        fault. Multi-channel bool state with a same-block summary is a shape no other black-box test exercises
-        (`_BoolStateMachine` in test_public_api_behavior is single-channel). A local copy
-        rather than examples/latching_fault_register, so the pinned same-block-summary shape stays decoupled from it.
-        """
-
-        def __init__(self) -> None:
-            self._overcurrent = False
-            self._overvoltage = False
-            self._overtemp = False
-
-        def __call__(self, overcurrent: bool, overvoltage: bool, overtemp: bool) -> tuple[bool, bool, bool, bool]:
-            self._overcurrent = self._overcurrent or overcurrent
-            self._overvoltage = self._overvoltage or overvoltage
-            self._overtemp = self._overtemp or overtemp
-            any_fault = self._overcurrent or self._overvoltage or self._overtemp
-            return any_fault, self._overcurrent, self._overvoltage, self._overtemp
-
+def test_latching_fault_register_reset_clears_every_latch() -> None:
+    # The example-reference suite streams the latching fault register example; what it cannot reach is `reset()`.
     simulator = holoso.synthesize(
         LatchingFaultRegister().__call__, _ops(), name="latching_fault"
     ).numerical_model.elaborate()
-    reference = LatchingFaultRegister()
-    stream = [
-        (False, False, False),  # idle: nothing latches
-        (True, False, False),  # overcurrent trips -> latches; any_fault must be True on this very transaction
-        (False, False, False),  # transient gone, the latch holds
-        (False, True, False),  # overvoltage trips -> both latched
-        (False, False, True),  # overtemp trips -> all three latched
-        (False, False, False),  # all stay latched (cleared only by reset)
-    ]
-    for vector in stream:
-        got = tuple(bool(value) for value in simulator.run(*vector))
-        want = reference(*vector)
-        assert got == want, f"vector={vector}: {got} vs {want}"
+    assert tuple(bool(value) for value in simulator.run(True, True, True)) == (True, True, True, True)
     simulator.reset()
     fresh = LatchingFaultRegister()
     for vector in [(False, False, False), (False, True, False), (False, False, False)]:
         got = tuple(bool(value) for value in simulator.run(*vector))
         assert got == fresh(*vector), f"post-reset {vector}: {got}"
+
+
+# Cross-bank cycle-model coverage: the model commits each PC's landings before evaluating that PC's reads, so a wrong
+# inline read step or dependency edge would read a stale/not-yet-landed value and diverge.
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OPTIONS_CASES, ids=lambda config: config.label)

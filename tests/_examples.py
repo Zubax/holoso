@@ -52,7 +52,7 @@ from image_agc_streamed import EXPOSURE_MIN_s, PIXEL_MAX, ImageAgc  # noqa: E402
 import imu_fusion as imu_fusion  # noqa: E402  # synth matrix; it synthesizes the shipped realistic-config kernel
 from imu_fusion import ImuFusion as ImuFusion  # noqa: E402
 from iq_oscillator import IqOscillator  # noqa: E402
-from latching_fault_register import LatchingFaultRegister  # noqa: E402
+from latching_fault_register import LatchingFaultRegister as LatchingFaultRegister  # noqa: E402
 from lfsr16 import Lfsr16  # noqa: E402
 from majority_voter import MajorityVoter  # noqa: E402
 from octave_index import octave_index  # noqa: E402

@@ -1,3 +1,10 @@
+"""
+Directed cosimulation of the error step register `err_pc` over kernels whose divider can fault: a faulting divider
+firing latches the step on which it commits, a clean transaction leaves the register clear, and the transaction after
+a fault clears it again. The numerical model does not simulate the error sideband, so only the RTL can show it.
+Parametrized over the divider's output stage, which pushes the commit and with it the error later.
+"""
+
 import json
 import math
 import os
@@ -14,30 +21,33 @@ from cocotb_tools.runner import get_runner
 from holoso import FloatFormat, OperatorOptions, Options
 from holoso._backend.verilog import generate
 from holoso._eel import lower
-from .._modelref import build_lir, mir_options, DEFAULT_UNROLL_MAX_TRIPS
-from holoso._mir import MirOptions, lower as lower_to_mir
+from holoso._mir import lower as lower_to_mir
 
+from .._modelref import DEFAULT_UNROLL_MAX_TRIPS, build_lir, mir_options
 from .hdl_common import REPO_ROOT, SIMULATORS, build_args, drive_reset, start_clock
+from .._public import divsqrt_builds
 from .. import _options as lean
 
 FMT = FloatFormat(6, 18)
 
 
-def _ops() -> MirOptions:
-    return mir_options(
-        Options(
-            operator=OperatorOptions(
-                fadd=lean.fadd(),
-                fmul=lean.fmul(),
-                fdivsqrt=lean.fdivsqrt(),
-                fmul_ilog2=lean.fmul_ilog2(),
-                filog2=lean.filog2(),
-                fcmp=lean.fcmp(),
-            ),
-            ffmt=FMT,
-            wmultiplier=18,
-        )
+def _options(stage_output: int) -> Options:
+    return Options(
+        operator=OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(stage_output=stage_output),
+            fmul_ilog2=lean.fmul_ilog2(),
+            filog2=lean.filog2(),
+            fcmp=lean.fcmp(),
+        ),
+        ffmt=FMT,
+        wmultiplier=18,
     )
+
+
+def _quotient(a: float, b: float) -> float:
+    return a / b
 
 
 def _hypot(y: float, x: float) -> float:
@@ -66,24 +76,35 @@ class _Fault(Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class _Case:
-    name: str
-    fn: Callable[..., float]
-    inputs: tuple[str, ...]
-    vectors: tuple[_Vector, ...]
-
-
-@dataclass(frozen=True, slots=True)
 class _Vector:
     values: tuple[float, ...]
     fault: _Fault | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Case:
+    name: str
+    fn: Callable[..., float]
+    builds: list[int]
+    """What the divider is built for, as `divsqrt_builds` reads it: without one, a clean run proves nothing."""
+    vectors: tuple[_Vector, ...]
+
+
 CASES = (
+    _Case(
+        "quotient",
+        _quotient,
+        [0],
+        (
+            _Vector((1.0, 2.0), None),
+            _Vector((1.0, 0.0), _Fault.QUOTIENT),
+            _Vector((1.0, 2.0), None),
+        ),
+    ),
     _Case(
         "sqrt",
         _sqrt,
-        ("x",),
+        [1],
         (
             _Vector((0.0,), None),
             _Vector((-1.0,), _Fault.ROOT),
@@ -95,7 +116,7 @@ CASES = (
     _Case(
         "quotient_and_root",
         _quotient_and_root,
-        ("a", "b"),
+        [2],
         (
             _Vector((4.0, 2.0), None),
             _Vector((4.0, 0.0), _Fault.QUOTIENT),
@@ -110,7 +131,7 @@ CASES = (
     _Case(
         "hypot",
         _hypot,
-        ("y", "x"),
+        [1],
         (
             _Vector((0.0, 0.0), None),
             _Vector((float("inf"), 2.0), None),
@@ -122,7 +143,7 @@ CASES = (
     _Case(
         "speculated_hypot",
         _speculated_hypot,
-        ("a", "b"),
+        [1],
         (
             _Vector((3.0, 1.0), None),
             _Vector((1.0, 3.0), None),
@@ -150,7 +171,7 @@ async def err_pc_safe_algebraics(dut: Any) -> None:
         while int(dut.in_ready.value) != 1:
             await _settle(dut)
         for name, value in zip(config["inputs"], bits, strict=True):
-            getattr(dut, f"in_{name}").value = value
+            getattr(dut, name).value = value
         dut.in_valid.value = 1
         await _settle(dut)
         dut.in_valid.value = 0
@@ -164,26 +185,28 @@ async def err_pc_safe_algebraics(dut: Any) -> None:
         assert await invoke(vector["bits"]) == vector["err_pc"], vector["label"]
 
 
+@pytest.mark.parametrize("stage_output", [0, 1])
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 @pytest.mark.parametrize("sim", SIMULATORS)
-def test_safe_algebraic_err_pc(sim: str, case: _Case) -> None:
+def test_safe_algebraic_err_pc(sim: str, case: _Case, stage_output: int) -> None:
+    name = f"err_{case.name}_s{stage_output}"
     lir = build_lir(
-        lower_to_mir(lower(case.fn, DEFAULT_UNROLL_MAX_TRIPS).hir, _ops()),
-        f"err_{case.name}",
+        lower_to_mir(lower(case.fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(_options(stage_output))), name
     )
+    verilog = generate(lir, {}).verilog
+    assert divsqrt_builds(verilog) == case.builds, "the premise of this test"
     # A single block: the speculated hypot's diamond is flattened, so its root runs whichever arm the inputs take.
     (block,) = lir.blocks
     steps = {
-        _Fault(dict(op.drive.immediates)["op_sqrt"]): lir.block_base[block.index] + op.commit_cycle
+        _Fault(bool(dict(op.drive.immediates)["op_sqrt"])): lir.block_base[block.index] + op.commit_cycle
         for op in block.ops
         if op.inst.operator.error_ports
     }
-    assert _Fault.ROOT in steps
-    gen_dir = REPO_ROOT / "build" / "holoso_gen" / f"err_{case.name}_w{FMT.wexp}_{FMT.wman}"
+    gen_dir = REPO_ROOT / "build" / "holoso_gen" / f"{name}_w{FMT.wexp}_{FMT.wman}"
     gen_dir.mkdir(parents=True, exist_ok=True)
-    verilog_path = gen_dir / f"err_{case.name}.v"
-    verilog_path.write_text(generate(lir, {}).verilog)
-    build_dir = REPO_ROOT / "build" / "cocotb" / sim / f"err_{case.name}_w{FMT.wexp}_{FMT.wman}"
+    verilog_path = gen_dir / f"{name}.v"
+    verilog_path.write_text(verilog)
+    build_dir = REPO_ROOT / "build" / "cocotb" / sim / f"{name}_w{FMT.wexp}_{FMT.wman}"
     vectors = [
         {
             "bits": [FMT.encode(value).bits for value in vector.values],
@@ -196,17 +219,19 @@ def test_safe_algebraic_err_pc(sim: str, case: _Case) -> None:
     runner = get_runner(sim)
     runner.build(
         sources=[verilog_path],
-        hdl_toplevel=f"err_{case.name}",
+        hdl_toplevel=name,
         build_args=build_args(sim),
         build_dir=str(build_dir),
         clean=True,
         timescale=("1ns", "1ps"),
     )
     runner.test(
-        hdl_toplevel=f"err_{case.name}",
+        hdl_toplevel=name,
         test_module="tests.hdl.test_algebraic_err_pc",
         test_dir=str(REPO_ROOT),
         build_dir=str(build_dir),
-        extra_env={"HOLOSO_ERR_CASE": json.dumps({"inputs": case.inputs, "vectors": vectors})},
+        extra_env={
+            "HOLOSO_ERR_CASE": json.dumps({"inputs": [port.name for port in lir.input_ports], "vectors": vectors})
+        },
         results_xml=str(build_dir / "results.xml"),
     )

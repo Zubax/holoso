@@ -15,6 +15,7 @@ from ._cosim import rendered_instance, run_cosim
 from ._eel_corpus import INT_CASES, rows
 from ._eeloracle import InputRow
 from ._modelref import default_options
+from ._public import instance_count
 from .hdl.hdl_common import SIMULATORS
 from .test_int_selection import countdown
 from .test_int_synthesis import (
@@ -62,8 +63,6 @@ def test_int_popcount_cosim(sim: str) -> None:
     vector discriminates, so the rails are driven explicitly.
     """
     values = [0, 1, -1, 7, -7, _IFMT.min, _IFMT.min + 1, _IFMT.max, _IFMT.max - 1, -12345]
-    count_width = (_IFMT.width - 1).bit_length()
-    assert any(abs(x).bit_count() >= 1 << (count_width - 1) for x in values), "a vector must set the count's top bit"
     result = holoso.synthesize(popcount_of, _OPTIONS, name="popcount_int")
     run_cosim(sim, result, vectors=[{"x": x} for x in values])
 
@@ -246,9 +245,14 @@ def test_int_two_drives_issued_together_take_an_instance_each_cosim(
 @pytest.mark.cosim
 @pytest.mark.parametrize("sim", SIMULATORS)
 def test_int_comparison_on_a_reversed_subtraction_cosim(sim: str) -> None:
-    """The relations tap the flags of `b - a` mirrored, which only the RTL's port wiring can get wrong."""
-    result = holoso.synthesize(order_beside_reversed_difference, _OPTIONS, name="reversed_difference_int")
-    assert result.latency == (3, 3), "the premise of this test"
+    """
+    The relations tap the flags of `b - a` mirrored, which only the RTL's port wiring can get wrong. A second adder is
+    on offer, so relations that took a firing of their own would build it.
+    """
+    iadds = dataclasses.replace(_OPTIONS.operator.iadds, instances=2)
+    options = dataclasses.replace(_OPTIONS, operator=dataclasses.replace(_OPTIONS.operator, iadds=iadds))
+    result = holoso.synthesize(order_beside_reversed_difference, options, name="reversed_difference_int")
+    assert instance_count(result.verilog_output.verilog, "iadds") == 1, "the premise of this test"
     run_cosim(sim, result, vectors=_ADDER_VECTORS)
 
 

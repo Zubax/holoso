@@ -1,66 +1,45 @@
 """
-The integer operators and their primitives, pooled and inline: their reference semantics, their closed-form timing, and
-the one knob among them. The lowering selects these (pinned in `test_int_selection`); here they are driven directly
-because only a direct drive can sweep every operand of the narrow widths exhaustively.
+The integer operators through the public API: every sweep synthesizes a kernel on the machine word it names -- a
+float-free kernel's word is `wint_min` -- and reads that word back off the configuration table heading each operator's
+module, so a sweep cannot silently run on another width or around the operator it means to drive. The numerical model
+is scored against an independent fixed-width oracle (`tests/hdl/hdl_integer_oracle.py`) and CPython's relations; the
+operators' timing and knobs are read off the same tables.
 
-The sweeps score `evaluate` against an independent fixed-width oracle (`tests/hdl/hdl_integer_oracle.py`), so the
-values are checked rather than merely claimed. What they do NOT check is the hardware: `tests/test_rtl.py` scores each
-block's RTL against its `evaluate`, the kernel cosimulations drive the connections the emitter makes, and
-`tests/hdl/test_int_inline.py` the inline expressions, where a wide-bank expression that lost its sign extension would
-fail while every assertion here passed.
+What the sweeps do NOT check is the hardware: `tests/test_rtl.py` scores each block's RTL against its `evaluate`, the
+kernel cosimulations drive the connections the emitter makes, and `tests/hdl/test_int_inline.py` the inline
+expressions, where a wide-bank expression that lost its sign extension would fail while every assertion here passed.
+A few contracts with no public spelling stay white-box at the bottom.
 """
 
-from collections.abc import Callable, Sequence
+import functools
+import math
+from collections.abc import Callable
 from dataclasses import fields
 from typing import get_args, get_type_hints
 
 import pytest
-import zkf
 
 import holoso
 from holoso import (
+    BoolType,
     FFromIntOptions,
     FloatFormat,
     FloatType,
     FloatValue,
-    FRintOptions,
     IAbssOptions,
     IAddsOptions,
     IDivsOptions,
     IMulsOptions,
     IntFormat,
+    IntType,
+    IntValue,
     IPopcntOptions,
     IShftOptions,
     OperatorOptions,
     Options,
 )
-from holoso._operators import (
-    BoolToIntPrimitive,
-    FFromIntPrimitive,
-    FRintPrimitive,
-    FRintToIntPrimitive,
-    HardwareOperator,
-    IAbsPrimitive,
-    IAddPrimitive,
-    IFloorDivPrimitive,
-    IModPrimitive,
-    IMulPrimitive,
-    IntBwAndPrimitive,
-    IntBwNotPrimitive,
-    IntBwOrPrimitive,
-    IntBwXorPrimitive,
-    IntShiftConstPrimitive,
-    IntToBoolPrimitive,
-    IPopcntPrimitive,
-    IShlPrimitive,
-    IShrPrimitive,
-    ICmpPrimitive,
-    ISubPrimitive,
-    PooledPrimitive,
-    RoundMode,
-)
+from holoso._operators import HardwareOperator
 from holoso._operators._common import BaseOperatorOptions
-from holoso._operators._float import FFromIntOperator, FRintOperator
 from holoso._operators._int import (
     IAbsOperator,
     IAddOperator,
@@ -69,16 +48,11 @@ from holoso._operators._int import (
     IPopcntOperator,
     IShftOperator,
 )
-from holoso._operators._common import TotalOrdering
-from holoso._operators._int._inline import _IntInlinePrimitive
-from holoso._util import Relation
-from holoso._type import IntType
-from holoso._value import IntValue
 
 from ._modelref import build_ops, instantiated_modules
+from ._public import instance_count, knob_table
 from .hdl.hdl_integer_oracle import (
     expected_iadds_add,
-    expected_iadds_cmp,
     expected_iadds_sub,
     expected_idivs,
     expected_imuls,
@@ -91,176 +65,291 @@ from . import _options as lean
 
 EXHAUSTIVE_WIDTHS = (2, 3, 4, 5, 6)
 PRODUCTION_WIDTHS = (24, 33, 44)
+POOLED = ("iadds", "imuls", "idivs", "iabss", "ishft", "ipopcnt")
 
 
-def _corners(fmt: IntFormat) -> list[int]:
-    return [fmt.min, fmt.min + 1, -3, -2, -1, 0, 1, 2, 3, fmt.max - 1, fmt.max]
+def every_operator(
+    a: int, b: int, c: bool
+) -> tuple[
+    int, int, bool, bool, bool, bool, bool, bool, int, int, int, int, int, int, int, int, int, int, int, bool, int
+]:
+    return (
+        a + b,
+        a - b,
+        a > b,
+        a == b,
+        a < b,
+        a >= b,
+        a != b,
+        a <= b,
+        a * b,
+        a // b,
+        a % b,
+        abs(a),
+        a.bit_count(),
+        a << b,
+        a >> b,
+        a & b,
+        a | b,
+        a ^ b,
+        ~a,
+        bool(a),
+        int(c),
+    )
 
 
-def _int_format(primitive: PooledPrimitive | _IntInlinePrimitive) -> IntFormat:
-    operand = primitive.signature.operand_types[0]
-    assert isinstance(operand, IntType)
-    return operand.fmt
+def _port_types(fmt: IntFormat) -> list[IntType | BoolType]:
+    word, flag = IntType(fmt), BoolType()
+    return [*[word] * 2, *[flag] * 6, *[word] * 11, flag, word]
 
 
-def _evaluate(primitive: PooledPrimitive | _IntInlinePrimitive, *operands: int) -> int | bool:
-    fmt = _int_format(primitive)
-    result = primitive.evaluate(*(IntValue.from_int(fmt, operand) for operand in operands))
-    assert isinstance(result, IntValue | bool)
-    return result if isinstance(result, bool) else result.value
+def _oracle(a: int, b: int, c: bool, width: int) -> list[int | bool]:
+    """What `every_operator` answers on a word of `width` bits, from the raw bit patterns and CPython's relations."""
+    mask = (1 << width) - 1
+    x, y = a & mask, b & mask
+    division = expected_idivs(x, y, width)
+    words = [
+        expected_imuls(x, y, width)["y"],
+        division["quo"],
+        division["rem"],
+        expected_unary("iabss", x, width)["y"],
+        expected_unary("ipopcnt", x, width)["y"],
+        ishl(x, y, width),
+        ishr(x, y, width),
+        x & y,
+        x | y,
+        x ^ y,
+        ~x & mask,
+    ]
+    return [
+        signed(expected_iadds_add(x, y, width)["y"], width),
+        signed(expected_iadds_sub(x, y, width)["y"], width),
+        *(a > b, a == b, a < b, a >= b, a != b, a <= b),
+        *(signed(bits, width) for bits in words),
+        x != 0,
+        int(c),
+    ]
 
 
-def _bits(primitives: Sequence[PooledPrimitive], *operand_bits: int) -> dict[str, int]:
-    """The answers of one drive's `primitives` by the RTL port each drives, so an oracle dict compares directly."""
-    answers: dict[str, int] = {}
-    for primitive in primitives:
-        result = primitive.evaluate(*(IntValue.from_bits(_int_format(primitive), bits) for bits in operand_bits))
-        assert isinstance(result, IntValue | bool)
-        answers[primitive.output_name] = int(result) if isinstance(result, bool) else result.bits
-    return answers
+def _plain(values: list[FloatValue | IntValue | bool]) -> list[int | bool]:
+    out: list[int | bool] = []
+    for value in values:
+        assert isinstance(value, IntValue | bool)
+        out.append(value if isinstance(value, bool) else int(value))
+    return out
 
 
-def _oracle(expected: dict[str, int], primitives: Sequence[PooledPrimitive]) -> dict[str, int]:
-    """The answers on the ports the primitives answer."""
-    return {primitive.output_name: expected[primitive.output_name] for primitive in primitives}
-
-
-def _flags(adder: IAddOperator) -> list[ICmpPrimitive]:
-    return [ICmpPrimitive(adder, ordering) for ordering in TotalOrdering]
+@functools.cache
+def _every_operator_on(width: int) -> holoso.SynthesisResult:
+    options = Options(operator=OperatorOptions(), wint_min=width, wmultiplier=lean.WMULTIPLIER)
+    result = holoso.synthesize(every_operator, options, name="every_operator")
+    verilog = result.verilog_output.verilog
+    assert result.int_format == IntFormat(width)
+    assert [port.scalar_type for port in result.output_ports] == _port_types(IntFormat(width))
+    for operator in POOLED:
+        assert instance_count(verilog, operator) == 1, operator
+        assert f"wint: {width}" in knob_table(verilog, f"u_{operator}_0"), operator
+    return result
 
 
 @pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_every_operator_answers_as_the_rtl_does_over_every_operand_pair(width: int) -> None:
+def test_every_operator_answers_as_the_oracle_over_every_operand_pair(width: int) -> None:
+    # The oracle works on the raw bit patterns, so it knows nothing of the operators' own sign convention. A bitwise
+    # combination never leaves the range, so a saturating implementation would answer the rail for `~min`.
     fmt = IntFormat(width)
-    adder = IAddOperator.build(fmt, IAddsOptions())
-    add, subtract = [IAddPrimitive(adder)], [ISubPrimitive(adder), *_flags(adder)]
-    shifter = IShftOperator.build(fmt, IShftOptions())
-    shift_left, shift_right = [IShlPrimitive(shifter)], [IShrPrimitive(shifter)]
-    divider = IDivOperator.build(fmt, IDivsOptions())
-    idiv = [IFloorDivPrimitive(divider), IModPrimitive(divider)]
-    unary: list[PooledPrimitive] = [
-        IAbsPrimitive(IAbsOperator.build(fmt, IAbssOptions())),
-        IPopcntPrimitive(IPopcntOperator.build(fmt, IPopcntOptions())),
-    ]
-    # Staging is a timing knob, so every multiplier configuration must answer the one product; a word within one slice
-    # takes up to three product registers.
-    multipliers = [
-        IMulPrimitive(IMulOperator.build(fmt, IMulsOptions(stage_core_mul=stage), lean.WMULTIPLIER))
-        for stage in range(4)
-    ]
-    for a in range(1 << width):
-        for primitive in unary:
-            want = expected_unary(primitive.operator.name, a, width)
-            assert _bits([primitive], a) == _oracle(want, [primitive]), (type(primitive).__name__, a)
-        for b in range(1 << width):
-            # One block adds and subtracts, a subtraction ordering its operands beside, so each operation has its own
-            # reference, and so has each direction of the shifter.
-            assert _bits(add, a, b) == _oracle(expected_iadds_add(a, b, width), add), (a, b)
-            difference, order = expected_iadds_sub(a, b, width), expected_iadds_cmp(a, b, width)
-            assert _bits(subtract, a, b) == _oracle({**difference, **order}, subtract), (a, b)
-            assert _bits(shift_left, a, b) == {"shft": ishl(a, b, width)}, (a, b)
-            assert _bits(shift_right, a, b) == {"shft": ishr(a, b, width)}, (a, b)
-            for imul in multipliers:
-                assert _bits([imul], a, b) == _oracle(expected_imuls(a, b, width), [imul]), (imul.latency, a, b)
-            assert _bits(idiv, a, b) == _oracle(expected_idivs(a, b, width), idiv), (a, b)
-
-
-@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_comparator_flags_serve_every_relation(width: int) -> None:
-    fmt = IntFormat(width)
-    adder = IAddOperator.build(fmt, IAddsOptions())
-    answers: dict[Relation, Callable[[int, int], bool]] = {
-        Relation.GT: lambda a, b: a > b,
-        Relation.EQ: lambda a, b: a == b,
-        Relation.LT: lambda a, b: a < b,
-        Relation.GE: lambda a, b: a >= b,
-        Relation.NE: lambda a, b: a != b,
-        Relation.LE: lambda a, b: a <= b,
-    }
+    model = _every_operator_on(width).numerical_model.elaborate()
     for a in range(fmt.min, fmt.max + 1):
         for b in range(fmt.min, fmt.max + 1):
-            for relation, answer in answers.items():
-                flag, inversion = ICmpPrimitive.of(adder, relation)
-                assert inversion.apply(bool(_evaluate(flag, a, b))) == answer(a, b), relation
+            c = (a ^ b) & 1 == 1
+            assert _plain(model.run(a, b, c)) == _oracle(a, b, c, width), (a, b, c)
 
 
 @pytest.mark.parametrize("width", PRODUCTION_WIDTHS)
 def test_edge_cases_at_the_production_widths(width: int) -> None:
-    # The sweeps stop far below these, and saturation is where a width-dependent slip would hide.
+    # The sweeps stop far below these, and saturation, the floor of a quotient and a shift count at or past the word
+    # are where a width-dependent slip would hide.
     fmt = IntFormat(width)
-    adder = IAddOperator.build(fmt, IAddsOptions())
-    iadd = IAddPrimitive(adder)
-    isub = [ISubPrimitive(adder), *_flags(adder)]
-    imul = IMulPrimitive(IMulOperator.build(fmt, IMulsOptions(), lean.WMULTIPLIER))
-    divider = IDivOperator.build(fmt, IDivsOptions())
-    idiv = [IFloorDivPrimitive(divider), IModPrimitive(divider)]
-
-    def each(primitives: Sequence[PooledPrimitive], *operands: int) -> list[int | bool]:
-        return [_evaluate(primitive, *operands) for primitive in primitives]
-
-    assert _evaluate(IAbsPrimitive(IAbsOperator.build(fmt, IAbssOptions())), fmt.min) == fmt.max
-    assert _evaluate(iadd, fmt.min, fmt.min) == fmt.min
-    assert _evaluate(iadd, fmt.max, fmt.max) == fmt.max
-    assert each(isub, fmt.min, fmt.max) == [fmt.min, False, False, True], "the order survives the overflow"
-    assert each(isub, 0, fmt.min) == [fmt.max, True, False, False], "negation via 0-x saturates, not wraps"
-    assert _evaluate(imul, fmt.min, fmt.min) == fmt.max
-    assert _evaluate(imul, fmt.min, 1) == fmt.min
-    assert each(idiv, fmt.min, -1) == [fmt.max, 0]
-    assert each(idiv, -7, 2) == [-4, 1], "the quotient floors, as Python's // does"
-
-    for numerator in _corners(fmt):
-        assert each(idiv, numerator, 0) == [fmt.min if numerator < 0 else fmt.max, numerator]
-
-    shifter = IShftOperator.build(fmt, IShftOptions())
-    left = IShlPrimitive(shifter)
-    for count in (0, 1, width - 1, width, width + 1, fmt.max):
-        assert _evaluate(left, 0, count) == 0
-        assert _evaluate(left, -1, -count) == -1, "sign fill makes -1 a fixed point of every right shift"
-    # The shift is raw: the bit walks up into the sign and then off the word.
-    assert _evaluate(left, 1, width - 2) == 1 << (width - 2)
-    assert _evaluate(left, 1, width - 1) == fmt.min
-    assert _evaluate(left, 1, width) == 0
-    assert _evaluate(left, fmt.min, fmt.min) == -1, "a count past the word saturates to the word itself"
-    assert _evaluate(left, fmt.max, 1) == -2, "the left shift drops what leaves the word rather than clamping"
-
-    right = IShrPrimitive(shifter)
-    for count in (0, 1, width - 1, width, width + 1, fmt.max):
-        assert _evaluate(right, 0, count) == 0
-        assert _evaluate(right, -1, count) == -1, "sign fill makes -1 a fixed point of every right shift"
-    # A negative count shifts left, and that shift is raw: the bit walks up into the sign and then off the word.
-    assert _evaluate(right, 1, 2 - width) == 1 << (width - 2)
-    assert _evaluate(right, 1, 1 - width) == fmt.min
-    assert _evaluate(right, 1, -width) == 0
-    assert _evaluate(right, fmt.min, fmt.min) == 0, "|MIN| is past the word, so the left it asks for empties it"
-    assert _evaluate(right, fmt.max, -1) == -2, "the left shift drops what leaves the word rather than clamping"
+    counts = [width - 2, width - 1, width, width + 1]
+    corners = [fmt.min, fmt.min + 1, -7, -3, -2, -1, 0, 1, 2, 3, *counts, *(-count for count in counts), fmt.max]
+    model = _every_operator_on(width).numerical_model.elaborate()
+    for a in corners:
+        for b in corners:
+            assert _plain(model.run(a, b, a < b)) == _oracle(a, b, a < b, width), (a, b)
 
 
-@pytest.mark.parametrize("width", (2, 3, 24, 33, 44))
+@pytest.mark.parametrize("width", (2, 3, *PRODUCTION_WIDTHS))
 def test_closed_form_latencies(width: int) -> None:
-    fmt = IntFormat(width)
-    idiv = IFloorDivPrimitive(IDivOperator.build(fmt, IDivsOptions()))
-    assert idiv.latency == 1 + -(-width // 2), "one radix-4 step per two quotient bits, rounded up"
-    for primitive in (
-        IAddPrimitive(IAddOperator.build(fmt, IAddsOptions())),
-        ISubPrimitive(IAddOperator.build(fmt, IAddsOptions())),
-        IAbsPrimitive(IAbsOperator.build(fmt, IAbssOptions())),
-        IShlPrimitive(IShftOperator.build(fmt, IShftOptions())),
-        IShrPrimitive(IShftOperator.build(fmt, IShftOptions())),
-        IPopcntPrimitive(IPopcntOperator.build(fmt, IPopcntOptions())),
-    ):
-        assert primitive.drive.timing == zkf.Timing(0, 1)
+    # The defaults register nothing at the ports, leaving every block but the divider combinational; the divider takes
+    # one radix-4 step per two quotient bits, rounded up.
+    verilog = _every_operator_on(width).verilog_output.verilog
+    for operator in POOLED:
+        latency = 1 + -(-width // 2) if operator == "idivs" else 0
+        assert f"timing: Timing(latency={latency}, initiation_interval=1)" in knob_table(verilog, f"u_{operator}_0")
+
+
+def product(a: int, b: int) -> int:
+    return a * b
 
 
 @pytest.mark.parametrize("stage_core_mul", range(5))
 def test_multiplier_staging_costs_exactly_one_cycle_each(stage_core_mul: int) -> None:
-    # The 33-bit word cuts into a two-by-two grid of 18-bit slices, which takes up to four product registers.
-    operator = IMulOperator.build(IntFormat(33), IMulsOptions(stage_core_mul=stage_core_mul), lean.WMULTIPLIER)
-    primitive = IMulPrimitive(operator)
-    assert primitive.drive.timing == zkf.Timing(stage_core_mul, 1)
+    # The 33-bit word cuts into a two-by-two grid of 18-bit slices, which takes up to four product registers. Staging
+    # is a timing knob, so every configuration must answer the one product.
+    width = 33
+    options = Options(
+        operator=OperatorOptions(imuls=IMulsOptions(stage_core_mul=stage_core_mul)),
+        wint_min=width,
+        wmultiplier=lean.WMULTIPLIER,
+    )
+    result = holoso.synthesize(product, options, name="product")
+    assert {
+        f"wint: {width}",
+        f"stage_core_mul: {stage_core_mul}",
+        f"timing: Timing(latency={stage_core_mul}, initiation_interval=1)",
+    } <= set(knob_table(result.verilog_output.verilog, "u_imuls_0"))
+    fmt, mask = IntFormat(width), (1 << width) - 1
+    model = result.numerical_model.elaborate()
+    for a, b in [(fmt.min, fmt.min), (fmt.min, 1), (fmt.max, -1), (123456789, -77), (-3, 5), (fmt.max, 2)]:
+        assert int(model.run(a, b)[0]) == signed(expected_imuls(a & mask, b & mask, width)["y"], width), (a, b)
+
+
+@pytest.mark.parametrize("stage_core_mul", range(1, 4))
+@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
+def test_a_staged_narrow_multiplier_answers_over_every_operand_pair(width: int, stage_core_mul: int) -> None:
+    # The all-operator sweep builds its multiplier unstaged; a word within one slice still takes every staging.
+    options = Options(
+        operator=OperatorOptions(imuls=IMulsOptions(stage_core_mul=stage_core_mul)),
+        wint_min=width,
+        wmultiplier=lean.WMULTIPLIER,
+    )
+    result = holoso.synthesize(product, options, name="product")
+    assert {f"wint: {width}", f"stage_core_mul: {stage_core_mul}"} <= set(
+        knob_table(result.verilog_output.verilog, "u_imuls_0")
+    )
+    fmt, mask = IntFormat(width), (1 << width) - 1
+    model = result.numerical_model.elaborate()
+    for a in range(fmt.min, fmt.max + 1):
+        for b in range(fmt.min, fmt.max + 1):
+            want = signed(expected_imuls(a & mask, b & mask, width)["y"], width)
+            assert int(model.run(a, b)[0]) == want, (a, b)
+
+
+def test_the_multiplier_knob_reaches_the_built_machine() -> None:
+    # It must arrive carrying the user's staging, the machine's integer format and the machine's multiplier width,
+    # which is not the one every other test machine states.
+    options = Options(operator=OperatorOptions(imuls=IMulsOptions(stage_core_mul=3)), wint_min=44, wmultiplier=27)
+    configured = holoso.synthesize(product, options, name="product")
+    assert {
+        "wint: 44",
+        "stage_core_mul: 3",
+        "wmultiplier: 27",
+        "timing: Timing(latency=3, initiation_interval=1)",
+    } <= set(knob_table(configured.verilog_output.verilog, "u_imuls_0"))
+    default = holoso.synthesize(product, Options(operator=OperatorOptions(), wmultiplier=18), name="product")
+    assert {"wint: 16", "stage_core_mul: 0", "wmultiplier: 18"} <= set(
+        knob_table(default.verilog_output.verilog, "u_imuls_0")
+    )
+
+
+def _constant_shifts(width: int) -> Callable[[int], tuple[int, ...]]:
+    def constant_shifts(x: int) -> tuple[int, ...]:
+        return (*[x << count for count in range(1, width)], *[x >> count for count in range(1, width)])
+
+    return constant_shifts
+
+
+@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
+def test_constant_shift_over_every_count_and_operand(width: int) -> None:
+    # A constant count within the word is an inline shift, so no module carries the width; the word itself does.
+    fmt, mask = IntFormat(width), (1 << width) - 1
+    options = Options(operator=OperatorOptions(), wint_min=width, wmultiplier=lean.WMULTIPLIER)
+    result = holoso.synthesize(_constant_shifts(width), options, name="constant_shifts")
+    assert result.int_format == fmt and instantiated_modules(result) == set()
+    assert [port.scalar_type for port in result.output_ports] == [IntType(fmt)] * (2 * (width - 1))
+    counts = [*range(1, width), *range(-1, -width, -1)]  # a right shift by k is a left shift by -k
+    model = result.numerical_model.elaborate()
+    for x in range(fmt.min, fmt.max + 1):
+        want = [signed(ishl(x & mask, count & mask, width), width) for count in counts]
+        assert _plain(model.run(x)) == want, x
+
+
+def conversions(x: float, i: int) -> tuple[int, int, int, int, float]:
+    return round(x), math.floor(x), math.ceil(x), int(x), float(i)
+
+
+@pytest.mark.parametrize("ffmt,wint", [(FloatFormat(6, 11), 17), (FloatFormat(8, 24), 44)])
+def test_the_conversions_saturate_at_the_rails_and_round_trip_the_extremes(ffmt: FloatFormat, wint: int) -> None:
+    # A kernel that converts keeps a float, so its word is at least as wide as the float; the narrow row takes the
+    # narrow float to reach a word just past it.
+    options = Options(
+        operator=OperatorOptions(frint=lean.frint(), ffromint=lean.ffromint()),
+        ffmt=ffmt,
+        wint_min=wint,
+        wmultiplier=lean.WMULTIPLIER,
+    )
+    result = holoso.synthesize(conversions, options, name="conversions")
+    for operator in ("frint", "ffromint"):
+        assert {f"fmt: {ffmt}", f"wint: {wint}"} <= set(knob_table(result.verilog_output.verilog, f"u_{operator}_0"))
+    ifmt = IntFormat(wint)
+    model = result.numerical_model.elaborate()
+
+    def rounded(value: float | FloatValue) -> list[int | bool]:
+        return _plain(model.run(value, 0)[:4])
+
+    assert rounded(math.inf) == [ifmt.max] * 4, "an infinity reaches the rail, it is not an error"
+    assert rounded(-math.inf) == [ifmt.min] * 4
+    assert rounded(float(ifmt.max) * 4.0) == [ifmt.max] * 4
+    assert rounded(float(ifmt.min) * 4.0) == [ifmt.min] * 4
+    assert rounded(2.5) == [2, 2, 3, 2]
+    assert rounded(-2.5) == [-2, -3, -2, -2]
+
+    # MAX is unrepresentable once the width outgrows the mantissa, so it converts up and saturates coming back.
+    for extreme in (ifmt.min, ifmt.max):
+        image = model.run(0.0, extreme)[4]
+        assert isinstance(image, FloatValue)
+        assert rounded(image)[0] == extreme
+
+
+def test_the_conversion_knobs_reach_the_built_machine() -> None:
+    fmt = FloatFormat(6, 18)
+    options = Options(
+        operator=OperatorOptions(
+            ffromint=lean.ffromint(stage_input=1, stage_core=FFromIntOptions.CoreStages.PACK),
+            frint=lean.frint(stage_input=2),
+        ),
+        ffmt=fmt,
+        wint_min=44,
+        wmultiplier=18,
+    )
+    result = holoso.synthesize(conversions, options, name="conversions")
+    verilog = result.verilog_output.verilog
+    # The latency cannot tell the input stage from the output one, so every stage is read.
+    assert {
+        "fmt: e6m18",
+        "wint: 44",
+        "stage_input: 1",
+        "stage_core: CoreStages.PACK",
+        "stage_output: 1",
+        "timing: Timing(latency=3, initiation_interval=1)",
+    } <= set(knob_table(verilog, "u_ffromint_0"))
+    assert {
+        "fmt: e6m18",
+        "wint: 44",
+        "stage_input: 2",
+        "stage_core: CoreStages.NONE",
+        "stage_output: 1",
+        "timing: Timing(latency=3, initiation_interval=1)",
+    } <= set(knob_table(verilog, "u_frint_0"))
+    assert [port.scalar_type for port in result.input_ports] == [FloatType(fmt), IntType(IntFormat(44))]
+    assert [port.scalar_type for port in result.output_ports] == [*[IntType(IntFormat(44))] * 4, FloatType(fmt)]
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# White-box remnant: contracts with no public spelling.
 
 
 def test_only_the_divider_reports_an_error_and_only_a_division_by_zero() -> None:
-    # Saturation is the integer type's defined behaviour, and the saturating operators are speculatable, so none of
+    # Saturation is the integer type's defined behavior, and the saturating operators are speculatable, so none of
     # them may raise the machine's error flag; MIN // -1 saturates the divider too, and must stay off `div0`.
     fmt = IntFormat(33)
     divider = IDivOperator.build(fmt, IDivsOptions())
@@ -275,131 +364,6 @@ def test_only_the_divider_reports_an_error_and_only_a_division_by_zero() -> None
         IPopcntOperator.build(fmt, IPopcntOptions()),
     ):
         assert operator.error_ports == (), operator.name
-
-
-@pytest.mark.parametrize("width", (2, 3, *PRODUCTION_WIDTHS))
-def test_the_population_count_counts_the_magnitude(width: int) -> None:
-    # Counting the magnitude is what makes -1 answer 1 rather than filling the word, and what caps the count one
-    # short of the width -- MIN counts its single bit because the negation that overflows a signed word is exactly
-    # the magnitude.
-    fmt = IntFormat(width)
-    operator = IPopcntOperator.build(fmt, IPopcntOptions())
-    primitive = IPopcntPrimitive(operator)
-    assert primitive.signature.result_type == IntType(fmt), "the count is an ordinary machine integer"
-    corners = (0, -1, fmt.min, fmt.min + 1, fmt.max)
-    assert {value: _evaluate(primitive, value) for value in corners} == {
-        0: 0,
-        -1: 1,
-        fmt.min: 1,
-        fmt.min + 1: width - 1,
-        fmt.max: width - 1,
-    }
-
-
-def test_the_multiplier_knob_reaches_the_built_machine() -> None:
-    # It must arrive carrying the user's staging, the machine's integer format (not the float one) and the machine's
-    # multiplier width, which is not the one every other test machine states.
-    options = Options(operator=OperatorOptions(imuls=IMulsOptions(stage_core_mul=3)), wint_min=44, wmultiplier=27)
-    imul = build_ops(options, 44).imuls
-    assert {*imul.operand_ports.values(), *imul.output_ports.values()} == {IntType(IntFormat(44))}
-    assert IMulPrimitive(imul).latency == 3
-    assert (imul.block.wint, imul.block.stage_core_mul, imul.block.wmultiplier) == (44, 3, 27)
-    assert build_ops(Options(operator=OperatorOptions(), wmultiplier=18), 16).imuls == IMulOperator.build(
-        IntFormat(16), IMulsOptions(stage_core_mul=0), 18
-    )
-
-
-@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_inline_bitwise_and_casts_answer_over_every_operand(width: int) -> None:
-    # The reference works on the raw bit patterns, so it knows nothing of the primitive's own sign convention. A
-    # bitwise combination never leaves the range, so a saturating implementation would answer the rail for `~min`.
-    fmt = IntFormat(width)
-    mask = (1 << width) - 1
-    conjunction, disjunction, exclusive = IntBwAndPrimitive(fmt), IntBwOrPrimitive(fmt), IntBwXorPrimitive(fmt)
-    complement, truth = IntBwNotPrimitive(fmt), IntToBoolPrimitive(fmt)
-    for a in range(1 << width):
-        assert _evaluate(complement, signed(a, width)) == signed(~a & mask, width)
-        assert truth.evaluate(IntValue.from_bits(fmt, a)) == (a != 0)
-        for b in range(1 << width):
-            operands = (signed(a, width), signed(b, width))
-            assert _evaluate(conjunction, *operands) == signed(a & b, width)
-            assert _evaluate(disjunction, *operands) == signed(a | b, width)
-            assert _evaluate(exclusive, *operands) == signed(a ^ b, width)
-    assert _evaluate(complement, fmt.min) == fmt.max and _evaluate(complement, fmt.max) == fmt.min
-
-    cast = BoolToIntPrimitive(fmt)
-    assert cast.evaluate(True) == IntValue.from_int(fmt, 1)
-    assert cast.evaluate(False) == IntValue.from_int(fmt, 0)
-
-
-@pytest.mark.parametrize("width", EXHAUSTIVE_WIDTHS)
-def test_constant_shift_over_every_count_and_operand(width: int) -> None:
-    fmt = IntFormat(width)
-    for count in (count for count in range(1 - width, width) if count != 0):
-        primitive = IntShiftConstPrimitive(fmt, count)
-        for a in range(1 << width):
-            want = ishl(a, fmt.encode(count), width)
-            assert primitive.evaluate(IntValue.from_bits(fmt, a)) == IntValue.from_bits(fmt, want), (count, a)
-
-    assert _evaluate(IntShiftConstPrimitive(fmt, 1 - width), -1) == -1, "sign fill survives the widest right shift"
-    assert _evaluate(IntShiftConstPrimitive(fmt, width - 1), fmt.min) == 0, "the sign bit shifts off the word"
-
-
-@pytest.mark.parametrize("wint", (4, 17, 44))
-def test_the_conversions_saturate_at_the_rails_and_round_trip_the_extremes(wint: int) -> None:
-    ffmt, ifmt = FloatFormat(8, 24), IntFormat(wint)
-    rint = FRintOperator.build(ffmt, ifmt, lean.frint())
-    from_int = FFromIntPrimitive(FFromIntOperator.build(ffmt, ifmt, lean.ffromint()))
-
-    def convert(value: float, mode: RoundMode) -> int:
-        result = FRintToIntPrimitive(rint, mode).evaluate(ffmt.encode(value))
-        assert isinstance(result, IntValue)
-        return result.value
-
-    for mode in RoundMode:
-        assert convert(float("inf"), mode) == ifmt.max, "an infinity reaches the rail, it is not an error"
-        assert convert(float("-inf"), mode) == ifmt.min
-        assert convert(float(ifmt.max) * 4.0, mode) == ifmt.max
-        assert convert(float(ifmt.min) * 4.0, mode) == ifmt.min
-    assert [convert(2.5, mode) for mode in RoundMode] == [2, 2, 3, 2]
-    assert [convert(-2.5, mode) for mode in RoundMode] == [-2, -3, -2, -2]
-
-    # MAX is unrepresentable once the width outgrows the mantissa, so it converts up and saturates coming back.
-    for extreme in (ifmt.min, ifmt.max):
-        image = from_int.evaluate(IntValue.from_int(ifmt, extreme))
-        assert isinstance(image, FloatValue)
-        back = FRintToIntPrimitive(rint, RoundMode.NEAREST_EVEN).evaluate(image)
-        assert isinstance(back, IntValue) and back.value == extreme
-
-
-def test_the_conversion_knobs_reach_the_built_machine() -> None:
-    ops = build_ops(
-        Options(
-            operator=OperatorOptions(
-                ffromint=lean.ffromint(stage_input=1, stage_core=FFromIntOptions.CoreStages.PACK),
-                frint=lean.frint(stage_input=2),
-            ),
-            ffmt=FloatFormat(6, 18),
-            wint_min=44,
-            wmultiplier=18,
-        ),
-        44,
-    )
-    assert FFromIntPrimitive(ops.ffromint).latency == 3
-    assert {FRintPrimitive(ops.frint, rounding).latency for rounding in RoundMode} == {3}
-    # The latency cannot tell the input stage from the output one, so the blocks are compared whole.
-    fmt = FloatFormat(6, 18)
-    pack = FFromIntOptions.CoreStages.PACK
-    assert ops.ffromint.block == zkf.FromInt(fmt=fmt, wint=44, stage_input=1, stage_core=pack, stage_output=1)
-    none = FRintOptions.CoreStages.NONE
-    assert ops.frint.block == zkf.Rint(fmt=fmt, wint=44, stage_input=2, stage_core=none, stage_output=1)
-    assert list(ops.ffromint.operand_ports.values()) == [IntType(IntFormat(44))]
-    assert list(ops.ffromint.output_ports.values()) == [FloatType(FloatFormat(6, 18))]
-    assert list(ops.frint.operand_ports.values()) == [FloatType(FloatFormat(6, 18))]
-    assert list(ops.frint.output_ports.values()) == [
-        FloatType(FloatFormat(6, 18)),
-        IntType(IntFormat(44)),
-    ]
 
 
 def _everything_configured() -> Options:
@@ -423,21 +387,6 @@ def _everything_configured() -> Options:
         wint_min=33,
         wmultiplier=18,
     )
-
-
-def test_the_catalogue_builds_every_operator_for_the_machines_own_formats() -> None:
-    # A conversion operator carries one format per side, so a check keyed on a single format could not see a wrong
-    # `ifmt` at all. The catalogue BUILDS each operator from the machine's formats, so the mismatch is unrepresentable
-    # rather than merely caught; this walks the whole catalogue and pins that.
-    options = _everything_configured()
-    ops = build_ops(options, options.wint_min)
-    for name in (field.name for field in fields(OperatorOptions)):
-        operator: HardwareOperator = getattr(ops, name)
-        for port, ty in [*operator.operand_ports.items(), *operator.output_ports.items()]:
-            if isinstance(ty, FloatType):
-                assert ty.fmt == ops.float_format, (name, port)
-            if isinstance(ty, IntType):
-                assert ty.fmt == ops.int_format, (name, port)
 
 
 def test_every_operator_is_publicly_configurable() -> None:

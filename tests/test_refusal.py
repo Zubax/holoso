@@ -9,7 +9,7 @@ transformation; refusing the survivors convicts only what is left after every de
 The charter's license makes this sound: a refusal is a liberty the compiler takes, never a guarantee, so a MISSED
 refusal is not a defect while a WRONG answer always is.
 
-The divisions are exercised in `test_arithmetic_behavior`, which owns that operator's behaviour, and the arm that only
+The divisions are exercised in `test_arithmetic_behavior`, which owns that operator's behavior, and the arm that only
 HIR proves dead in `test_passes`. What is here is what those do not reach: a dead constant expression, constants that
 only a further optimization round deletes, and an indeterminate form that optimization erases.
 """

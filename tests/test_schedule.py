@@ -34,13 +34,11 @@ from holoso._lir import (
     ScheduledOp,
     Boundary,
     WideConstRef,
-    WideOperand,
     landing_cycle,
     read_cycle,
     read_sources_per_port,
 )
 from holoso._lir._ir import (
-    BoolCopy,
     Early,
     InPlace,
     WideCopy,
@@ -55,7 +53,6 @@ from holoso._mir._ir import MirBuilder
 from holoso._operators import (
     BoolAndPrimitive,
     BoolInversion,
-    BoolToFloatPrimitive,
     FAddPrimitive,
     FCmpPrimitive,
     FDivPrimitive,
@@ -72,14 +69,18 @@ from holoso._value import ScalarValue
 from ._modelref import (
     early_install,
     build_model_and_interpreter,
+    instantiated_modules,
     mir_options,
     staged_fadd_options,
     ChainedSlots,
     COMPARATOR_OP_CASES,
+    COMPARATOR_OPTIONS_CASES,
     default_mir,
+    default_options,
     DEFAULT_UNROLL_MAX_TRIPS,
     diamond_then_loop_kernel,
     OperatorCase,
+    OptionsCase,
     overlap_dead_arm_spill_kernel,
     overlap_div_err_kernel,
     overlap_spill_kernel,
@@ -92,6 +93,7 @@ from ._modelref import (
     SelectHold,
 )
 from . import _options as lean
+from ._public import divsqrt_builds, instance_count, issues, landings, register_counts
 
 FMT = FloatFormat(6, 18)
 
@@ -105,19 +107,22 @@ def _examples_on_path() -> Iterator[None]:
     sys.path.remove(_EXAMPLES_DIR)
 
 
-OPS = mir_options(
-    Options(
-        operator=OperatorOptions(
-            fadd=lean.fadd(),
-            fmul=lean.fmul(),
-            fdivsqrt=lean.fdivsqrt(),
-            fmul_ilog2=lean.fmul_ilog2(),
-            fcmp=lean.fcmp(),
-        ),
-        ffmt=FMT,
-        wmultiplier=18,
-    )
+OPTIONS = Options(
+    operator=OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fdivsqrt=lean.fdivsqrt(),
+        fmul_ilog2=lean.fmul_ilog2(),
+        fcmp=lean.fcmp(),
+    ),
+    ffmt=FMT,
+    wmultiplier=18,
 )
+OPS = mir_options(OPTIONS)
+_FROZEN_OPTIONS = replace(
+    OPTIONS, regalloc_effort=FROZEN_TUNING.effort, regalloc_register_price=FROZEN_TUNING.register_price
+)
+_RELATIONS = ("<", "≤", ">", "≥", "==", "≠")
 _FETCH_LAG = 2  # the datapath lag the tests schedule against: one less than the 3-stage control fetch they build
 
 
@@ -830,14 +835,6 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
             self._e = x
             return z * 3.0 + 1.0
 
-    class Dormant:  # a slot that never changes
-        def __init__(self) -> None:
-            self._p = 1.0
-
-        def __call__(self, x: float) -> float:
-            self._p = self._p
-            return x + self._p
-
     class BoolLatch:  # a one-cycle transaction: the boundary install shares the live-in's landing PC
         def __init__(self) -> None:
             self._f = False
@@ -1017,7 +1014,6 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
             [(1.0, 2.0), (-1.0, 2.0), (1.5, 4.0), (-2.0, 1.0)],
         ),
         ("Early", build_lir(_run(Early().__call__), "Early"), [(0.5,), (1.5,)]),
-        ("Dormant", build_lir(_run(Dormant().__call__), "Dormant"), [(0.5,), (1.5,)]),
         (
             "BoolToggle",
             build_lir(_run(BoolToggle().__call__), "BoolToggle"),
@@ -1042,7 +1038,7 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
             model = {pc for pc in model_bool.get(bslot.reg.index, set()) if 1 <= pc <= last}
             assert tint == model, f"{name}: bool slot {bslot.name} tint {sorted(tint)} != model {sorted(model)}"
             compared += 1
-    assert compared >= 15, f"expected every kernel to contribute its slots, compared only {compared}"
+    assert compared >= 14, f"expected every kernel to contribute its slots, compared only {compared}"
 
 
 def _respilling_kernel(x: float, y: float, a: bool, b: bool) -> float:
@@ -1208,10 +1204,14 @@ def test_cfg_branch_conditions_reuse_boolean_registers() -> None:
             a = a + 4.0
         return a
 
-    lir = build_lir(_run(f, replace(OPS, ifconv_max_ops=0)), "branches", FROZEN_TUNING)
-    assert sum(1 for b in lir.blocks for op in b.ops if op.inst.operator.name == "fcmp") == 3
-    assert lir.bool_register_count == 1
-    model = build_model(lir)
+    result = synthesize(f, replace(_FROZEN_OPTIONS, ifconv_max_ops=0), name="branches")
+    verilog = result.verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    relations = [tap for firing in issues(verilog) for tap in firing if any(r in tap for r in _RELATIONS)]
+    assert len(relations) == 3
+    _, boolean = register_counts(verilog)
+    assert boolean == 1
+    model = result.numerical_model.elaborate()
     for vector in itertools.product((-1.0, 1.0), repeat=3):
         assert float(model.run(*vector)[0]) == f(*vector), vector
 
@@ -1227,9 +1227,10 @@ def test_diamond_op_result_arms_coalesce() -> None:
             z = x * y
         return z * x  # an operator use of the merged value, not only the boundary output
 
-    lir = build_lir(_run(f, replace(OPS, ifconv_max_ops=0)), "phicoal")
-    assert sum(len(b.copies) for b in lir.blocks) == 0, "the diamond's op-result arms must coalesce away their copies"
-    model = build_model(lir)
+    result = synthesize(f, replace(OPTIONS, ifconv_max_ops=0), name="phicoal")
+    # The kernel has no inline operation, so a landing could only be a phi copy.
+    assert landings(result.verilog_output.verilog) == [], "the diamond's op-result arms must coalesce away their copies"
+    model = result.numerical_model.elaborate()
     for a, b in ((2.0, 3.0), (-2.0, 3.0), (1.5, -4.0)):
         ref = (a + b) * a if a > 0.0 else (a * b) * a
         got = float(model.run(a, b)[0])
@@ -1241,15 +1242,21 @@ def test_loop_carried_phi_coalesces_only_when_non_interfering() -> None:
     # back-edge arm (an op result) do not interfere, so they coalesce -- the loop body installs no register-source copy.
     # Only the entry constants (acc=0, i=0) keep their copies. (The public value twin is
     # test_public_api_behavior.py test_pure_loop_carried_recurrence_matches_reference.)
-    def f(x: float) -> float:
+    def f(x: float, n: float) -> float:
         acc = 0.0
         i = 0.0
-        while i < 3.0:
+        while i < n:  # a trip count the compiler cannot see keeps the loop
             acc = acc + x
             i = i + 1.0
         return acc
 
     lir = build_lir(_run(f), "accum")
+    assert any(
+        isinstance(block.terminator, Jump)
+        and isinstance(block.terminator.target, int)
+        and lir.block_base[block.terminator.target] <= lir.block_base[block.index]
+        for block in lir.blocks
+    ), "the premise of this test: a back edge"
     register_source_copies = [
         copy for block in lir.blocks for copy in block.copies if isinstance(copy.source.source, RegRef)
     ]
@@ -1345,10 +1352,11 @@ def test_stateful_slot_register_gaps_are_reused() -> None:
         R_diag=[1e3, 1e-6],
         Q_diag=np.array([1e-3, 1e9, 1e-9]),
     )
-    lir = build_lir(_run(filt.update), "ekf1_stateful", FROZEN_TUNING)
+    result = synthesize(filt.update, _FROZEN_OPTIONS, name="ekf1_stateful")
     # Gap reuse sheds the fully-reserved 53 down to the count the frozen tuning settles on (the allocator trades
     # registers for mux arms at the configured price, so the count is a property of the tuning).
-    assert lir.wide_register_count == 47
+    wide, _ = register_counts(result.verilog_output.verilog)
+    assert wide == 47
 
 
 def test_mirrors_mark_only_the_symmetric_taps() -> None:
@@ -1414,20 +1422,19 @@ def test_bool_to_float_cast_result_is_live_on_its_landing_cycle() -> None:
 def test_two_relations_over_one_operand_pair_fuse_into_one_firing() -> None:
     # Two DIFFERENT relations over the same operand pair tap two distinct output ports of one comparator activation,
     # so they fuse into a single firing: one instance issue, one operand read, two boolean writes -- the multi-output
-    # machinery exercised end to end on the boolean side. The model must still produce both values correctly.
+    # machinery exercised end to end on the boolean side. The model must still produce both values correctly, which
+    # also holds the two simultaneous landings to distinct registers.
     def f(a: float, b: float) -> tuple[float, ...]:
         below = a < b
         same = a == b
         return float(below), float(same)
 
-    lir = build_lir(_run(f), "fused_relations")
-    firings = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
-    assert len(firings) == 1, "lt and eq taps of one operand pair must fuse into one comparator firing"
-    (firing,) = firings
-    assert len(firing.taps) == 2
-    assert len(firing.writes) == 2
-    assert len({write.dst for write in firing.writes}) == 2  # simultaneous landings get distinct registers
-    model = build_model(lir)
+    result = synthesize(f, OPTIONS, name="fused_relations")
+    verilog = result.verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    (firing,) = issues(verilog)
+    assert len(firing) == 2, "lt and eq taps of one operand pair must fuse into one comparator firing"
+    model = result.numerical_model.elaborate()
     for a, b in [(1.0, 2.0), (2.0, 1.0), (1.5, 1.5)]:
         below, same = (float(v) for v in model.run(a, b))
         assert below == float(a < b) and same == float(a == b), f"a={a} b={b}"
@@ -1481,20 +1488,12 @@ def test_select_folds_arm_signs_into_operand_conditioners() -> None:
         y = x if c > 0.0 else -x
         return y
 
-    lir = build_lir(_run(f), "signed_select")
-    assert len(lir.blocks) == 1, "the diamond must fully if-convert"
-    selects = [
-        op
-        for block in lir.blocks
-        for op in block.inline_ops
-        if isinstance(op.primitive, SelectPrimitive) and op.primitive.scalar_type.is_wide
-    ]
-    assert len(selects) == 1
-    (select,) = selects
-    cond, arm_true, arm_false = select.operands
-    assert isinstance(arm_true, WideOperand) and arm_true.conditioner == FloatSignControl.IDENTITY
-    assert isinstance(arm_false, WideOperand) and arm_false.conditioner == FloatSignControl.NEGATE
-    assert not [op for block in lir.blocks for op in block.ops if op.inst.operator.name != "fcmp"]
+    verilog = synthesize(f, OPTIONS, name="signed_select").verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1 and len(issues(verilog)) == 1
+    (select,) = landings(verilog)  # a diamond left unconverted would land phi copies instead of one select
+    _, arms = select.split("?")
+    arm_true, arm_false = arms.split(":")
+    assert not arm_true.startswith("-") and arm_false.startswith("-"), select
     # The public value twin is test_public_api_behavior.py test_sign_folds_into_select_both_orientations.
 
 
@@ -1541,20 +1540,18 @@ def test_an_input_latched_by_a_working_ret_block_installs_on_its_first_cycle() -
 def test_not_folds_into_every_sink_position() -> None:
     # A semantic NOT never materializes hardware: it becomes a free inversion conditioner at each consumer. The
     # kernel routes one comparison's negation into a logic operand, a bool output, and a bool->float cast, and reads
-    # the comparison plain too, so the flag lands as computed; the LIR must contain NO inline op beyond the band and
-    # the casts, and the inversions must ride the operand sidebands.
+    # the comparison plain too, so the flag lands as computed; nothing may land beyond the band and the casts, and the
+    # inversions must ride the operand sidebands.
     def f(a: float, b: float, c: float) -> tuple[float, ...]:
         above = a > b
         flag = not above
         out_logic = flag and (c > 0.0)
         return float(flag), float(out_logic), float(above)
 
-    lir = build_lir(_run(f), "not_sinks")
-    inline_kinds = sorted(type(op.primitive).__name__ for block in lir.blocks for op in block.inline_ops)
-    assert inline_kinds == ["BoolAndPrimitive"] + ["BoolToFloatPrimitive"] * 3, inline_kinds
-    band = next(op for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolAndPrimitive))
-    flag_operand, _ = band.operands
-    assert isinstance(flag_operand, BoolOperand) and flag_operand.inversion == BoolInversion(True)
+    landed = landings(synthesize(f, OPTIONS, name="not_sinks").verilog_output.verilog)
+    assert len(landed) == 4 and sum("=float(" in landing for landing in landed) == 3, landed
+    (band,) = [landing for landing in landed if ")&(" in landing]
+    assert "=(~" in band, band
     # The public value twins are test_public_api_behavior.py's per-position NOT tests (logic operand, bool output).
 
 
@@ -1568,8 +1565,8 @@ def test_not_on_a_branch_condition_swaps_the_targets() -> None:
             y = b / (a * a + 1.0)
         return y
 
-    lir = build_lir(_run(f), "not_branch")
-    assert not any(block.inline_ops for block in lir.blocks), "the NOT must not materialize any gate"
+    verilog = synthesize(f, OPTIONS, name="not_branch").verilog_output.verilog
+    assert landings(verilog) == [], "the NOT must not materialize any gate"
     # The public value twin is test_public_api_behavior.py test_not_as_branch_condition.
 
 
@@ -1578,11 +1575,8 @@ def test_double_negation_cancels() -> None:
         flag = not (not (a > b))
         return float(flag)
 
-    lir = build_lir(_run(f), "double_not")
-    casts = [op for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolToFloatPrimitive)]
-    (cast,) = casts
-    (operand,) = cast.operands
-    assert isinstance(operand, BoolOperand) and operand.inversion == BoolInversion()
+    (cast,) = landings(synthesize(f, OPTIONS, name="double_not").verilog_output.verilog)
+    assert "=float(b" in cast, cast
     # The public value twin is test_public_api_behavior.py test_double_negation_is_identity.
 
 
@@ -1592,14 +1586,14 @@ def test_value_consumed_in_both_polarities_shares_one_producer() -> None:
         flag = a > b
         return float(flag), float(not flag)
 
-    lir = build_lir(_run(f), "both_polarities")
-    comparisons = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp"]
-    assert len(comparisons) == 1 and len(comparisons[0].writes) == 1, "one tap serves both polarities"
+    verilog = synthesize(f, OPTIONS, name="both_polarities").verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    assert [len(firing) for firing in issues(verilog)] == [1], "one tap serves both polarities"
     # The public value twin is test_public_api_behavior.py test_comparison_in_both_polarities.
 
 
-@pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
-def test_inverted_bool_phi_arm_installs_with_opposite_polarities(config: OperatorCase) -> None:
+@pytest.mark.parametrize("config", COMPARATOR_OPTIONS_CASES, ids=lambda config: config.label)
+def test_inverted_bool_phi_arm_installs_with_opposite_polarities(config: OptionsCase) -> None:
     # The headline NOT-folding generalization end to end: a bool phi whose two arms reference the SAME base value under
     # opposite inversions (one arm rewrites the flag as its own negation). The two install copies must carry
     # opposite-polarity sources, and the model must take the correct value on both paths. The division keeps the
@@ -1613,18 +1607,12 @@ def test_inverted_bool_phi_arm_installs_with_opposite_polarities(config: Operato
             d = b
         return float(flag), d
 
-    lir = build_lir(_run(f, config.make_mir(FMT)), f"inverted_arm_{config.label}")
-    sources = [
-        (write.source.source, write.source.inversion)
-        for block in lir.blocks
-        for write in block.copies
-        if isinstance(write, BoolCopy)
-    ]
-    flag_sources = [(src, inv) for src, inv in sources if isinstance(src, BoolRegRef)]
-    assert len(flag_sources) == 2, flag_sources
-    (src_a, inv_a), (src_b, inv_b) = flag_sources
-    assert src_a == src_b, "both arms read the same base flag register"
-    assert {inv_a, inv_b} == {BoolInversion(), BoolInversion(True)}, "the arms carry opposite polarities"
+    verilog = synthesize(f, config.make_options(FMT), name=f"inverted_arm_{config.label}").verilog_output.verilog
+    # The kernel has no inline boolean operation, so every boolean landing is an install copy.
+    copies = [landing for landing in landings(verilog) if landing.startswith("b")]
+    assert len(copies) == 2, copies
+    assert len({copy.replace("~", "") for copy in copies}) == 1, "both arms read the same base flag register"
+    assert sum("~" in copy for copy in copies) == 1, "the arms carry opposite polarities"
     # The public value twin is test_public_api_behavior.py test_not_in_boolean_phi_arm.
 
 
@@ -1637,11 +1625,14 @@ def test_boolean_registers_are_reused_within_a_block() -> None:
             x = (x - 1.0) if x > 1.0 else (x + 1.0)
         return x
 
-    lir = build_lir(_run(f), "breg_reuse", FROZEN_TUNING)
-    conditions = sum(1 for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp")
+    result = synthesize(f, _FROZEN_OPTIONS, name="breg_reuse")
+    verilog = result.verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    conditions = len([tap for firing in issues(verilog) for tap in firing if any(r in tap for r in _RELATIONS)])
     assert conditions == 6, "the unrolled chain carries six comparisons"
-    assert lir.bool_register_count == 1, "disjoint condition lifetimes must share one register"
-    model = build_model(lir)
+    _, boolean = register_counts(verilog)
+    assert boolean == 1, "disjoint condition lifetimes must share one register"
+    model = result.numerical_model.elaborate()
     for x in (0.0, 3.5, -2.0):
         assert float(model.run(x)[0]) == f(x), x
 
@@ -1654,11 +1645,13 @@ def test_boolean_logic_chain_reuses_registers_on_the_tight_same_bank_edge() -> N
     def f(a: float, b: float, c: float, d: float, e: float, g: float) -> float:
         return 1.0 if (a > b and c > d and e > g and a > d and b > e) else 0.0
 
-    lir = build_lir(_run(f), "bool_chain", FROZEN_TUNING)
-    comparisons = sum(1 for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcmp")
-    ands = sum(1 for block in lir.blocks for op in block.inline_ops if isinstance(op.primitive, BoolAndPrimitive))
+    verilog = synthesize(f, _FROZEN_OPTIONS, name="bool_chain").verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    comparisons = len([tap for firing in issues(verilog) for tap in firing if any(r in tap for r in _RELATIONS)])
+    ands = sum(")&(" in landing for landing in landings(verilog))
     assert (comparisons, ands) == (5, 4)
-    assert lir.bool_register_count == 2, "the chained flags must reuse registers"
+    _, boolean = register_counts(verilog)
+    assert boolean == 2, "the chained flags must reuse registers"
     # The public value twin for the tight same-bank edge is test_overlap_behavior.py
     # test_cross_bank_chain_edges_match_reference.
 
@@ -1707,7 +1700,9 @@ def test_unread_public_state_keeps_only_its_port() -> None:
     assert not flt.wide_state_slots
 
 
-_CORDIC_OPS = default_mir(FMT)
+_CORDIC_OPTIONS = default_options(FMT)
+
+_CORDIC_RESULTS = ("sin(", "cos(", "atan2(", "hypot(")
 
 
 def _instance_counts(lir: Lir) -> Counter[str]:
@@ -1718,13 +1713,11 @@ def _firings(lir: Lir, mnemonic: str) -> list[PooledScheduledOp]:
     return [op for block in lir.blocks for op in block.ops if op.inst.operator.name == mnemonic]
 
 
-def _multiplier_ops(instances: int) -> MirOptions:
-    return mir_options(
-        Options(
-            operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(instances=instances), fcmp=lean.fcmp()),
-            ffmt=FMT,
-            wmultiplier=18,
-        )
+def _multiplier_options(instances: int) -> Options:
+    return Options(
+        operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul(instances=instances), fcmp=lean.fcmp()),
+        ffmt=FMT,
+        wmultiplier=18,
     )
 
 
@@ -1733,11 +1726,12 @@ def _four_products(a: float, b: float, c: float, d: float) -> tuple[float, float
 
 
 def test_a_second_multiplier_shortens_an_independent_product_chain() -> None:
-    one = build_lir(_run(_four_products, _multiplier_ops(1)), "products_one")
-    two = build_lir(_run(_four_products, _multiplier_ops(2)), "products_two")
-    assert _instance_counts(one)["fmul"] == 1 and _instance_counts(two)["fmul"] == 2
-    assert len(_firings(two, "fmul")) == len(_firings(one, "fmul")) == 4
-    assert (one.min_latency, two.min_latency) == (7, 5)
+    one = synthesize(_four_products, _multiplier_options(1), name="products_one")
+    two = synthesize(_four_products, _multiplier_options(2), name="products_two")
+    assert instance_count(one.verilog_output.verilog, "fmul") == 1
+    assert instance_count(two.verilog_output.verilog, "fmul") == 2
+    assert len(issues(two.verilog_output.verilog)) == len(issues(one.verilog_output.verilog)) == 4
+    assert (one.latency[0], two.latency[0]) == (7, 5)
 
 
 def test_a_dependent_product_chain_leaves_the_second_multiplier_uninstantiated() -> None:
@@ -1745,9 +1739,9 @@ def test_a_dependent_product_chain_leaves_the_second_multiplier_uninstantiated()
     def chain(a: float, b: float, c: float, d: float) -> float:
         return a * b * c * d
 
-    lir = build_lir(_run(chain, _multiplier_ops(2)), "products_chain")
-    assert _instance_counts(lir)["fmul"] == 1
-    assert len(_firings(lir, "fmul")) == 3
+    verilog = synthesize(chain, _multiplier_options(2), name="products_chain").verilog_output.verilog
+    assert instance_count(verilog, "fmul") == 1
+    assert len(issues(verilog)) == 3
 
 
 def _sums_awaited_unequally(x: int, y: int, z: int, w: int, v: int) -> tuple[int, int]:
@@ -1833,9 +1827,10 @@ def test_relations_ride_the_sort_of_the_same_operands() -> None:
     def kernel(a: float, b: float) -> tuple[float, float, bool, bool]:
         return min(a, -b), max(a, -b), a < -b, -b < a
 
-    lir = build_lir(_run(kernel, _multiplier_ops(1)), "sort_coalesce")
-    firings = _firings(lir, "fcmp")
-    assert len(firings) == 1 and len(firings[0].writes) == 4
+    verilog = synthesize(kernel, _multiplier_options(1), name="sort_coalesce").verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    (firing,) = issues(verilog)
+    assert len(firing) == 4
 
 
 def test_a_relation_rides_the_sort_whatever_spells_its_sign_chain() -> None:
@@ -1844,9 +1839,10 @@ def test_a_relation_rides_the_sort_whatever_spells_its_sign_chain() -> None:
     def kernel(a: float, b: float) -> tuple[float, bool]:
         return min(abs(-a), b), abs(a) < b
 
-    lir = build_lir(_run(kernel, _multiplier_ops(1)), "sort_sign_chain")
-    firings = _firings(lir, "fcmp")
-    assert len(firings) == 1 and len(firings[0].writes) == 2
+    verilog = synthesize(kernel, _multiplier_options(1), name="sort_sign_chain").verilog_output.verilog
+    assert instance_count(verilog, "fcmp") == 1
+    (firing,) = issues(verilog)
+    assert len(firing) == 2
 
 
 def test_hypot_fuses_with_atan2_regardless_of_operand_order() -> None:
@@ -1855,36 +1851,36 @@ def test_hypot_fuses_with_atan2_regardless_of_operand_order() -> None:
     def kernel(y: float, x: float) -> tuple[float, float]:
         return math.hypot(x, y), math.atan2(y, x)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "hypot_swapped_fuse")
-    assert _instance_counts(lir).get("fcordic") == 1 and "fcmp" not in _instance_counts(lir)
-    firings = _firings(lir, "fcordic")
-    assert len(firings) == 1 and len(firings[0].writes) == 2
+    verilog = synthesize(kernel, _CORDIC_OPTIONS, name="hypot_swapped_fuse").verilog_output.verilog
+    assert instance_count(verilog, "fcordic") == 1 and instance_count(verilog, "fcmp") == 0
+    (firing,) = [firing for firing in issues(verilog) if firing[0].startswith(_CORDIC_RESULTS)]
+    assert len(firing) == 2
 
 
 def test_lone_sin_is_one_firing_with_untapped_cos() -> None:
     def kernel(x: float) -> float:
         return math.sin(x)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "lone_sin")
-    firings = _firings(lir, "fcordic")
-    assert len(firings) == 1 and len(firings[0].writes) == 1
+    verilog = synthesize(kernel, _CORDIC_OPTIONS, name="lone_sin").verilog_output.verilog
+    assert instance_count(verilog, "fcordic") == 1
+    (firing,) = [firing for firing in issues(verilog) if firing[0].startswith(_CORDIC_RESULTS)]
+    assert len(firing) == 1
 
 
 def test_lone_hypot_decomposes_without_spinning_up_a_cordic() -> None:
     def kernel(y: float, x: float) -> float:
         return math.hypot(y, x)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "lone_hypot")
-    counts = _instance_counts(lir)
-    assert "fcordic" not in counts  # no CORDIC is spun up for a hypotenuse that has no angle beside it
+    verilog = synthesize(kernel, _CORDIC_OPTIONS, name="lone_hypot").verilog_output.verilog
+    assert instance_count(verilog, "fcordic") == 0  # no CORDIC is spun up for a hypotenuse that has no angle beside it
     # The exponent scaling needs no comparator and no division, and the root sees a sum of two squares taken at a scale
     # that cannot overflow.
-    assert counts.get("fdivsqrt") == 1 and counts.get("filog2") == 1
-    assert "fcmp" not in counts
-    firings = _firings(lir, "fdivsqrt")
-    assert not any(isinstance(primitive, FDivPrimitive) for op in firings for primitive, _ in op.taps)
+    assert divsqrt_builds(verilog) == [1] and instance_count(verilog, "filog2") == 1
+    assert instance_count(verilog, "fcmp") == 0
     # Both legs are extracted on the one instance and all three scalings ride one scaler.
-    assert len(_firings(lir, "filog2")) == 2 and len(_firings(lir, "fmul_ilog2")) == 3
+    assert instance_count(verilog, "fmul_ilog2") == 1
+    taps = [tap for firing in issues(verilog) for tap in firing]
+    assert sum(tap.startswith("ilog2(") for tap in taps) == 2 and sum("×2^" in tap for tap in taps) == 3
 
 
 def test_a_zero_leg_costs_a_magnitude_nothing() -> None:
@@ -1896,10 +1892,13 @@ def test_a_zero_leg_costs_a_magnitude_nothing() -> None:
     def three(a: float, b: float, c: float) -> float:
         return math.hypot(a, b, c)
 
-    padded, bare = (build_lir(_run(k, _CORDIC_OPS), n) for k, n in ((four, "zero_leg"), (three, "no_zero_leg")))
-    assert _instance_counts(padded) == _instance_counts(bare)
-    for mnemonic in ("filog2", "fmul_ilog2", "fmul", "fadd", "iadds"):
-        assert len(_firings(padded, mnemonic)) == len(_firings(bare, mnemonic)), mnemonic
+    padded = synthesize(four, _CORDIC_OPTIONS, name="zero_leg")
+    bare = synthesize(three, _CORDIC_OPTIONS, name="no_zero_leg")
+    assert instantiated_modules(padded) == instantiated_modules(bare)
+    padded_verilog, bare_verilog = padded.verilog_output.verilog, bare.verilog_output.verilog
+    for operator in ("filog2", "fmul_ilog2", "fmul", "fadd", "iadds"):
+        assert instance_count(padded_verilog, operator) == instance_count(bare_verilog, operator), operator
+    assert sorted(issues(padded_verilog)) == sorted(issues(bare_verilog))
 
 
 def test_dropping_a_zero_leg_hands_the_pair_back_to_the_cordic() -> None:
@@ -1908,10 +1907,10 @@ def test_dropping_a_zero_leg_hands_the_pair_back_to_the_cordic() -> None:
     def kernel(y: float, x: float) -> tuple[float, float]:
         return math.hypot(y, x, 0.0), math.atan2(y, x)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "zero_leg_fuse")
-    assert len(_firings(lir, "fcordic")) == 1
-    counts = _instance_counts(lir)
-    assert "filog2" not in counts and "fdivsqrt" not in counts
+    verilog = synthesize(kernel, _CORDIC_OPTIONS, name="zero_leg_fuse").verilog_output.verilog
+    assert instance_count(verilog, "fcordic") == 1
+    assert len([firing for firing in issues(verilog) if firing[0].startswith(_CORDIC_RESULTS)]) == 1
+    assert instance_count(verilog, "filog2") == 0 and instance_count(verilog, "fdivsqrt") == 0
 
 
 def test_a_two_legged_magnitude_still_fuses_with_an_adjacent_atan2() -> None:
@@ -1919,16 +1918,17 @@ def test_a_two_legged_magnitude_still_fuses_with_an_adjacent_atan2() -> None:
     def kernel(y: float, x: float) -> tuple[float, float]:
         return math.hypot(y, x), math.atan2(y, x)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "narity_pair_fuse")
-    assert len(_firings(lir, "fcordic")) == 1
-    assert "filog2" not in _instance_counts(lir)
+    verilog = synthesize(kernel, _CORDIC_OPTIONS, name="narity_pair_fuse").verilog_output.verilog
+    assert instance_count(verilog, "fcordic") == 1
+    assert len([firing for firing in issues(verilog) if firing[0].startswith(_CORDIC_RESULTS)]) == 1
+    assert instance_count(verilog, "filog2") == 0
 
 
 def test_independent_sincos_share_one_instance_spaced_by_ii() -> None:
     def kernel(a: float, b: float) -> tuple[float, float, float, float]:
         return math.sin(a), math.cos(a), math.sin(b), math.cos(b)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "two_sincos_ii")
+    lir = build_lir(_run(kernel, mir_options(_CORDIC_OPTIONS)), "two_sincos_ii")
     _assert_two_firings_at_minimal_ii(lir, "fcordic")
 
 
@@ -1936,7 +1936,7 @@ def test_independent_atan2_share_one_instance_spaced_by_ii() -> None:
     def kernel(a: float, b: float, c: float, d: float) -> tuple[float, float]:
         return math.atan2(a, b), math.atan2(c, d)
 
-    lir = build_lir(_run(kernel, _CORDIC_OPS), "two_atan2_ii")
+    lir = build_lir(_run(kernel, mir_options(_CORDIC_OPTIONS)), "two_atan2_ii")
     _assert_two_firings_at_minimal_ii(lir, "fcordic")
 
 

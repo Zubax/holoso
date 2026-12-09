@@ -1,12 +1,11 @@
 """
 The rewrites that share work rather than rewriting one expression in place.
 
-Op counts are asserted on MIR rather than on the emitted Verilog because an operator is one module however many times it
-fires, so the RTL cannot tell six divisions from four. Values are asserted against exact references wherever a rule
-changes the rounding, and against the un-rewritten spelling wherever it must not.
+Op counts are read off the firings the emitted microcode lists, not off the instantiated modules: an operator is one
+module however many times it fires, so the modules cannot tell six divisions from four. Values are asserted against
+exact references wherever a rule changes the rounding, and against the un-rewritten spelling wherever it must not.
 """
 
-import collections
 import dataclasses
 import itertools
 import math
@@ -23,20 +22,10 @@ from holoso import (
     OperatorOptions,
     Options,
 )
-from holoso._eel import lower
-from holoso._mir import MirOperation, MirPhi
-from holoso._mir import lower as lower_to_mir
 
-from ._modelref import (
-    hardware_name,
-    DEFAULT_UNROLL_MAX_TRIPS,
-    build_lir,
-    default_tolerance,
-    mir_options,
-    within,
-)
+from ._modelref import default_tolerance, within
 from . import _options as lean
-from ._public import instance_count
+from ._public import instance_count, issues, landings, register_counts
 
 FMT = FloatFormat(8, 18)
 _FMA = zkf.Fma(fmt=FMT, wmultiplier=lean.WMULTIPLIER)
@@ -57,27 +46,24 @@ def _options(*, fma: bool) -> Options:
     )
 
 
-def _mnemonics(fn: Callable[..., object], options: Options) -> collections.Counter[str]:
-    hir = lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir
-    mir = lower_to_mir(hir, mir_options(options))
-    counts: collections.Counter[str] = collections.Counter()
-    for block in mir.blocks:
-        for vid in block.operations:
-            node = mir.nodes[vid]
-            assert isinstance(node, MirOperation)
-            counts[hardware_name(node.primitive)] += 1
-    return counts
+def _pinned(fn: Callable[..., object], options: Options, name: str) -> holoso.SynthesisResult:
+    """
+    A build whose allocation is read. The register allocator decides the register counts and the order in which a
+    commutative firing reads its operands, which the microcode spells, so its effort is pinned.
+    """
+    return holoso.synthesize(fn, dataclasses.replace(options, regalloc_effort=0), name=name)
 
 
-def _schedule(fn: Callable[..., object], options: Options, name: str) -> tuple[int, int]:
-    """The shipped program's schedule."""
-    lir = build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), name)
-    return lir.min_latency, lir.last_pc
+def _issued(result: holoso.SynthesisResult) -> list[str]:
+    return sorted(tap for firing in issues(result.verilog_output.verilog) for tap in firing)
+
+
+def _outputs(result: holoso.SynthesisResult, *args: float) -> tuple[float, ...]:
+    return tuple(float(v) for v in result.numerical_model.elaborate().run(*args))
 
 
 def _run(fn: Callable[..., object], options: Options, name: str, *args: float) -> tuple[float, ...]:
-    model = holoso.synthesize(fn, options, name=name).numerical_model.elaborate()
-    return tuple(float(v) for v in model.run(*args))
+    return _outputs(holoso.synthesize(fn, options, name=name), *args)
 
 
 def _quantized(value: float) -> float:
@@ -105,12 +91,13 @@ def test_a_negated_factor_negates_the_product() -> None:
         return -(a * b), a * b, c - a * b, -(a * b), c - a * b
 
     options = _options(fma=False)
-    assert _mnemonics(spelled, options) == collections.Counter({"fmul": 1, "fadd": 1})
+    result = _pinned(spelled, options, "negated_factor")
+    assert _issued(result) == ["r+-r", "r×r"]
     for a, b, c in [(0.1, 0.7, 2.5), (-3.0, 7.0, 1e-3), (1e3, -1e-3, -1.0)]:
         product = _quantized(_quantized(a) * _quantized(b))
         difference = _quantized(_quantized(c) - product)
         want = (-product, product, difference, -product, difference)
-        assert _run(spelled, options, "negated_factor", a, b, c) == want
+        assert _outputs(result, a, b, c) == want
         assert _run(plain, options, "negated_product", a, b, c) == want
 
 
@@ -119,8 +106,9 @@ def test_a_fused_product_by_a_constant_composes_with_the_scaling_under_it() -> N
     def kernel(a: float, c: float) -> float:
         return math.fma(a * 2.0, -3.0, c)
 
-    assert _mnemonics(kernel, _options(fma=True)) == collections.Counter({"ffma": 1})
-    model = _fused_model(kernel, "composed_fma")
+    result = _pinned(kernel, _options(fma=True), "composed_fma")
+    assert _issued(result) == ["-r×c+r"]
+    model = result.numerical_model.elaborate()
     rng = np.random.default_rng(0xC0)
     for _ in range(100):
         a, c = (float(np.float32(rng.standard_normal() * 7)) for _ in range(2))
@@ -133,8 +121,9 @@ def test_a_fused_product_composes_onto_a_scaling_another_consumer_keeps() -> Non
         t = a * 5.0
         return math.fma(t, 3.0, c), t
 
-    assert _mnemonics(kernel, _options(fma=True)) == collections.Counter({"ffma": 1, "fmul": 1})
-    model = _fused_model(kernel, "composed_shared")
+    result = _pinned(kernel, _options(fma=True), "composed_shared")
+    assert _issued(result) == ["r×c", "r×c+r"]
+    model = result.numerical_model.elaborate()
     rng = np.random.default_rng(0xC1)
     for _ in range(100):
         a, c = (float(np.float32(rng.standard_normal() * 7)) for _ in range(2))
@@ -149,8 +138,9 @@ def test_a_fused_product_and_an_addend_scaled_alike_are_one_scaling_of_their_sum
     def apart(a: float, c: float) -> float:
         return 3.0 * c + 3.0 * a
 
-    assert _mnemonics(fused, _options(fma=True)) == collections.Counter({"fadd": 1, "fmul": 1})
-    fused_model, apart_model = _fused_model(fused, "factored_fma"), _fused_model(apart, "factored_apart")
+    fused_result = _pinned(fused, _options(fma=True), "factored_fma")
+    assert _issued(fused_result) == ["r+r", "r×c"]
+    fused_model, apart_model = fused_result.numerical_model.elaborate(), _fused_model(apart, "factored_apart")
     for a, c in [(0.1, 0.7), (7.7, 0.3), (-2.5, 1e-3)]:
         want = [FMT.encode(3.0 * _quantized(_quantized(a) + _quantized(c))).bits]
         assert _bits(fused_model, a, c) == _bits(apart_model, a, c) == want, (a, c)
@@ -165,10 +155,12 @@ def test_a_sum_cancels_across_a_fused_product_by_a_constant() -> None:
     def cancelled(a: float, b: float) -> float:
         return math.fma(a, 1e-3, b) - b
 
-    assert _mnemonics(gathered, _options(fma=True)) == collections.Counter({"fmul": 1})
-    assert _run(gathered, _options(fma=True), "gathered_fma", 1.25) == (6.25,)
-    assert _mnemonics(cancelled, _options(fma=True)) == collections.Counter({"fmul": 1})
-    (got,) = _run(cancelled, _options(fma=True), "cancelled_fma", 1.0, 1000.0)
+    gathered_result = _pinned(gathered, _options(fma=True), "gathered_fma")
+    assert _issued(gathered_result) == ["r×c"]
+    assert _outputs(gathered_result, 1.25) == (6.25,)
+    cancelled_result = _pinned(cancelled, _options(fma=True), "cancelled_fma")
+    assert _issued(cancelled_result) == ["r×c"]
+    (got,) = _outputs(cancelled_result, 1.0, 1000.0)
     assert within(got, 1e-3, *default_tolerance(FMT, 2, magnitude=1e-3))
 
 
@@ -177,10 +169,10 @@ def _two_divides(x: float, y: float) -> tuple[float, float]:
 
 
 def test_a_division_is_answered_from_a_reciprocal_already_computed() -> None:
-    counts = _mnemonics(_two_divides, _options(fma=False))
-    assert counts["fdivsqrt"] == 1 and counts["fmul"] == 1
+    result = _pinned(_two_divides, _options(fma=False), "shared_recip")
+    assert _issued(result) == ["c/r", "r×r"]
     for x, y in ((3.0, 7.0), (7.0, 3.0), (5.0, 6.0)):
-        recip, quotient = _run(_two_divides, _options(fma=False), "shared_recip", x, y)
+        recip, quotient = _outputs(result, x, y)
         assert quotient != _quantized(x / y), "the vector must tell the shared reciprocal from a second divide"
         assert recip == _quantized(1.0 / y)
         assert quotient == _quantized(x * recip), "the quotient is the product with the shared reciprocal"
@@ -190,8 +182,7 @@ def test_a_reciprocal_of_a_product_uses_the_reciprocals_of_its_factors() -> None
     def kernel(x: float, m: float) -> tuple[float, float, float]:
         return 1.0 / m, 1.0 / (m * m), x / (m * m)
 
-    counts = _mnemonics(kernel, _options(fma=False))
-    assert counts["fdivsqrt"] == 1 and counts["fmul"] == 2
+    assert _issued(_pinned(kernel, _options(fma=False), "recip_product")) == ["c/r", "r×r", "r×r"]
 
 
 def test_reciprocal_of_a_product_parts_company_at_zero_times_infinity() -> None:
@@ -209,7 +200,7 @@ def test_divisions_without_a_reciprocal_are_left_alone() -> None:
     def kernel(a: float, b: float, y: float) -> tuple[float, float]:
         return a / y, b / y
 
-    assert _mnemonics(kernel, _options(fma=False))["fdivsqrt"] == 2
+    assert _issued(_pinned(kernel, _options(fma=False), "two_divisions")) == ["r/r", "r/r"]
 
 
 def test_the_sharing_passes_do_not_strand_a_reciprocal_between_them() -> None:
@@ -233,8 +224,7 @@ def test_a_reciprocal_the_round_would_delete_is_not_adopted() -> None:
         z = 0.0 * r
         return x / y + z
 
-    counts = _mnemonics(kernel, _options(fma=False))
-    assert counts["fdivsqrt"] == 1 and counts["fmul"] == 0
+    assert _issued(_pinned(kernel, _options(fma=False), "unadopted")) == ["r/r"]
 
 
 def test_an_infinite_constant_leaves_a_sum_opaque() -> None:
@@ -244,7 +234,7 @@ def test_an_infinite_constant_leaves_a_sum_opaque() -> None:
     def kernel(x: float) -> tuple[float, float]:
         return x + inf, 2.0 * x + 2.0 * inf
 
-    assert _mnemonics(kernel, _options(fma=False))["fadd"] == 2
+    assert _issued(_pinned(kernel, _options(fma=False), "opaque")) == ["r+c", "r+c", "r×2^c"]
 
 
 def _equal_scales(x: float, y: float) -> float:
@@ -266,22 +256,22 @@ def _pow2_through_a_negation(x: float, y: float) -> float:
 @pytest.mark.parametrize(
     "kernel,expected",
     [
-        (_equal_scales, {"fmul": 1, "fadd": 1}),
-        (_opposite_scales, {"fmul": 1, "fadd": 1}),
-        (_pow2_through_a_negation, {"fmul_ilog2": 1, "fadd": 1}),
+        (_equal_scales, ["r+r", "r×c"]),
+        (_opposite_scales, ["r+-r", "r×c"]),
+        (_pow2_through_a_negation, ["r+-r", "r×2^c"]),
     ],
     ids=["equal", "opposite-sign", "power-of-two-through-a-negation"],
 )
 def test_a_common_significand_is_factored_out_of_a_sum(
-    kernel: Callable[[float, float], float], expected: dict[str, int]
+    kernel: Callable[[float, float], float], expected: list[str]
 ) -> None:
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter(expected)
+    assert _issued(_pinned(kernel, _options(fma=False), "factored")) == expected
 
 
 def test_factoring_declines_where_it_removes_nothing() -> None:
     # Carrying an exponent step inside retires nothing: it swaps a multiply for a scaler and moves the multiply
     # behind the addition. `3x + 6y` tells the two apart: factored it would read fmul + fmul_ilog2 + fadd.
-    assert _mnemonics(_differing_exponents, _options(fma=False)) == collections.Counter({"fmul": 2, "fadd": 1})
+    assert _issued(_pinned(_differing_exponents, _options(fma=False), "unfactored")) == ["r+r", "r×c", "r×c"]
 
 
 def test_factoring_declines_where_the_scalings_are_read_elsewhere() -> None:
@@ -291,7 +281,7 @@ def test_factoring_declines_where_the_scalings_are_read_elsewhere() -> None:
         s = 2.0 * y
         return -t + -s, t, s
 
-    assert _mnemonics(kernel, _options(fma=False))["fmul_ilog2"] == 2
+    assert _issued(_pinned(kernel, _options(fma=False), "scalings_read")) == ["r+r", "r×2^c", "r×2^c"]
 
 
 def test_factoring_leaves_an_addend_the_fold_already_answered() -> None:
@@ -331,8 +321,9 @@ def test_a_sum_of_one_value_is_a_scaling_of_it() -> None:
     def kernel(x: float) -> float:
         return x + x + x
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
-    assert _run(kernel, _options(fma=False), "thrice", 1.5) == (4.5,)
+    result = _pinned(kernel, _options(fma=False), "thrice")
+    assert _issued(result) == ["r×c"]
+    assert _outputs(result, 1.5) == (4.5,)
 
 
 def test_a_cancelling_difference_is_answered_by_its_remainder() -> None:
@@ -340,8 +331,9 @@ def test_a_cancelling_difference_is_answered_by_its_remainder() -> None:
     def kernel(x: float) -> float:
         return x - 0.999 * x
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
-    got = _run(kernel, _options(fma=False), "cancelling", 1.0)[0]
+    result = _pinned(kernel, _options(fma=False), "cancelling")
+    assert _issued(result) == ["r×c"]
+    got = _outputs(result, 1.0)[0]
     assert got == _quantized(1.0 - 0.999), f"{got} is not the exact remainder rounded once"
 
 
@@ -356,12 +348,12 @@ def test_a_sum_that_cancels_entirely_needs_no_operation() -> None:
         # Every term cancels; the float64 oracle's -1.0 at these magnitudes is its own rounding.
         return (x + y) - x - y
 
-    assert _mnemonics(restored, _options(fma=False)) == collections.Counter()
-    assert _mnemonics(offset, _options(fma=False)) == collections.Counter()
-    assert _mnemonics(erased, _options(fma=False)) == collections.Counter()
-    assert _run(restored, _options(fma=False), "restored", 3.25, 1e9) == (3.25,)
-    assert _run(offset, _options(fma=False), "offset", 1e9) == (1.0,)
-    assert _run(erased, _options(fma=False), "erased", 1e20, 1.0) == (0.0,)
+    results = [_pinned(kernel, _options(fma=False), kernel.__name__) for kernel in (restored, offset, erased)]
+    assert [_issued(result) for result in results] == [[], [], []]
+    assert [landings(result.verilog_output.verilog) for result in results] == [[], [], []]
+    assert _outputs(results[0], 3.25, 1e9) == (3.25,)
+    assert _outputs(results[1], 1e9) == (1.0,)
+    assert _outputs(results[2], 1e20, 1.0) == (0.0,)
 
 
 def test_a_form_the_pass_gave_up_on_is_not_read_as_a_scaling_of_itself() -> None:
@@ -387,7 +379,7 @@ def test_a_cancellation_holds_with_coefficients_near_the_bit_limit() -> None:
             nominal = 0.9 * nominal + y
         return perturbed - nominal
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
+    assert _issued(_pinned(kernel, _options(fma=False), "near_the_limit")) == ["r×c"]
 
 
 def test_a_sum_cancels_however_many_terms_it_carries() -> None:
@@ -403,8 +395,9 @@ def test_a_sum_cancels_however_many_terms_it_carries() -> None:
             total = total - p
         return total
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter()
-    assert _run(kernel, _options(fma=False), "hundred_terms", 1.5, 2.0) == (2.0,)
+    result = _pinned(kernel, _options(fma=False), "hundred_terms")
+    assert _issued(result) == [] and landings(result.verilog_output.verilog) == []
+    assert _outputs(result, 1.5, 2.0) == (2.0,)
 
 
 def _relations_over_one_pair(x: float) -> tuple[bool, bool]:
@@ -419,8 +412,9 @@ def test_relations_over_one_pair_keep_the_pair() -> None:
     # Settling the constant on the right mirrors the ordering relation too, so `3.0 < x` and `x > 3.0` fire once.
     options = _options(fma=False)
     for kernel in (_relations_over_one_pair, _relations_in_mixed_spelling):
-        assert _schedule(kernel, options, kernel.__name__)[0] == 4
-        model = holoso.synthesize(kernel, options, name=kernel.__name__).numerical_model.elaborate()
+        result = holoso.synthesize(kernel, options, name=kernel.__name__)
+        assert result.latency[0] == 4
+        model = result.numerical_model.elaborate()
         for x in (2.0, 3.0, 4.0):
             assert tuple(model.run(x)) == (x == 3.0, 3.0 < x), (kernel.__name__, x)
 
@@ -483,13 +477,11 @@ def _one_flag_and_its_not(a: float, b: float) -> tuple[bool, bool]:
 def test_a_flag_and_its_complement_hold_one_register() -> None:
     # The complement is a NOT folded into its reader, however the kernel spells it.
     options = _options(fma=False)
-    spelled = build_lir(
-        lower_to_mir(lower(_both_polarities_of_one_flag, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "spelled"
+    spelled, negated = (
+        register_counts(_pinned(fn, options, name).verilog_output.verilog)
+        for fn, name in ((_both_polarities_of_one_flag, "spelled"), (_one_flag_and_its_not, "negated"))
     )
-    negated = build_lir(
-        lower_to_mir(lower(_one_flag_and_its_not, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "negated"
-    )
-    assert spelled.bool_register_count == negated.bool_register_count
+    assert spelled[1] == negated[1]
 
 
 def _one_gate_spelled_two_ways(c: bool, a: float, b: float) -> tuple[bool, bool]:
@@ -504,11 +496,10 @@ def _one_gate_read_twice(c: bool, a: float, b: float) -> tuple[bool, bool]:
 def test_a_gate_over_a_flag_and_over_its_complement_spelled_alike_is_one_gate() -> None:
     # Once `a >= b` and `not (a < b)` are one value, the two gates over them read the same operands and are one.
     options = _options(fma=False)
-    lirs = [
-        build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), fn.__name__)
+    gates = [
+        len(landings(_pinned(fn, options, fn.__name__.strip("_")).verilog_output.verilog))
         for fn in (_one_gate_spelled_two_ways, _one_gate_read_twice)
     ]
-    gates = [sum(len(block.inline_ops) for block in lir.blocks) for lir in lirs]
     assert gates[0] == gates[1]
 
 
@@ -938,13 +929,10 @@ def test_an_inverted_merge_arm_costs_what_a_plain_one_does(
 ) -> None:
     # A flag every reader inverts lands inverted, so it reaches the merged register as written, not through a copy.
     options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0)
-    results = [holoso.synthesize(fn, options, name=fn.__name__.strip("_")) for fn in (inverted, plain)]
+    results = [_pinned(fn, options, fn.__name__.strip("_")) for fn in (inverted, plain)]
     assert results[0].latency == results[1].latency
-    lirs = [
-        build_lir(lower_to_mir(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), fn.__name__)
-        for fn in (inverted, plain)
-    ]
-    assert lirs[0].bool_register_count == lirs[1].bool_register_count
+    counts = [register_counts(result.verilog_output.verilog) for result in results]
+    assert counts[0][1] == counts[1][1]
     model = results[0].numerical_model.elaborate()
     for vector in ((True, 1.0, 2.0, 0.0, 0.0), (False, 0.0, 0.0, 2.0, 1.0), (True, 2.0, 2.0, 1.0, 3.0)):
         assert bool(model.run(*vector)[0]) == inverted(*vector)
@@ -956,8 +944,9 @@ def _mixed_spelling(x: float, z: float) -> tuple[float, float]:
 
 def test_a_product_the_source_wrote_and_one_an_answer_mints_are_one_node() -> None:
     # Without a canonical operand order the answer's product and the written `5.0 * z` would be two nodes.
-    assert _mnemonics(_mixed_spelling, _options(fma=False)) == collections.Counter({"fmul": 1})
-    assert _run(_mixed_spelling, _options(fma=False), "mixed_spelling", 4.0, 3.0) == (15.0, 15.0)
+    result = _pinned(_mixed_spelling, _options(fma=False), "mixed_spelling")
+    assert _issued(result) == ["r×c"]
+    assert _outputs(result, 4.0, 3.0) == (15.0, 15.0)
 
 
 def _answered_as_a_number(x: float, y: float) -> tuple[float, float]:
@@ -968,8 +957,9 @@ def _answered_as_a_number(x: float, y: float) -> tuple[float, float]:
 
 def test_a_sum_answered_as_a_number_reads_nothing() -> None:
     # A number is computed from nothing, so the sums the cancelled one read die with it.
-    assert _mnemonics(_answered_as_a_number, _options(fma=False)) == collections.Counter({"fmul": 2, "fadd": 1})
-    assert _run(_answered_as_a_number, _options(fma=False), "answered_number", 4.0, 3.0) == (0.0, 81.0)
+    result = _pinned(_answered_as_a_number, _options(fma=False), "answered_number")
+    assert _issued(result) == ["r+r", "r×c", "r×c"]
+    assert _outputs(result, 4.0, 3.0) == (0.0, 81.0)
 
 
 def _cancels_around_another_sum(x: float, y: float, z: float) -> tuple[float, float]:
@@ -981,10 +971,9 @@ def _cancels_around_another_sum(x: float, y: float, z: float) -> tuple[float, fl
 
 def test_a_sum_whose_terms_cancel_is_answered_wherever_it_stands() -> None:
     # Two collapses in one block, the second reading a value the first retires.
-    assert _mnemonics(_cancels_around_another_sum, _options(fma=False)) == collections.Counter(
-        {"fmul_ilog2": 2, "fadd": 1}
-    )
-    assert _run(_cancels_around_another_sum, _options(fma=False), "cancels_around", 4.0, 3.0, 2.0) == (2.0, 40.0)
+    result = _pinned(_cancels_around_another_sum, _options(fma=False), "cancels_around")
+    assert _issued(result) == ["r+r", "r×2^c", "r×2^c"]
+    assert _outputs(result, 4.0, 3.0, 2.0) == (2.0, 40.0)
 
 
 def _through_a_free_answer(x: float, y: float, z: float) -> tuple[float, float, float]:
@@ -997,8 +986,9 @@ def _through_a_free_answer(x: float, y: float, z: float) -> tuple[float, float, 
 
 def test_an_answer_reads_the_value_another_answer_left() -> None:
     # A collapse whose operand is itself an answered sum reads the answer, not the addition it replaced.
-    assert _mnemonics(_through_a_free_answer, _options(fma=False)) == collections.Counter({"fmul": 3, "fadd": 2})
-    assert _run(_through_a_free_answer, _options(fma=False), "through_free", 2.0, 3.0, 4.0) == (57.0, 19.0, 15.0)
+    result = _pinned(_through_a_free_answer, _options(fma=False), "through_free")
+    assert _issued(result) == ["r+r", "r+r", "r×c", "r×c", "r×c"]
+    assert _outputs(result, 2.0, 3.0, 4.0) == (57.0, 19.0, 15.0)
 
 
 def _summed_through_a_merge(x: float, y: float, c: bool) -> float:
@@ -1012,10 +1002,10 @@ def _summed_through_a_merge(x: float, y: float, c: bool) -> float:
 def test_a_merge_carries_the_arm_it_reads() -> None:
     # Liveness reaches through a merge to what an answered arm reads, or the arm's addition would stand.
     options = dataclasses.replace(_options(fma=False), ifconv_max_ops=0)  # keep the branch, so the merge is a phi
-    mir = lower_to_mir(lower(_summed_through_a_merge, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options))
-    assert any(isinstance(node, MirPhi) for node in mir.nodes.values()), "the premise: the merge is a phi"
-    assert _mnemonics(_summed_through_a_merge, options) == collections.Counter({"fdivsqrt": 1})
-    model = holoso.synthesize(_summed_through_a_merge, options, name="merged_arm").numerical_model.elaborate()
+    result = _pinned(_summed_through_a_merge, options, "merged_arm")
+    assert result.latency[1] is None, "the premise: the branch survives"
+    assert _issued(result) == ["r/r"]
+    model = result.numerical_model.elaborate()
     for c in (True, False):
         assert float(model.run(2.0, 3.0, c)[0]) == _summed_through_a_merge(2.0, 3.0, c), f"c={c}"
 
@@ -1033,10 +1023,10 @@ def test_a_sum_is_answered_over_the_settled_graph() -> None:
     # The arms intern into one only after if-conversion and the merge folds only in the round after that. An answer
     # taken before it folds rounds `s` to `x` alone, and the difference then cancels to nothing where the settled sum
     # still carries `1e-20 * x`.
-    counts = _mnemonics(_summed_once_the_merge_folds, _options(fma=False))
-    assert counts["fmul"] == 1 and counts["fadd"] == 0
+    result = _pinned(_summed_once_the_merge_folds, _options(fma=False), "settled_sum")
+    assert _issued(result) == ["r×c"]
     for c in (True, False):
-        (out,) = _run(_summed_once_the_merge_folds, _options(fma=False), "settled_sum", 3.0, c)
+        (out,) = _outputs(result, 3.0, c)
         assert out == pytest.approx(3e-20, rel=1e-4, abs=0), f"c={c}"
 
 
@@ -1048,8 +1038,7 @@ def test_a_sign_operand_is_not_credited_as_retired() -> None:
         s = 5.0 * b
         return -9.0 * a + 15.0 * b, -t + s, t, s
 
-    counts = _mnemonics(kernel, _options(fma=False))
-    assert counts["fmul"] == 4 and counts["fadd"] == 2
+    assert _issued(_pinned(kernel, _options(fma=False), "sign_operand")) == ["-r+r", "-r+r", "r×c", "r×c", "r×c", "r×c"]
 
 
 _WIDE = Options(
@@ -1070,8 +1059,9 @@ def test_a_collapse_declines_a_coefficient_the_host_cannot_name() -> None:
         b = a * 2.0**-100
         return b + b + b
 
-    assert _mnemonics(kernel, _WIDE) == collections.Counter({"fmul_ilog2": 2, "fadd": 1})
-    model = holoso.synthesize(kernel, _WIDE, name="underflowed_collapse").numerical_model.elaborate()
+    result = _pinned(kernel, _WIDE, "underflowed_collapse")
+    assert _issued(result) == ["r+r", "r×2^c", "r×2^c"]
+    model = result.numerical_model.elaborate()
     assert float(model.run(2.0**1000)[0]) == kernel(2.0**1000)
 
 
@@ -1082,8 +1072,9 @@ def test_a_collapse_declines_a_subnormal_coefficient() -> None:
         b = a * 2.0**-59
         return b + b + b
 
-    assert _mnemonics(kernel, _WIDE) == collections.Counter({"fmul_ilog2": 2, "fadd": 1})
-    model = holoso.synthesize(kernel, _WIDE, name="subnormal_collapse").numerical_model.elaborate()
+    result = _pinned(kernel, _WIDE, "subnormal_collapse")
+    assert _issued(result) == ["r+r", "r×2^c", "r×2^c"]
+    model = result.numerical_model.elaborate()
     assert float(model.run(2.0**1000)[0]) == 3.0 * 2.0**-59
 
 
@@ -1094,8 +1085,9 @@ def test_a_power_of_two_answer_needs_no_host_float() -> None:
         b = a * 2.0**600
         return b + b
 
-    assert _mnemonics(kernel, _WIDE) == collections.Counter({"fmul_ilog2": 1})
-    model = holoso.synthesize(kernel, _WIDE, name="exact_exponent").numerical_model.elaborate()
+    result = _pinned(kernel, _WIDE, "exact_exponent")
+    assert _issued(result) == ["r×2^c"]
+    model = result.numerical_model.elaborate()
     assert float(model.run(2.0**-1000)[0]) == 2.0**201
 
 
@@ -1107,8 +1099,9 @@ def test_a_sum_that_cancels_to_a_number_no_host_float_names_stands() -> None:
         b = x * 2.0**600
         return a, a - b
 
-    assert _mnemonics(kernel, _WIDE)["fadd"] == 2
-    model = holoso.synthesize(kernel, _WIDE, name="huge_constant_stands").numerical_model.elaborate()
+    result = _pinned(kernel, _WIDE, "huge_constant_stands")
+    assert _issued(result) == ["r+-r", "r+c", "r×2^c", "r×2^c"]
+    model = result.numerical_model.elaborate()
     scaled, got = model.run(0.0)
     assert isinstance(got, FloatValue) and got == scaled
     fmt = _WIDE.ffmt
@@ -1124,8 +1117,7 @@ def _collapse_retires_nothing(x: float) -> tuple[float, float]:
 
 def test_a_collapse_is_taken_whether_or_not_it_retires_anything() -> None:
     # Every collapse replaces an addition with at most one operation, so nothing is priced: `{x: 6}` is a multiply.
-    counts = _mnemonics(_collapse_retires_nothing, _options(fma=False))
-    assert counts["fadd"] == 0 and counts["fmul"] == 2
+    assert _issued(_pinned(_collapse_retires_nothing, _options(fma=False), "retires_nothing")) == ["r×c", "r×c"]
 
 
 def test_a_collapse_asks_for_the_operator_its_answer_needs() -> None:
@@ -1139,12 +1131,12 @@ def test_a_collapse_asks_for_the_operator_its_answer_needs() -> None:
     def five_minus_two(x: float) -> float:
         return 5.0 * x - 2.0 * x
 
-    assert _mnemonics(doubled, _options(fma=False)) == collections.Counter({"fmul_ilog2": 1})
-    assert _mnemonics(tripled, _options(fma=False)) == collections.Counter({"fmul": 1})
-    assert _run(doubled, _options(fma=False), "doubled", 1.25) == (2.5,)
-    assert _run(tripled, _options(fma=False), "tripled", 1.25) == (3.75,)
-    assert _mnemonics(five_minus_two, _options(fma=True)) == collections.Counter({"fmul": 1})
-    assert _run(five_minus_two, _options(fma=True), "five_minus_two", 2.0) == (6.0,)
+    results = [_pinned(kernel, _options(fma=False), kernel.__name__) for kernel in (doubled, tripled)]
+    results.append(_pinned(five_minus_two, _options(fma=True), "five_minus_two"))
+    assert [_issued(result) for result in results] == [["r×2^c"], ["r×c"], ["r×c"]]
+    assert _outputs(results[0], 1.25) == (2.5,)
+    assert _outputs(results[1], 1.25) == (3.75,)
+    assert _outputs(results[2], 2.0) == (6.0,)
 
 
 def test_twin_products_of_opposite_sign_share_one_multiply() -> None:
@@ -1152,8 +1144,9 @@ def test_twin_products_of_opposite_sign_share_one_multiply() -> None:
     def kernel(x: float) -> tuple[float, float]:
         return x * 3.0, x * -3.0
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1})
-    assert _run(kernel, _options(fma=False), "twins", 2.0) == (6.0, -6.0)
+    result = _pinned(kernel, _options(fma=False), "twins")
+    assert _issued(result) == ["r×c"]
+    assert _outputs(result, 2.0) == (6.0, -6.0)
 
 
 def test_a_difference_of_equal_scalings_is_one_scaling_of_the_difference() -> None:
@@ -1161,8 +1154,9 @@ def test_a_difference_of_equal_scalings_is_one_scaling_of_the_difference() -> No
     def kernel(x: float, y: float) -> float:
         return 3.0 * x - 3.0 * y
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1, "fadd": 1})
-    assert _run(kernel, _options(fma=False), "scaled_difference", 2.0, 0.5) == (4.5,)
+    result = _pinned(kernel, _options(fma=False), "scaled_difference")
+    assert _issued(result) == ["r+-r", "r×c"]
+    assert _outputs(result, 2.0, 0.5) == (4.5,)
 
 
 def test_a_negative_scaling_composes_through_its_sign_before_it_is_factored() -> None:
@@ -1171,8 +1165,9 @@ def test_a_negative_scaling_composes_through_its_sign_before_it_is_factored() ->
         t = x * 1.5
         return t * -2.0 + 3.0 * y
 
-    assert _mnemonics(kernel, _options(fma=False)) == collections.Counter({"fmul": 1, "fadd": 1})
-    assert _run(kernel, _options(fma=False), "composed_negative", 2.0, 1.0) == (-3.0,)
+    result = _pinned(kernel, _options(fma=False), "composed_negative")
+    assert _issued(result) == ["r+-r", "r×c"]
+    assert _outputs(result, 2.0, 1.0) == (-3.0,)
 
 
 def test_a_written_subnormal_literal_keeps_its_magnitude() -> None:
@@ -1186,8 +1181,9 @@ def test_a_written_subnormal_literal_keeps_its_magnitude() -> None:
         ffmt=fmt,
         wmultiplier=18,
     )
-    assert _mnemonics(kernel, options) == collections.Counter({"fmul": 1, "fmul_ilog2": 1})
-    (got,) = _run(kernel, options, "subnormal_literal", 1e300)
+    result = _pinned(kernel, options, "subnormal_literal")
+    assert _issued(result) == ["r×2^c", "r×c"]
+    (got,) = _outputs(result, 1e300)
     assert within(got, -3e-10, *default_tolerance(fmt, 2, magnitude=3e-10))
 
 
@@ -1202,10 +1198,11 @@ def test_a_fused_product_by_a_written_subnormal_literal_peels_its_sign_too() -> 
         ffmt=fmt,
         wmultiplier=18,
     )
-    assert _mnemonics(kernel, options) == collections.Counter({"ffma": 1, "fmul_ilog2": 1})
-    (got,) = _run(kernel, options, "fused_subnormal_literal", 1e300, 1.0)
+    result = _pinned(kernel, options, "fused_subnormal_literal")
+    assert _issued(result) == ["-r×2^c", "r×c+r"]
+    (got,) = _outputs(result, 1e300, 1.0)
     assert within(got, 1.0 - 3e-10, *default_tolerance(fmt, 2, magnitude=1.0))
-    (got,) = _run(kernel, options, "fused_subnormal_literal", 1e300, 0.0)
+    (got,) = _outputs(result, 1e300, 0.0)
     assert within(got, -3e-10, *default_tolerance(fmt, 2, magnitude=3e-10))
 
 
@@ -1216,8 +1213,9 @@ def test_composition_stops_where_the_composed_coefficient_is_unnameable() -> Non
         d = (y * 2.0**600) * 2.0**600
         return b * 3.0 + d * 3.0
 
-    assert _mnemonics(kernel, _WIDE) == collections.Counter({"fmul": 1, "fmul_ilog2": 1, "fadd": 1})
-    assert _run(kernel, _WIDE, "unnameable_composition", 2.0**-1000, 2.0**-1000) == (6.0 * 2.0**200,)
+    result = _pinned(kernel, _WIDE, "unnameable_composition")
+    assert _issued(result) == ["r+r", "r×2^c", "r×c"]
+    assert _outputs(result, 2.0**-1000, 2.0**-1000) == (6.0 * 2.0**200,)
 
 
 def _shared_inner_scaling(x: float, y: float) -> tuple[float, float]:
@@ -1227,7 +1225,6 @@ def _shared_inner_scaling(x: float, y: float) -> tuple[float, float]:
 
 def test_a_scaling_composes_down_to_the_layer_another_consumer_wants() -> None:
     # `p` is read twice, so the outer scaling composes onto it and stops: factoring the pair still costs one multiply.
-    assert _mnemonics(_shared_inner_scaling, _options(fma=False)) == collections.Counter(
-        {"fmul": 1, "fmul_ilog2": 1, "fadd": 1}
-    )
-    assert _run(_shared_inner_scaling, _options(fma=False), "shared_inner", 2.0, 5.0) == (6.0, 22.0)
+    result = _pinned(_shared_inner_scaling, _options(fma=False), "shared_inner")
+    assert _issued(result) == ["r+r", "r×2^c", "r×c"]
+    assert _outputs(result, 2.0, 5.0) == (6.0, 22.0)

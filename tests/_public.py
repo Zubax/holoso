@@ -31,6 +31,36 @@ def landings(verilog: str) -> list[str]:
     return found
 
 
+def issues(verilog: str) -> list[list[str]]:
+    """
+    Every firing the microcode ROM's comments list, in step order, as the results it serves, each spelled with its
+    registers as `r` and its constants as `c`: `issue r0=r0//r1 & r1=r0%r1` is the one firing `["r//r", "r%r"]`, and
+    `issue r1=r0×c0, r0=r0×c1+r1` the two firings `["r×c"]` and `["r×c+r"]`.
+    """
+    found: list[list[str]] = []
+    for comment in re.findall(r"ucode_q <= \S+;  // (.*)$", verilog, re.MULTILINE):
+        for clause in comment.split("; "):
+            if clause.startswith("issue "):
+                for firing in clause.removeprefix("issue ").split(", "):
+                    found.append([_ANONYMOUS.sub(r"\1", tap.split("=", 1)[1]) for tap in firing.split(" & ")])
+    return found
+
+
+_ANONYMOUS = re.compile(r"\b([rcb])\d+\b")
+
+
+def last_address(verilog: str) -> int:
+    """The last microcode ROM address, which is the schedule length: every block's steps tile the ROM."""
+    return max(int(address) for address in re.findall(r"^\s+(\d+): ucode_q <=", verilog, re.MULTILINE))
+
+
+def register_counts(verilog: str) -> tuple[int, int]:
+    """The wide and the boolean register counts of the kernel's two register banks."""
+    (wide,) = re.findall(r"^localparam\s+NREG\s*=\s*(\d+);", verilog, re.MULTILINE)
+    (boolean,) = re.findall(r"^localparam\s+NBREG\s*=\s*(\d+);", verilog, re.MULTILINE)
+    return int(wide), int(boolean)
+
+
 def module_of(verilog: str, instance: str) -> str:
     """The module the kernel instantiates as the named instance (`u_fadd_0`, ...)."""
     modules: list[str] = re.findall(rf"^(\S+) {instance} \($", verilog, re.MULTILINE)

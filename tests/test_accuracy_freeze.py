@@ -11,10 +11,10 @@ against the lane rather than above it, and the first drift trips it.
 Bounded per lane, in ulps of the lane's own scale -- the scaling `OutputTolerance.allowance` applies where a lane
 has a budget, so a figure reads against the one permitting it -- are the MAXIMUM, which the budget bounds, and the
 RMS, which is what actually moves when a rewrite shifts many transactions a little rather than one a lot. A lane
-whose figures both round away is omitted, so its bound is zero and any error there is a regression. Every spec is
-measured at every format it declares and with `ffma` both absent and configured, since the fused operator changes
-which operand is rounded wherever a kernel reaches it, and the reference suite drives only the first format at the
-default operator set. A kernel that reaches no fused multiply-add builds one machine either way, so its two rows agree.
+whose figures both round away is omitted, so its bound is zero and any error there is a regression. Every spec with
+a float output is measured at every format it declares, since the reference suite drives only the first format at
+the default operator set, and again with `ffma` configured wherever that changes the build, since the fused operator
+changes which operand is rounded wherever a kernel reaches it.
 
 Each figure is an upper bound taken on the build that froze it, not an equality: a rewrite that improves a lane
 passes, and re-taking the row keeps the bound tight. Figures are independent of `HOLOSO_REGALLOC_EFFORT`, and of
@@ -32,81 +32,31 @@ from ._examples import DEFAULT_RANDOM_COUNT, SPECS, ExampleSpec
 from ._modelref import unit_roundoff
 from ._refdrive import FloatLane, drive
 from . import _options as lean
+from ._public import instance_count
 
 # Kernel label -> lane -> the (maximum, RMS) it may not exceed, each an upper bound taken on the build that froze
 # it, as in `test_metrics.py`. A lane absent from a row was exact over the whole sequence, so its bound is zero.
 # Rounded to two and three decimals: finer is last-bit noise in the float64 oracle, coarser hides a real drift.
 _BASELINE: dict[str, dict[str, tuple[float, float]]] = {
     "madd-e8m36": {"out_0": (0.71, 0.216)},
-    "madd-e8m36-ffma": {"out_0": (0.71, 0.216)},
     "signal_window-e8m36": {},
-    "signal_window-e8m36-ffma": {},
     "poly3-e8m36": {"out_0": (0.18, 0.055)},
     "poly3-e8m36-ffma": {"out_0": (0.24, 0.046)},
     "iir1_lpf-e8m36": {"state_y": (0.17, 0.077)},
-    "iir1_lpf-e8m36-ffma": {"state_y": (0.17, 0.077)},
     "iir1_hpf-e8m36": {"out_0": (0.26, 0.098), "state_lpf_y": (0.17, 0.077)},
-    "iir1_hpf-e8m36-ffma": {"out_0": (0.26, 0.098), "state_lpf_y": (0.17, 0.077)},
     "pid-e8m36": {"out_0": (0.05, 0.011), "state_integral": (0.03, 0.023), "state_prev_error": (0.25, 0.078)},
-    "pid-e8m36-ffma": {"out_0": (0.05, 0.011), "state_integral": (0.03, 0.023), "state_prev_error": (0.25, 0.078)},
-    "schmitt_trigger-e8m36": {},
-    "schmitt_trigger-e8m36-ffma": {},
-    "quadrature_encoder-e8m36": {},
-    "quadrature_encoder-e8m36-ffma": {},
-    "phase_frequency_detector-e8m36": {},
-    "phase_frequency_detector-e8m36-ffma": {},
-    "latching_fault_register-e8m36": {},
-    "latching_fault_register-e8m36-ffma": {},
-    "majority_voter-e6m18": {},
-    "majority_voter-e6m18-ffma": {},
     "iq_oscillator-e8m36": {"out_0": (0.25, 0.123), "out_1": (0.26, 0.126)},
-    "iq_oscillator-e8m36-ffma": {"out_0": (0.25, 0.123), "out_1": (0.26, 0.126)},
-    "nco-e6m18": {},
-    "nco-e6m18-ffma": {},
     "image_agc_streamed-e8m36": {
         "state_analog_gain": (7.21, 1.694),
         "state_digital_gain": (8.59, 2.631),
         "state_exposure_s": (3.76, 1.31),
     },
-    "image_agc_streamed-e8m36-ffma": {
-        "state_analog_gain": (7.21, 1.694),
-        "state_digital_gain": (8.59, 2.631),
-        "state_exposure_s": (3.76, 1.31),
-    },
-    "pwm-e6m18": {},
-    "pwm-e6m18-ffma": {},
-    "debouncer-e6m18": {},
-    "debouncer-e6m18-ffma": {},
-    "priority_encoder-e6m18": {},
-    "priority_encoder-e6m18-ffma": {},
-    "crc32-e6m18": {},
-    "crc32-e6m18-ffma": {},
-    "fixed_point_pi-e6m18": {},
-    "fixed_point_pi-e6m18-ffma": {},
-    "lfsr16-e6m18": {},
-    "lfsr16-e6m18-ffma": {},
-    "tunable_lowpass-e6m18": {},
-    "tunable_lowpass-e6m18-ffma": {},
-    "uart_tx-e6m18": {},
-    "uart_tx-e6m18-ffma": {},
-    "uart_rx-e6m18": {},
-    "uart_rx-e6m18-ffma": {},
     "recip_newton-e8m36": {"out_0": (0.7, 0.293)},
-    "recip_newton-e8m36-ffma": {"out_0": (0.7, 0.293)},
     "remainder-e8m36": {},
-    "remainder-e8m36-ffma": {},
-    "octave_index-e6m18": {},
-    "octave_index-e6m18-ffma": {},
-    "octave_index-e8m36": {},
-    "octave_index-e8m36-ffma": {},
     "equal_temperament-e8m36": {"out_0": (2.43, 0.736), "out_1": (0.75, 0.144)},
-    "equal_temperament-e8m36-ffma": {"out_0": (2.43, 0.736), "out_1": (0.75, 0.144)},
     "cordic_sincos-e8m36": {"out_0": (1.12, 0.455), "out_1": (1.15, 0.432)},
-    "cordic_sincos-e8m36-ffma": {"out_0": (1.12, 0.455), "out_1": (1.15, 0.432)},
     "polar_to-e8m36": {"out_0": (0.47, 0.187), "out_1": (0.8, 0.294)},
-    "polar_to-e8m36-ffma": {"out_0": (0.47, 0.187), "out_1": (0.8, 0.294)},
     "polar_from-e8m36": {"out_0": (0.7, 0.198), "out_1": (1.01, 0.215)},
-    "polar_from-e8m36-ffma": {"out_0": (0.7, 0.198), "out_1": (1.01, 0.215)},
     "rigid_body_scalar-e8m36": {
         "out_0": (0.14, 0.065),
         "out_1": (0.12, 0.055),
@@ -124,9 +74,7 @@ _BASELINE: dict[str, dict[str, tuple[float, float]]] = {
         "out_5": (0.08, 0.023),
     },
     "kepler-e8m36": {"out_0": (0.36, 0.149)},
-    "kepler-e8m36-ffma": {"out_0": (0.36, 0.149)},
     "integrator-e8m36": {"state_y": (0.76, 0.32)},
-    "integrator-e8m36-ffma": {"state_y": (0.76, 0.32)},
     "ekf1_stateless-e8m36": {
         "out_0_0": (0.22, 0.066),
         "out_1_0": (0.2, 0.065),
@@ -138,21 +86,8 @@ _BASELINE: dict[str, dict[str, tuple[float, float]]] = {
         "out_7_0": (0.14, 0.035),
         "out_8_0": (0.65, 0.15),
     },
-    "ekf1_stateless-e8m36-ffma": {
-        "out_0_0": (0.22, 0.066),
-        "out_1_0": (0.2, 0.065),
-        "out_2_0": (0.23, 0.068),
-        "out_3_0": (0.33, 0.11),
-        "out_4_0": (0.09, 0.026),
-        "out_5_0": (0.12, 0.04),
-        "out_6_0": (0.33, 0.099),
-        "out_7_0": (0.14, 0.035),
-        "out_8_0": (0.65, 0.15),
-    },
     "fir-e8m36": {"out_0": (0.3, 0.121)},
-    "fir-e8m36-ffma": {"out_0": (0.3, 0.121)},
     "biquad-e8m36": {"out_0": (0.25, 0.102), "state_s1": (0.28, 0.112), "state_s2": (0.12, 0.046)},
-    "biquad-e8m36-ffma": {"out_0": (0.25, 0.102), "state_s1": (0.28, 0.112), "state_s2": (0.12, 0.046)},
     "imu_fusion-e8m36": {
         "out_0_0": (3.07, 0.595),
         "out_0_1": (2.36, 0.93),
@@ -213,17 +148,6 @@ _BASELINE: dict[str, dict[str, tuple[float, float]]] = {
         "state_x_1": (2.99, 1.364),
         "state_x_2": (3.27, 1.521),
     },
-    "ekf1_stateful-e8m36-ffma": {
-        "state_P_urt_0": (8.35, 4.183),
-        "state_P_urt_1": (2.98, 1.121),
-        "state_P_urt_2": (11.42, 5.687),
-        "state_P_urt_3": (3.99, 1.97),
-        "state_P_urt_4": (9.42, 4.307),
-        "state_P_urt_5": (8.06, 5.263),
-        "state_x_0": (3.52, 1.522),
-        "state_x_1": (2.99, 1.364),
-        "state_x_2": (3.27, 1.521),
-    },
     "finite_set_current_controller-e8m36": {
         "out_switch_balance_0": (2.83, 1.235),
         "out_switch_balance_1": (3.0, 1.071),
@@ -235,7 +159,6 @@ _BASELINE: dict[str, dict[str, tuple[float, float]]] = {
         "out_switch_balance_2": (8.17, 3.356),
     },
     "flux_observer-e8m36": {"out_0": (0.92, 0.369), "state_flux_0": (1.01, 0.311), "state_flux_1": (1.09, 0.241)},
-    "flux_observer-e8m36-ffma": {"out_0": (0.92, 0.369), "state_flux_0": (1.01, 0.311), "state_flux_1": (1.09, 0.241)},
     # The closed loop amplifies last-bit differences of the float library's CORDIC trig, so this row tracks its bits.
     "foc-e8m36": {
         "out_0_0": (9.97, 1.907),
@@ -286,10 +209,43 @@ def _options(spec: ExampleSpec, fmt: FloatFormat, fma: bool) -> Options:
     return dataclasses.replace(options, operator=dataclasses.replace(options.operator, ffma=ffma))
 
 
-_CASES = [(spec, fmt, fma) for spec in SPECS for fmt in spec.formats for fma in (False, True)]
+_FLOAT_FREE = {
+    "crc32",
+    "debouncer",
+    "fixed_point_pi",
+    "latching_fault_register",
+    "lfsr16",
+    "majority_voter",
+    "nco",
+    "octave_index",
+    "phase_frequency_detector",
+    "priority_encoder",
+    "pwm",
+    "quadrature_encoder",
+    "schmitt_trigger",
+    "tunable_lowpass",
+    "uart_rx",
+    "uart_tx",
+}
 """
-Every spec, including the one the tolerance check skips: a freeze needs a reference to measure against, not a
-budget to stay under, and the lane whose budget was never derived is exactly the one nothing else watches.
+The specs whose build has no float output port at any format, so there is no lane to measure. This set and the next
+are stated rather than read off the builds because collection would have to synthesize every spec to read them.
+"""
+
+_FUSED = {"finite_set_current_controller", "foc", "imu_fusion", "poly3", "rigid_body_scalar"}
+"""The specs whose build changes when `ffma` is configured; every other spec builds one machine either way."""
+
+_CASES = [
+    (spec, fmt, fma)
+    for spec in SPECS
+    if spec.name not in _FLOAT_FREE
+    for fmt in spec.formats
+    for fma in ((False, True) if spec.name in _FUSED else (False,))
+]
+"""
+Every spec with a float output, including the one the tolerance check skips: a freeze needs a reference to measure
+against, not a budget to stay under, and the lane whose budget was never derived is exactly the one nothing else
+watches.
 """
 # The parametrized test fails on its own where a row is MISSING, but a stale row it never reads would go unnoticed.
 assert sorted(_BASELINE) == sorted(
@@ -333,7 +289,12 @@ def _floor(spec: ExampleSpec, port: str, wants: list[float]) -> float:
 def _lane_errors(spec: ExampleSpec, fmt: FloatFormat, fma: bool) -> dict[str, tuple[float, float]]:
     """Each float lane's (max, RMS) error over the reference sequence, in ulps of the lane's own scale."""
     label = _label(spec, fmt, fma)
-    model = holoso.synthesize(spec.make_kernel(), _options(spec, fmt, fma), name=spec.name).numerical_model.elaborate()
+    result = holoso.synthesize(spec.make_kernel(), _options(spec, fmt, fma), name=spec.name)
+    if not fma:
+        # A spec outside `_FUSED` takes no fused operation when `ffma` is offered, so its plain row speaks for both.
+        fused = holoso.synthesize(spec.make_kernel(), _options(spec, fmt, True), name=spec.name)
+        assert (instance_count(fused.verilog_output.verilog, "ffma") > 0) == (spec.name in _FUSED), label
+    model = result.numerical_model.elaborate()
     unit = unit_roundoff(fmt)
     lanes: dict[str, list[tuple[float, float]]] = {}
     for row in drive(label, model, spec.make_kernel(), spec.inputs, spec.reference_vectors(DEFAULT_RANDOM_COUNT), fmt):

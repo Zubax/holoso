@@ -5,6 +5,7 @@ pins on the location-stripped public `frontend_ir[-1]` where the behavior is inv
 (static-control folding, orphan dropping).
 """
 
+import dataclasses
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
@@ -14,12 +15,8 @@ import numpy as np
 import holoso
 from holoso import OperatorOptions, Options
 from holoso._eel import lower
-from holoso._eel._desugar import desugar
-from holoso._eel._pe import partial_evaluate
 
 from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, instantiated_modules
-from holoso._eel._print import print_eel
-from holoso._hir._evaluate import HirEvaluator
 
 from ._eeloracle import assert_hir_matches_reference
 from ._public import strip_locations
@@ -32,6 +29,20 @@ _FADD = Options(operator=OperatorOptions(fadd=lean.fadd()), wmultiplier=18)
 _FMUL = Options(operator=OperatorOptions(fmul=lean.fmul()), wmultiplier=18)
 _FCMP = Options(operator=OperatorOptions(fcmp=lean.fcmp()), wmultiplier=18)
 _FMUL_ILOG2 = Options(operator=OperatorOptions(fmul_ilog2=lean.fmul_ilog2()), wmultiplier=18)
+_GENERAL_POW = Options(
+    operator=OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fdivsqrt=lean.fdivsqrt(),
+        fcmp=lean.fcmp(),
+        fexp2=lean.fexp2(),
+        flog2=lean.flog2(),
+        fmul_ilog2=lean.fmul_ilog2(),
+        frint=lean.frint(),
+        ffromint=lean.ffromint(),
+    ),
+    wmultiplier=18,
+)
 
 _NEVER = False
 _ENABLED = True
@@ -47,12 +58,6 @@ _XS = (1.0, 2.0)
 def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
     compared = assert_hir_matches_reference(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, fn, vectors, label=fn.__name__)
     assert compared == len(vectors)
-
-
-def _residual_text(fn: Callable[..., object]) -> str:
-    """For the kernels public synthesis refuses; everything that synthesizes pins text via _residual."""
-    assert isinstance(fn, types.FunctionType)
-    return print_eel(partial_evaluate(desugar(fn), fn, None, DEFAULT_UNROLL_MAX_TRIPS))
 
 
 def _residual(fn: Callable[..., object], options: Options) -> str:
@@ -279,7 +284,8 @@ def test_residual_powers_lower_through_the_pow_stub() -> None:
     _oracle(_pow_negative_base_high_exponent, [{"x": -2.0}, {"x": -1.5}, {"x": 3.0}])
     _oracle(_pow_float_exponent, [{"x": 0.0}])
     _oracle(_zero_base_pow, [{"e": 2.5}, {"e": 0.5}])
-    assert "flog2" not in _residual_text(_zero_base_pow)
+    # The degenerate base answers from comparisons alone, without the exp2/log2 pair of the general power.
+    assert instantiated_modules(holoso.synthesize(_zero_base_pow, _GENERAL_POW, name="k")) == {"cmp"}
 
 
 def _overflowing_static_power(x: float) -> float:
@@ -314,23 +320,9 @@ def _exponent_within_the_chain(x: float) -> float:
 def test_a_whole_exponent_past_the_bound_takes_the_general_rung() -> None:
     # The chain spends a trip per exponent bit, so past the bound the exp2/log2 rung takes over, needing hardware
     # the chain does not. Selection gets there without putting an unbounded int through binary64 to judge it.
-    general = Options(
-        operator=OperatorOptions(
-            fadd=lean.fadd(),
-            fmul=lean.fmul(),
-            fdivsqrt=lean.fdivsqrt(),
-            fcmp=lean.fcmp(),
-            fexp2=lean.fexp2(),
-            flog2=lean.flog2(),
-            fmul_ilog2=lean.fmul_ilog2(),
-            frint=lean.frint(),
-            ffromint=lean.ffromint(),
-        ),
-        wmultiplier=18,
-    )
-    assert instantiated_modules(holoso.synthesize(_exponent_within_the_chain, general, name="k")) == {"mul"}
+    assert instantiated_modules(holoso.synthesize(_exponent_within_the_chain, _GENERAL_POW, name="k")) == {"mul"}
     for kernel in (_exponent_past_the_chain, _int_exponent_past_the_chain):  # either spelling of the same value
-        modules = instantiated_modules(holoso.synthesize(kernel, general, name="k"))
+        modules = instantiated_modules(holoso.synthesize(kernel, _GENERAL_POW, name="k"))
         assert modules == {"cmp", "exp2", "log2", "mul"}, kernel.__name__
 
 
@@ -339,15 +331,13 @@ def _int_power_past_the_chain(k: int) -> int:
 
 
 def test_an_integer_power_past_the_chain_bound_stays_integral() -> None:
-    # The bound exists only to hand a float power to the general rung; an integral result has no such rung.
-    model = holoso.synthesize(_int_power_past_the_chain, _INT_ONLY, name="k").numerical_model.elaborate()
-    for k in (-1, 0, 1):
+    # The bound exists only to hand a float power to the general rung; an integral result has no such rung. Only a
+    # base past one tells the 129th power from any other odd one, so the word holds 2**129 well inside its rails.
+    options = dataclasses.replace(_INT_ONLY, wint_min=140)
+    model = holoso.synthesize(_int_power_past_the_chain, options, name="k").numerical_model.elaborate()
+    for k in (-2, -1, 0, 1, 2):
         (out,) = model.run(k)
         assert isinstance(out, holoso.IntValue) and int(out) == _int_power_past_the_chain(k), k
-    # Only a base past one tells the 129th power from any other odd one; the evaluator holds it at full width.
-    evaluator = HirEvaluator(lower(_int_power_past_the_chain, DEFAULT_UNROLL_MAX_TRIPS).hir)
-    for k in (-2, 2):
-        assert evaluator.run(k) == [_int_power_past_the_chain(k)], k
 
 
 def _dead_pole(x: float) -> float:
@@ -501,16 +491,18 @@ def test_a_state_writing_bound_method_accumulates_across_transactions() -> None:
 # ---------------------------------------------------------------------- fault residualization and hygiene
 
 
-def _huge_int_promotion(x: float) -> float:
-    return x * _HUGE_INT
+def _cancelled_huge_int_promotion(x: float) -> float:
+    return x + (x * _HUGE_INT) * 0.0
 
 
 def test_unrepresentable_promotion_residualizes() -> None:
     """
     float(10**400) overflows: CPython raises at the multiply, while the compiler leaves the conversion in the residual,
-    where only a surviving use is judged.
+    where only a surviving use is judged; fastmath then cancels this one, so it builds.
     """
-    assert "int_to_float" in _residual_text(_huge_int_promotion)
+    result = holoso.synthesize(_cancelled_huge_int_promotion, _INT_ONLY, name="k")
+    assert "int_to_float" in result.frontend_ir[-1]
+    assert [float(v) for v in result.numerical_model.elaborate().run(1.5)] == [1.5]
 
 
 # 2**53 + 1 is the first integer a binary64 cannot hold, so any lane that routes it through a float is visible.
@@ -545,10 +537,10 @@ def test_a_static_integer_folds_in_the_integer_domain() -> None:
     for kernel in (_abs_of_an_unholdable_int, _round_of_an_unholdable_int, _floor_of_an_unholdable_int):
         result = holoso.synthesize(kernel, _INT_ONLY, name="k")
         assert result.numerical_model.elaborate().run() == [kernel()], kernel.__name__
-    # The min answers an INT past the machine word, so it stays on the evaluator (no public spelling holds it).
-    assert HirEvaluator(lower(_min_of_unholdable_ints, DEFAULT_UNROLL_MAX_TRIPS).hir).run() == [
-        _min_of_unholdable_ints()
-    ]
+    # The min answers an integer past the default word, so it takes a wider one.
+    wide = holoso.synthesize(_min_of_unholdable_ints, dataclasses.replace(_INT_ONLY, wint_min=56), name="k")
+    (minimum,) = wide.numerical_model.elaborate().run()
+    assert isinstance(minimum, holoso.IntValue) and int(minimum) == _min_of_unholdable_ints()
     # The result keeps the integer TYPE too, so it composes with the integer operators rather than poisoning them.
     _oracle(_abs_stays_integer, [{"n": 4}, {"n": -1}])
 
@@ -564,7 +556,9 @@ def _np_abs_at_the_int64_boundary() -> int:
 def test_the_integer_abs_is_exact_at_arbitrary_precision() -> None:
     """Both spellings share the one IntAbs entry, where the host has numpy wrapping under int64 and `abs` not."""
     for kernel in (_abs_at_the_int64_boundary, _np_abs_at_the_int64_boundary):
-        assert HirEvaluator(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir).run() == [2**63], kernel.__name__
+        result = holoso.synthesize(kernel, dataclasses.replace(_INT_ONLY, wint_min=65), name="k")
+        (magnitude,) = result.numerical_model.elaborate().run()
+        assert isinstance(magnitude, holoso.IntValue) and int(magnitude) == 2**63, kernel.__name__
 
 
 def _log2_of_an_integer_zero(x: float) -> float:

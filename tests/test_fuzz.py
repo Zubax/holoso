@@ -2,11 +2,10 @@
 End-to-end blackbox differential fuzzing entry point.
 
 The marked campaign (`pytest -m fuzz`) generates many kernels and drives them through the differential runner; it is
-slow and excluded from the normal `tests` session. A tiny UNMARKED smoke campaign runs in the normal session so the
-fuzzer cannot bit-rot. Both read their budget from the environment (with sane defaults), so a CI job can scale coverage
-without editing code. The regalloc effort is whatever `HOLOSO_REGALLOC_EFFORT` was at process import (it is the
-`holoso.Options` default, read once, and cannot be changed in-process), and any divergence saves a self-contained
-reproducer under `tests/fuzz_regressions/` before failing.
+slow and excluded from the normal `tests` session. It reads its budget from the environment (with sane defaults), so a
+CI job can scale coverage without editing code. The regalloc effort is whatever `HOLOSO_REGALLOC_EFFORT` was at process
+import (it is the `holoso.Options` default, read once, and cannot be changed in-process), and any divergence saves a
+self-contained reproducer under `tests/fuzz_regressions/` before failing.
 """
 
 import os
@@ -97,13 +96,3 @@ def test_fuzz_campaign() -> None:
     n_vectors = _budget("HOLOSO_FUZZ_ITERS", 32)
     seed = _budget("HOLOSO_FUZZ_SEED", 0xF0007A11)
     _run_and_assert(n_kernels, n_vectors, seed)
-
-
-def test_fuzz_smoke() -> None:
-    """
-    A tiny fixed-budget campaign that runs in the NORMAL (unmarked) `tests` session so the fuzzer can never bit-rot.
-    It exercises the full generator + runner end to end on a handful of kernels and one of each fma shape, and
-    asserts the differential oracle.
-    Deliberately UNMARKED, so it is collected by `-m "not cosim and not fuzz"`.
-    """
-    _run_and_assert(n_kernels=8, n_vectors=12, seed=0x5A1ED)

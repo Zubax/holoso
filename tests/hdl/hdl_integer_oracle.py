@@ -49,12 +49,6 @@ def expected_iadds_sub(a_bits: int, b_bits: int, width: int) -> dict[str, int]:
     return {"y": _saturated(signed(a_bits, width) - signed(b_bits, width), width)}
 
 
-def expected_iadds_cmp(a_bits: int, b_bits: int, width: int) -> dict[str, int]:
-    a = signed(a_bits, width)
-    b = signed(b_bits, width)
-    return {"a_gt_b": int(a > b), "a_eq_b": int(a == b), "a_lt_b": int(a < b)}
-
-
 def expected_unary(operator: str, a_bits: int, width: int) -> dict[str, int]:
     """What one of the single-operand operators, named as the operator is, answers."""
     a = signed(a_bits, width)

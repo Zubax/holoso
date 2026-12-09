@@ -16,7 +16,7 @@ from holoso import FAddOptions, FCordicOptions, FloatFormat, OperatorOptions, Op
 from holoso._backend.verilog import generate as generate_verilog
 from holoso._eel import lower
 from holoso._lir import Branch
-from holoso._lir._ir import OperatorInstance, exits, successor_blocks
+from holoso._lir._ir import exits, successor_blocks
 from holoso._mir import lower as lower_to_mir
 
 from holoso._value import ScalarLike
@@ -705,15 +705,18 @@ def test_cosim_two_multiplier_instances_co_issue(sim: str) -> None:
     def kernel(a: float, b: float, c: float, d: float) -> tuple[float, float]:
         return a * b, c * d
 
+    def product(a: float, b: float) -> float:
+        return a * b
+
     fmt = FloatFormat(6, 18)
     options = default_options(fmt)
     operators = dataclasses.replace(options.operator, fmul=lean.fmul(instances=2))
     options = dataclasses.replace(options, operator=operators)
-    lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "fmul_pair")
-    products = [op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fmul"]
-    assert {op.inst.name for op in products} == {"fmul_0", "fmul_1"}
-    assert len({op.issue_cycle for op in products}) == 1, "the products must co-issue for the pool to bind both"
-    run_cosim(sim, holoso.synthesize(kernel, options, name="fmul_pair"))
+    result = holoso.synthesize(kernel, options, name="fmul_pair")
+    assert instance_count(result.verilog_output.verilog, "fmul") == 2
+    alone = holoso.synthesize(product, options, name="fmul_alone")
+    assert result.latency == alone.latency, "the products must co-issue for the pool to bind both"
+    run_cosim(sim, result)
 
 
 def _sincos_seam(x: float, c: bool) -> float:
@@ -864,11 +867,6 @@ def test_cosim_two_cordic_instances_each_specialized_to_its_own_drive(sim: str) 
     options = dataclasses.replace(
         options, operator=dataclasses.replace(options.operator, fcordic=lean.fcordic(instances=2))
     )
-    lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "cordic_pair")
-    vectorings: dict[OperatorInstance, set[int]] = {}
-    for op in (op for block in lir.blocks for op in block.ops if op.inst.operator.name == "fcordic"):
-        vectorings.setdefault(op.inst, set()).add(dict(op.drive.immediates)["vectoring"])
-    assert sorted(tuple(values) for values in vectorings.values()) == [(False,), (True,)], "the premise of this test"
     result = holoso.synthesize(kernel, options, name="cordic_pair")
     ports = [rendered_instance(result, f"fcordic_{index}").ports for index in range(2)]
     assert any(map(_ROTATION.holds, ports)) and any(map(_VECTORING.holds, ports))
@@ -886,9 +884,9 @@ def test_cosim_two_comparator_instances_swap_and_rebind(sim: str) -> None:
     fmt = FloatFormat(6, 18)
     options = default_options(fmt)
     options = dataclasses.replace(options, operator=dataclasses.replace(options.operator, fcmp=lean.fcmp(instances=2)))
-    lir = build_lir(lower_to_mir(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir, mir_options(options)), "cmp_pair")
-    assert {inst.name for inst in lir.instances} == {"fcmp_0", "fcmp_1"}
-    run_cosim(sim, holoso.synthesize(kernel, options, name="cmp_pair"))
+    result = holoso.synthesize(kernel, options, name="cmp_pair")
+    assert instance_count(result.verilog_output.verilog, "fcmp") == 2
+    run_cosim(sim, result)
 
 
 @pytest.mark.parametrize("config", PIPELINE_OPTIONS_CASES, ids=lambda config: config.label)

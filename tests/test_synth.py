@@ -12,6 +12,7 @@ from holoso import (
     Options,
 )
 from . import _options as lean
+from ._modelref import instantiated_modules
 from ._public import knob_table, module_of
 
 
@@ -49,6 +50,7 @@ def test_constant_only_module_keeps_operator_configured_format() -> None:
 
     fmt = FloatFormat(6, 18)
     result = holoso.synthesize(const_only, _ops(fmt))
+    assert instantiated_modules(result) == set()
     assert result.numerical_model.float_format == fmt
     assert _has_localparam(result.verilog_output.verilog, "WFLT", fmt.wfull)
     assert [(p.name, p.width) for p in result.output_ports] == [("out_0", fmt.wfull)]

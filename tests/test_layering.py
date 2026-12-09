@@ -76,3 +76,16 @@ def test_operators_import_only_the_value_model_and_below() -> None:
     allowed: tuple[str, ...] = ("holoso._operators", "holoso._type", "holoso._value", "holoso._util")
     allowed += ("holoso._errors",)
     assert not _offending("_operators", allowed)
+
+
+def test_the_operator_families_are_leaves_over_one_shared_vocabulary() -> None:
+    """
+    The families answer only to `_common`: were one to import another, the shared vocabulary would have to live in
+    whichever family happened to be lowest, which is how a family module becomes everyone's dumping ground.
+    """
+    families = ["holoso._operators._float", "holoso._operators._int", "holoso._operators._bool"]
+    for family in families:
+        for other in families:
+            if family != other:
+                assert not forbidden_imports(family, other), f"{family} reaches into {other}"
+        assert not forbidden_imports("holoso._operators._common", family), f"the shared vocabulary reaches {family}"
