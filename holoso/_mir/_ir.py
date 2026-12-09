@@ -26,7 +26,7 @@ class MirInput:
 
 @dataclass(frozen=True, slots=True)
 class MirStateRead:
-    """The slot's live-in: its register content at the initiation start."""
+    """The slot's live-in: its register content at the start of the transaction."""
 
     name: str
     scalar_type: ScalarType

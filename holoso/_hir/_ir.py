@@ -1,5 +1,6 @@
 """HIR data model: an SSA value DAG arranged into a control-flow graph of basic blocks."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import assert_never
 
@@ -28,10 +29,10 @@ class Operation:
 @dataclass(frozen=True, slots=True)
 class StateRead:
     """
-    The live-in value of a persistent state slot: the content of its register at the start of an initiation, carried
-    over from the previous initiation (or the reset snapshot on the first one). Interned per slot, so every read of the
+    The live-in value of a persistent state slot: the content of its register at the start of a transaction, carried
+    over from the previous transaction (or the reset snapshot on the first one). Interned per slot, so every read of the
     same attribute before it is first rewritten shares one value. A state read is an entry-block value: it is resident
-    from the start of the initiation and therefore dominates every block.
+    from the start of the transaction and therefore dominates every block.
     """
 
     slot: str
@@ -80,7 +81,7 @@ class Branch:
 
 @dataclass(frozen=True, slots=True)
 class Ret:
-    """Commit the persistent state-writes and outputs and finish the initiation. The sole function exit."""
+    """Commit the persistent state-writes and outputs and finish the transaction. The sole function exit."""
 
 
 type Terminator = Jump | Branch | Ret
@@ -118,14 +119,23 @@ class Block:
     terminator: Terminator
 
 
+def rename_predecessor(nodes: dict[ValueId, Node], phis: Iterable[ValueId], old: BlockId, new: BlockId) -> None:
+    for vid in phis:
+        phi = nodes[vid]
+        assert isinstance(phi, Phi)
+        nodes[vid] = Phi(phi.type, tuple((new if pred == old else pred, value) for pred, value in phi.arms))
+
+
 def renumber(hir: Hir) -> Hir:
     """
     Compact block ids to a dense 0..n-1 range, rewriting terminator targets and phi-arm predecessors. The CFG passes
-    (pruning, fusion, if-conversion, merge threading) delete blocks and leave gaps; the downstream rebuild machinery
-    relies on dense ids. Shared by every block-deleting pass so the recompaction rule lives in one place.
+    (pruning, fusion, nested-if folding, if-conversion, merge threading) delete blocks and leave gaps; the downstream
+    rebuild machinery relies on dense ids. Every block-deleting pass ends here, so this is also where its phi arms are
+    checked against the edited graph.
     """
     new_id = {block.id: index for index, block in enumerate(hir.blocks)}
     if all(old == new for old, new in new_id.items()):
+        validate_phi_predecessors(hir)
         return hir
     nodes = dict(hir.nodes)
     for vid, node in hir.nodes.items():
@@ -147,7 +157,9 @@ def renumber(hir: Hir) -> Hir:
         Block(id=new_id[block.id], phis=block.phis, operations=block.operations, terminator=retarget(block.terminator))
         for block in hir.blocks
     ]
-    return replace(hir, nodes=nodes, blocks=blocks)
+    renumbered = replace(hir, nodes=nodes, blocks=blocks)
+    validate_phi_predecessors(renumbered)
+    return renumbered
 
 
 def validate_phi_predecessors(hir: Hir) -> None:
@@ -177,7 +189,7 @@ class StateSlot:
     A persistent state register backing a written instance attribute. `reset_value` is the typed snapshot taken from
     the instance at synthesis time and loaded at module reset; `live_out` is the value the attribute holds at the
     function exit (often a phi merging the value across paths) and that must reside in the slot's register at the
-    initiation boundary. Observability is not a slot property: a public attribute is exposed by a separate
+    transaction boundary. Observability is not a slot property: a public attribute is exposed by a separate
     `state_<attr>` output port that the frontend emits alongside the slot.
     """
 
@@ -301,7 +313,7 @@ class HirBuilder:
         return vid
 
     def state_read(self, slot: str, type: Type) -> ValueId:
-        # Interned globally: repeated live-in reads of a slot share one value, resident from the initiation start.
+        # Interned globally: repeated live-in reads of a slot share one value, resident from the transaction's start.
         return self._global(StateRead(slot, type))
 
     def state_slot(self, name: str, reset_value: Const, live_out: ValueId) -> None:

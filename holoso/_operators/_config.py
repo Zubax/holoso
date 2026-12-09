@@ -6,7 +6,7 @@ from functools import cached_property
 
 from .._errors import UnsupportedConstruct
 from .._type import FloatFormat, FloatType, IntFormat, IntType
-from ._common import BaseOperatorOptions, HardwareOperator
+from ._common import HardwareOperator
 from ._float import *
 from ._int import *
 
@@ -182,31 +182,6 @@ class OpConfig:
     @cached_property
     def ipopcnt(self) -> IPopcntOperator:
         return self._checked(IPopcntOperator.build(self.int_format, self.options.ipopcnt))
-
-    def serves(self, kind: type[HardwareOperator]) -> bool:
-        """Whether this machine is configured with operators of `kind`, answered without building one."""
-        options = self.options
-        configured: dict[type[HardwareOperator], BaseOperatorOptions | None] = {
-            FAddOperator: options.fadd,
-            FMulOperator: options.fmul,
-            FDivsqrtOperator: options.fdivsqrt,
-            FMulILog2Operator: options.fmul_ilog2,
-            FILog2Operator: options.filog2,
-            FCmpOperator: options.fcmp,
-            FRintOperator: options.frint,
-            FFmaOperator: options.ffma,
-            FExp2Operator: options.fexp2,
-            FLog2Operator: options.flog2,
-            FCordicOperator: options.fcordic,
-            FFromIntOperator: options.ffromint,
-            IAddOperator: options.iadds,
-            IMulOperator: options.imuls,
-            IDivOperator: options.idivs,
-            IAbsOperator: options.iabss,
-            IShftOperator: options.ishft,
-            IPopcntOperator: options.ipopcnt,
-        }
-        return configured[kind] is not None
 
     @staticmethod
     def _configured[T](options: T | None, name: str) -> T:

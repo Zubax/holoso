@@ -53,7 +53,7 @@ def build(mir: Mir, module_name: str, fetch_stages: int, tuning: RegallocTuning)
     is the control-fetch pipeline depth; the datapath lags the fetch by one less than it, the lag threaded throughout.
     """
     if fetch_stages != 3:
-        raise ValueError(f"only the 3-stage control fetch is implemented, got {fetch_stages}")
+        raise ValueError(f"ucode_fetch_stages: only 3 is implemented so far, got {fetch_stages}")
     if not mir.outputs:
         raise UnsupportedConstruct("Synthesized kernel must produce at least one output value")
     _check_drives(mir)

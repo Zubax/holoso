@@ -1,9 +1,9 @@
 """
 Directed cosim: a divide-by-zero latches `err_pc` to the divider's write step, and it resets each run.
 
-Builds the tiny module `a / b`, then drives three back-to-back invocations: a normal one (err_pc stays 0), a
+Builds the tiny module `a / b`, then drives three back-to-back transactions: a normal one (err_pc stays 0), a
 zero-divisor one (err_pc latches the executing step on which the divider's result is written back -- the commit step
-itself -- which is nonzero), and a normal one again (the per-initiation reset must have cleared the prior error).
+itself -- which is nonzero), and a normal one again (the per-transaction reset must have cleared the prior error).
 Parametrized over the divider's output stage so the err flag and the result are shown to latch/land together whether
 or not an output register stage delays the commit.
 """
@@ -80,7 +80,7 @@ async def err_pc_latches_div0(dut: Any) -> None:
     assert await invoke(2.0) == 0, "no-error run must leave err_pc clear"
     # Divide by zero: the divider asserts its error at its commit; the write step is the commit step itself.
     assert await invoke(0.0) == err_step, "a zero divisor must latch err_pc to the divider's write step"
-    assert await invoke(2.0) == 0, "the per-initiation reset must clear the previous run's error"
+    assert await invoke(2.0) == 0, "the per-transaction reset must clear the previous run's error"
 
 
 @pytest.mark.parametrize("stage_output", [0, 1])

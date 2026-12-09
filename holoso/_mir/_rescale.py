@@ -22,7 +22,7 @@ from .._hir import (
     rebuild,
     scaling_of,
 )
-from .._operators import FMulILog2Operator, OpConfig
+from .._operators import OpConfig
 from .._type import FloatFormat
 from .._util import ValueId
 from ._ir import degrades
@@ -56,7 +56,7 @@ def rescale(hir: Hir, ops: OpConfig) -> Hir:
         scaling = scaling_of(constant.value)
         assert scaling is not None
         reaches = _reaches(fmt, scaling.k)
-        if not ops.serves(FMulILog2Operator):
+        if ops.options.fmul_ilog2 is None:
             # Past the format's reach the scaler does not help either, so it is not the remedy to name.
             remedy = _NO_SCALER if reaches else "widen wexp or rescale"
             degraded = float(fmt.encode(constant.value))

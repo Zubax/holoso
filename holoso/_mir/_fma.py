@@ -3,7 +3,7 @@
 import logging
 
 from .._hir import FloatAdd, FloatFma, FloatMul, Hir, HirBuilder, Node, Operation, copy_node, rebuild
-from .._operators import FFmaOperator, OpConfig
+from .._operators import OpConfig
 from .._util import ValueId
 
 _logger = logging.getLogger(__name__)
@@ -11,7 +11,7 @@ _logger = logging.getLogger(__name__)
 
 def expand_fmas(hir: Hir, ops: OpConfig) -> Hir:
     """Runs ahead of the optimizer, which then reads the product and the sum as it would read them written apart."""
-    if ops.serves(FFmaOperator):
+    if ops.options.ffma is not None:
         return hir
     fused = sum(isinstance(node, Operation) and isinstance(node.operator, FloatFma) for node in hir.nodes.values())
     if not fused:

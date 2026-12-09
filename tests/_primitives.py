@@ -6,11 +6,9 @@ from holoso._operators import (
     FAddPrimitive,
     FAtan2Primitive,
     FCmpPrimitive,
-    FCordicOperator,
     FCosPrimitive,
     FDivPrimitive,
     FExp2Primitive,
-    FFmaOperator,
     FFmaPrimitive,
     FFromIntPrimitive,
     FHypotPrimitive,
@@ -18,7 +16,6 @@ from holoso._operators import (
     FLog2Primitive,
     FMaxPrimitive,
     FMinPrimitive,
-    FMulILog2Operator,
     FMulILog2Primitive,
     FMulPrimitive,
     FRintPrimitive,
@@ -38,6 +35,7 @@ from holoso._operators import (
     ISubPrimitive,
     PooledPrimitive,
 )
+from holoso._operators._float import FCordicOperator, FFmaOperator, FMulILog2Operator
 from holoso._operators._common import TotalOrdering
 from holoso._operators._float import (
     FAddOperator,

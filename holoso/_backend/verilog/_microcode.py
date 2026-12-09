@@ -69,7 +69,7 @@ class Field:
     reserves code 0 for NOP, so the mask is exactly a NOP. Every other field is qualifying data, a don't-care while its
     trigger is inactive, never masked.
 
-    After finalize_fields, a field is either constant across the program (`offset < 0`; driven by the
+    After finalize_fields, a field is either constant across the program (`offset` is None; driven by the
     constant net `const_value`) or varying (stored at bit `offset` of the ROM word).
     """
 
@@ -77,7 +77,7 @@ class Field:
     width: int
     values: list[int | None]
     gated: bool = False
-    offset: int = -1
+    offset: int | None = None
     const_value: int = 0
 
     @property
@@ -242,7 +242,7 @@ def build_microcode(
 
 
 def finalize_fields(fields: dict[str, Field]) -> int:
-    """Partition fields into constant (lifted out, `offset = -1`) and varying (packed); return the ROM word width."""
+    """Partition fields into constant (lifted out, no `offset`) and varying (packed); return the ROM word width."""
     offset = 0
     for f in fields.values():
         concrete = [v for v in f.values if v is not None]
@@ -250,7 +250,7 @@ def finalize_fields(fields: dict[str, Field]) -> int:
             f.offset = offset
             offset += f.width
         else:
-            f.offset = -1
+            f.offset = None
             f.const_value = concrete[0] if concrete else 0
     return max(1, offset)
 
@@ -258,7 +258,7 @@ def finalize_fields(fields: dict[str, Field]) -> int:
 def pack(fields: dict[str, Field], step: int) -> int:
     word = 0
     for f in fields.values():
-        if f.offset < 0:
+        if f.offset is None:
             continue
         v = f.values[step]
         word |= ((0 if v is None else v) & ((1 << f.width) - 1)) << f.offset

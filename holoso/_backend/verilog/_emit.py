@@ -316,7 +316,7 @@ module {lir.module_name} (
     w.push()
     ports = lir.ports
     last = ports[-1]
-    _emit_port_group(w, "CONTROL PORTS", "Clock/reset and ready/valid handshake for one scheduled invocation.")
+    _emit_port_group(w, "CONTROL PORTS", "Clock/reset and the ready/valid handshake of each transaction.")
     for control_port in [port for port in ports if isinstance(port, ControlPort) and port.name != "err_pc"]:
         _emit_port(w, control_port, control_port is not last)
     _emit_port_group(w, "INPUT PORTS", "Latched when in_valid && in_ready.")
@@ -486,12 +486,12 @@ def _emit_microcode_rom(
     w("""
 reg [UCW-1:0] ucode_q;  // 2nd fetch stage
 reg [UCW-1:0] ucode_word;  // 3rd fetch stage""")
-    packed = sorted((f for f in fields.values() if f.offset >= 0), key=lambda f: f.offset)
+    packed = [(f.offset, f) for f in fields.values() if f.offset is not None]
     if packed:
-        bit_strs = [f"[{f.offset + f.width - 1}:{f.offset}]" if f.width > 1 else f"[{f.offset}]" for f in packed]
+        bit_strs = [f"[{offset + f.width - 1}:{offset}]" if f.width > 1 else f"[{offset}]" for offset, f in packed]
         wbit = max(len(b) for b in bit_strs)
         w("// Microcode word field map:")
-        for f, bits in zip(packed, bit_strs):
+        for (_, f), bits in zip(packed, bit_strs):
             w(f"//   {bits:<{wbit}}  {f.name}")
     w("""
 always @(posedge clk)
@@ -518,7 +518,7 @@ def _emit_field_wires(w: _Writer, fields: dict[str, Field]) -> None:
 // too, so the gate stays unconditional even if a trigger ever folds to a constant.
 """)
     for f in fields.values():
-        rhs = _lit(f.width, f.const_value) if f.offset < 0 else f"ucode_word[{f.offset} +: {f.width}]"
+        rhs = _lit(f.width, f.const_value) if f.offset is None else f"ucode_word[{f.offset} +: {f.width}]"
         if f.gated:
             mask = "transacting" if f.width == 1 else f"{{{f.width}{{transacting}}}}"
             rhs = f"{mask} & {rhs}"

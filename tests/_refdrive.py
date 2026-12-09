@@ -48,8 +48,10 @@ class FloatLane(_Lane):
 
 
 type Comparison = BoolLane | IntLane | FloatLane
-"""One output port at one transaction: what the model answered against what plain Python did, in the port's own
-declared family, so a reader narrows by matching rather than by asking a tag and asserting the payload."""
+"""
+One output port at one transaction: what the model answered against what plain Python did, in the port's own
+declared family, so a reader narrows by matching rather than by asking a tag and asserting the payload.
+"""
 
 
 def _quantize(value: float | bool | int, fmt: FloatFormat) -> float | bool | int:

@@ -15,6 +15,7 @@ import argparse
 from typing import Any
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import importlib
+import importlib.util
 import math
 import os
 import re
@@ -150,9 +151,18 @@ def _parse_flow_spec(parser: argparse.ArgumentParser, spec: str) -> _FlowRequest
 
 
 def _namespace(kernel: Path) -> dict[str, Any]:
-    """The kernel module's namespace, where the target and the options are evaluated, with `holoso` in scope."""
-    sys.path.insert(0, str(kernel.resolve().parent))
-    module = importlib.import_module(kernel.stem)
+    """
+    The kernel module's namespace, where the target and the options are evaluated, with `holoso` in scope. The module
+    is loaded from its path under a name of its own, so a kernel named like a module already imported, such as
+    `signal.py`, is still the file given; its directory joins the import path for the modules beside it.
+    """
+    path = kernel.resolve()
+    sys.path.insert(0, str(path.parent))
+    spec = importlib.util.spec_from_file_location(f"synth_kernel_{path.stem}", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # a dataclass resolves its annotations through its module
+    spec.loader.exec_module(module)
     return {"holoso": holoso, **vars(module)}
 
 

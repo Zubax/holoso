@@ -556,7 +556,7 @@ def _coalesce_bank[D: _Placement | Boundary](facts: _BankFacts[D], offsets: Bloc
             name, live_out, r_in = slot.name, slot.live_out, livein_of[slot.name]
             if name in coalesced:
                 if live_out in values:
-                    boundary_final[ret_block].add(live_out)  # persists in the slot register to the next initiation
+                    boundary_final[ret_block].add(live_out)  # persists in the slot register to the next transaction
                 continue
             boundary_final[ret_block].add(r_in)
             if live_out not in values:

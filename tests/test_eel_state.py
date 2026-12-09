@@ -646,6 +646,26 @@ class _UnreachedStoreBehindAReturn:
         return 0
 
 
+class _ReturnsAVoidCall:
+    def __init__(self) -> None:
+        self.value = 0
+
+    def _assign(self, value: int) -> None:
+        self.value = value
+
+    def _conditional(self, enable: bool, value: int) -> None:
+        if enable:
+            return self._assign(value)
+
+    def update(self, enable: bool, value: int) -> int:
+        self._conditional(enable, value)
+        return self.value
+
+
+def test_returning_a_void_call_is_returning_nothing() -> None:
+    _oracle(_ReturnsAVoidCall().update, [{"enable": True, "value": 7}, {"enable": False, "value": 9}])
+
+
 class _SlotCommitAtLoopReturn:
     def __init__(self) -> None:
         self.hits = 0.0

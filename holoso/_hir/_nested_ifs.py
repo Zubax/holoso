@@ -12,7 +12,7 @@ import logging
 
 from .._util import BlockId, ValueId
 from ._if_convert import speculatable
-from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, renumber, validate_phi_predecessors
+from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, rename_predecessor, renumber
 from ._operators import SELECT, BoolAnd, BoolNot, Operator
 
 _logger = logging.getLogger(__name__)
@@ -115,10 +115,7 @@ def _fold(hir: Hir, nest: _Nest) -> Hir:
         if inside != outside:
             arms[nest.outer_landing] = mint(SELECT[phi.type], entered, inside, outside)
         nodes[vid] = Phi(phi.type, tuple(arms.items()))
-    for vid in blocks[goes_on].phis:
-        phi = nodes[vid]
-        assert isinstance(phi, Phi)
-        nodes[vid] = Phi(phi.type, tuple((outer.id if pred == test.id else pred, value) for pred, value in phi.arms))
+    rename_predecessor(nodes, blocks[goes_on].phis, test.id, outer.id)
     folded = Block(
         outer.id, outer.phis, (*outer.operations, *test.operations, *minted), Branch(both, goes_on, nest.skip)
     )
@@ -128,15 +125,13 @@ def _fold(hir: Hir, nest: _Nest) -> Hir:
     )
 
 
-def run(hir: Hir, max_ops: int) -> Hir | None:
+def run(hir: Hir, max_ops: int) -> Hir:
     assert max_ops >= 0
     folded = 0
     while (found := _find(hir, max_ops)) is not None:
         hir = _fold(hir, found)
         folded += 1
     if not folded:
-        return None
+        return hir
     _logger.info("Nested ifs: %d inner test(s) folded into the branch around them", folded)
-    hir = renumber(hir)
-    validate_phi_predecessors(hir)
-    return hir
+    return renumber(hir)

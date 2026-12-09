@@ -40,9 +40,7 @@ from holoso._operators import (
     FHypotPrimitive,
     FMaxPrimitive,
     FMinPrimitive,
-    FCordicOperator,
     FDivPrimitive,
-    FMulILog2Operator,
     FSinPrimitive,
     FSqrtPrimitive,
     FRintPrimitive,
@@ -53,7 +51,15 @@ from holoso._operators import (
     ICmpPrimitive,
     ISubPrimitive,
 )
-from holoso._operators._float import FCmpOperator, FDivsqrtOperator, FFromIntOperator, FILog2Operator, FRintOperator
+from holoso._operators._float import (
+    FCmpOperator,
+    FCordicOperator,
+    FDivsqrtOperator,
+    FFromIntOperator,
+    FILog2Operator,
+    FMulILog2Operator,
+    FRintOperator,
+)
 from holoso._operators._int import (
     IAbsOperator,
     IAddOperator,

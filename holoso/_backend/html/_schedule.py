@@ -8,6 +8,7 @@ from importlib import resources
 
 from ..._lir import *
 from ..._operators import InlinePrimitive
+from ._residence import residence
 
 # Interactive layer; `__DATA__` is replaced by the per-module payload in `_sched_script`.
 _SCHED_JS = resources.files(__package__).joinpath("html.js").read_text(encoding="utf-8")
@@ -64,7 +65,7 @@ def render_schedule(lir: Lir) -> str:
     )
 
     # Residence tint for both register banks.
-    live: dict[ColKey, set[int]] = {reg: rows for reg, rows in lir.liveness.items()}
+    live: dict[ColKey, set[int]] = {reg: rows for reg, rows in residence(lir).items()}
     edges: list[tuple[str, str, str, int]] = []  # (commit id, operand id, color, operation group) for the overlay
     # Operator pipeline occupancy: instance `inst` is in stage `k` on cycle `issue + k + fetch_lag`. Keyed to the
     # operation group so a hover lights the whole pipeline trail together with the result cell, its chip and its edges.

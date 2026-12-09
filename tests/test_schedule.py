@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from holoso._backend.html._residence import residence
 from holoso import (
     FloatFormat,
     FloatValue,
@@ -238,7 +239,7 @@ def test_resident_bound_inline_select_lands_combinationally() -> None:
     base = lir.block_base[block.index]
     landing = base + landing_cycle(op.commit_cycle, lir.fetch_lag)
     assert isinstance(op.write.dst, RegRef), "the select's result is a wide float, not a boolean"
-    assert landing in lir.liveness[op.write.dst]  # the result is live on its true landing
+    assert landing in residence(lir)[op.write.dst]  # the result is live on its true landing
 
 
 @pytest.mark.parametrize("config", COMPARATOR_OP_CASES, ids=lambda config: config.label)
@@ -732,7 +733,7 @@ def test_residence_tint_is_path_exact_across_a_merge() -> None:
         for bank, model_bank in ((RegRef, model_wide), (BoolRegRef, model_bool)):
             tint = {
                 reg.index: {pc for pc in rows if pc <= last}
-                for reg, rows in lir.liveness.items()
+                for reg, rows in residence(lir).items()
                 if isinstance(reg, bank)
             }
             tint = {index: rows for index, rows in tint.items() if rows}
@@ -741,7 +742,7 @@ def test_residence_tint_is_path_exact_across_a_merge() -> None:
             assert tint == model, f"{name}: residence tint {tint} != model per-path residence {model}"
         # Convention-independent invariant (catches the same-PC def+use over-tint in either bank): no register holds a
         # live value before the program's first executing step.
-        for any_reg, any_rows in lir.liveness.items():
+        for any_reg, any_rows in residence(lir).items():
             assert min(any_rows) >= 1, f"{name}: {any_reg} tinted resident at PC {min(any_rows)} < 1"
 
 
@@ -1032,12 +1033,12 @@ def test_state_slot_residence_matches_the_model_under_carry() -> None:
         # the static all-paths tint but absent from a single steady run -- path coverage, not a defect). The vectors
         # take every arm, so a slot's carry into the next transaction is exercised on every path.
         for slot in lir.wide_state_slots:
-            tint = {pc for pc in lir.liveness.get(slot.reg, set()) if pc <= last}
+            tint = {pc for pc in residence(lir).get(slot.reg, set()) if pc <= last}
             model = {pc for pc in model_wide.get(slot.reg.index, set()) if 1 <= pc <= last}
             assert tint == model, f"{name}: wide slot {slot.name} tint {sorted(tint)} != model {sorted(model)}"
             compared += 1
         for bslot in lir.bool_state_slots:
-            tint = {pc for pc in lir.liveness.get(bslot.reg, set()) if pc <= last}
+            tint = {pc for pc in residence(lir).get(bslot.reg, set()) if pc <= last}
             model = {pc for pc in model_bool.get(bslot.reg.index, set()) if 1 <= pc <= last}
             assert tint == model, f"{name}: bool slot {bslot.name} tint {sorted(tint)} != model {sorted(model)}"
             compared += 1
@@ -1115,17 +1116,17 @@ def test_state_writeback_installs_early_and_is_first_class() -> None:
     lir = build_lir(_run(LeakyDelay().__call__), "leaky_delay")
     (slot,) = lir.wide_state_slots
     # Nothing reads _p's register after the old live-in and its source is an ordinary register, so the copy installs
-    # before the boundary -- freeing the source register for the rest of the initiation rather than pinning it there.
+    # before the boundary -- freeing the source register for the rest of the transaction rather than pinning it there.
     block, copy = early_install(lir, slot)
     assert isinstance(copy.source.source, RegRef)
     assert lir.block_base[block.index] + copy.fire_step(lir.fetch_lag) < lir.last_pc
     # The writeback is a first-class event in the liveness model: the slot register holds a live value from the cycle
     # the new value LANDS (one PC after the copy fires and samples its source, `install_landing`).
     landing = lir.block_base[block.index] + copy.landing(lir.fetch_lag)
-    assert landing in lir.liveness[slot.reg]
+    assert landing in residence(lir)[slot.reg]
     # The next transaction reads the carried live-out, so the slot register stays live from its landing through the
     # boundary -- an early install is not the value's death.
-    assert set(range(landing, lir.last_pc + 1)) <= lir.liveness[slot.reg]
+    assert set(range(landing, lir.last_pc + 1)) <= residence(lir)[slot.reg]
 
 
 def test_cfg_phi_merge_register_shows_residence() -> None:
@@ -1146,7 +1147,7 @@ def test_cfg_phi_merge_register_shows_residence() -> None:
     assert any(block.copies for block in lir.blocks), "the merge must be resolved by phi-arm copies"
     out = lir.outputs[0]
     assert isinstance(out.tap.source, RegRef)
-    assert lir.liveness.get(out.tap.source), "the phi-merged output register must be tinted live in the report"
+    assert residence(lir).get(out.tap.source), "the phi-merged output register must be tinted live in the report"
 
 
 def test_cfg_sign_folded_state_slot_is_reserved() -> None:
@@ -1399,7 +1400,7 @@ def test_bool_to_float_cast_result_is_live_on_its_landing_cycle() -> None:
         # Landing it one cycle later would return base + commit + 4 here -- this is the discriminating guard, since
         # the liveness alone is a union over the register's reuse and stays satisfied even with the late landing.
         assert lir.write_landing_pcs(block, op) == [landing]
-        assert landing in lir.liveness[op.write.dst]
+        assert landing in residence(lir)[op.write.dst]
     cast_regs = {op.write.dst for _, op in casts}
     # The consuming multiply must read the cast result within its residence (no late-def gap).
     for fblock in lir.blocks:
@@ -1407,7 +1408,7 @@ def test_bool_to_float_cast_result_is_live_on_its_landing_cycle() -> None:
             if operand.source in cast_regs:
                 read = read_cycle(lir.block_base[fblock.index] + fop.issue_cycle, lir.fetch_lag)
                 assert isinstance(operand.source, RegRef)
-                assert read in lir.liveness[operand.source]
+                assert read in residence(lir)[operand.source]
 
 
 def test_two_relations_over_one_operand_pair_fuse_into_one_firing() -> None:

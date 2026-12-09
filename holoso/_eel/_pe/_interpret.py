@@ -597,12 +597,14 @@ class Interpreter:
         return _Flow(exits, True)
 
     def _return(self, stmt: Return, frame: Frame, sink: Sink) -> _Flow:
+        result = None if stmt.value is None else self.expr(stmt.value, frame, sink)
+        if isinstance(result, Opaque) and result.value is None:
+            result = None  # Python's None, however it is spelled, is what falling off the end returns
         if frame.root:
-            self._return_site(stmt, frame, sink)
+            self._return_site(stmt.origin, result, frame, sink)
             return _Flow([], False)
-        result: Value | None = None
-        if stmt.value is not None:
-            result = self.expr(stmt.value, frame, sink)
+        if result is not None:
+            assert stmt.value is not None
             annotation = frame.annotations.get("return", _MISSING)
             if annotation is not _MISSING:
                 # At the return itself, so a mismatch points into the callee.
@@ -1265,40 +1267,36 @@ class Interpreter:
 
     # ------------------------------------------------------------------ the module boundary
 
-    def _return_site(self, stmt: Return, frame: Frame, sink: Sink) -> None:
-        annotation = self._root_annotation(stmt.origin, frame)
-        if stmt.value is None:
-            self._void_site(stmt.origin, frame, sink, "returns no value")
+    def _return_site(self, origin: Origin, returned: Value | None, frame: Frame, sink: Sink) -> None:
+        annotation = self._root_annotation(origin, frame)
+        if returned is None:
+            self._void_site(origin, frame, sink, "returns no value")
             return
-        value = _aggregate.decay(self.budget, self.expr(stmt.value, frame, sink), stmt.origin)
+        value = _aggregate.decay(self.budget, returned, origin)
         if isinstance(value, Opaque):
-            if value.value is None:
-                # `return self.void_helper()` in a `-> None` kernel: None is the bare-return shape.
-                self._void_site(stmt.origin, frame, sink, "returns no value (None)")
-                return
             record_like = (
                 isinstance(annotation, type)
                 and dataclasses.is_dataclass(annotation)
                 and isinstance(value.value, annotation)
             )
             if not record_like:
-                reject(stmt.origin, f"the captured object {value.name!r} cannot be returned")
-        conformed = self.conform_value(value, annotation, stmt.origin, sink, "the returned value", root=True)
+                reject(origin, f"the captured object {value.name!r} cannot be returned")
+        conformed = self.conform_value(value, annotation, origin, sink, "the returned value", root=True)
         match conformed:
             case StaticScalar() | ResidualScalar():
-                self._commit_site(stmt.origin, frame, sink, [((0,), conformed)])
+                self._commit_site(origin, frame, sink, [((0,), conformed)])
             case SequenceValue() | TensorValue() | RecordValue():
                 for allocation in allocations(conformed):
                     owner = self.state_owners.get(allocation)
                     if owner is not None:
                         reject(
-                            stmt.origin,
+                            origin,
                             f"returning the state attribute {spell_state(owner)} would hand out a live alias of its "
                             "storage in Python, which hardware cannot honor; return an explicit copy "
                             "(np.array(...) or a fresh sequence) instead",
                         )
                 escape(conformed)
-                self._commit_site(stmt.origin, frame, sink, _aggregate.flatten(stmt.origin, conformed))
+                self._commit_site(origin, frame, sink, _aggregate.flatten(origin, conformed))
             case _:
                 assert False, conformed
 

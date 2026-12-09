@@ -31,9 +31,6 @@ Currently supported targets are:
   in a register while something reads it; a public one also gets a `state_...` output port, and an attribute that is
   only read folds to its value.
 - An instance of a class that defines `__call__`, which is its bound `__call__` method.
-- Later on we may potentially add support for multiple methods per class, where the generated module will provide
-  a selector port to choose which method to execute, all sharing the same state. In this case we would accept
-  a tuple containing the class type and a list of its unbound methods. This remains to be seen.
 """
 
 _logger = logging.getLogger(__name__)
@@ -134,7 +131,9 @@ class Options:
     """
 
     ucode_fetch_stages: int = 3
-    """Controller fmax/latency trade-off: a deeper fetch raises fmax but costs idle refills on a mispredicted branch."""
+    """
+    Controller fmax/latency trade-off: a deeper fetch raises fmax but lengthens the refill after every branch redirect.
+    """
 
     regalloc_effort: int = int(os.getenv("HOLOSO_REGALLOC_EFFORT", "10_000"))
     """

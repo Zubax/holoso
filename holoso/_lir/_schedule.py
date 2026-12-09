@@ -145,18 +145,7 @@ def schedule_ops(
     (see `HardwareOperator`). The operator's `instances` option is a CAP, not a count: the schedule binds only the
     copies it can use.
     """
-    op_ids = sorted(schedulable)
-    if not op_ids:
-        return Schedule(
-            issue_cycle={},
-            inst_of={},
-            firings={},
-            makespan=0,
-            latency={},
-        )
-    schedulable_set = set(op_ids)
-
-    firings = _fuse_block_firings(nodes, schedulable_set)
+    firings = _fuse_block_firings(nodes, schedulable)
     keys = _issue_keys(nodes, firings, order)
     issue_cycle: dict[ValueId, int] = {}
     inst_of: dict[ValueId, OperatorInstance] = {}
@@ -171,7 +160,7 @@ def schedule_ops(
         # at the block start (constants are static nets with no read constraint), so nothing else delays the firing.
         # Members of one firing share operands and conditioners, so the leader's readiness is the whole firing's.
         for operand in _op(nodes, leader).operands:
-            if operand in schedulable_set:
+            if operand in schedulable:
                 if operand not in issue_cycle:
                     return False
                 if cycle < commit_cycle(operand) + READ_FIRST_EDGE:
@@ -210,8 +199,8 @@ def schedule_ops(
         assert False, "a firing waited past every wait the block adds up to"
 
     pooled_firings = {leader: members for leader, members in firings.items() if leader in inst_of}
-    latency = {vid: _op(nodes, vid).primitive.latency for vid in op_ids}
-    makespan = max((commit_cycle(vid) for vid in op_ids), default=0)
+    latency = {vid: _op(nodes, vid).primitive.latency for vid in sorted(schedulable)}
+    makespan = max((commit_cycle(vid) for vid in schedulable), default=0)
     _logger.debug(
         "Schedule: %d firings (%d answering several results), makespan %d, %d live-ins in flight",
         len(firings),

@@ -22,7 +22,7 @@ import logging
 
 from ._const import BoolConst
 from .._util import BlockId
-from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, renumber
+from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, rename_predecessor, renumber
 from ._operators import SELECT
 
 _logger = logging.getLogger(__name__)
@@ -94,21 +94,17 @@ def _splice(hir: Hir, diamond: tuple[Block, Block, Block, Block]) -> Hir:
     blocks = [spliced if block.id == pred.id else block for block in hir.blocks if block.id not in dissolved]
     # A successor phi taking an arm from the dissolved merge block now takes it from the spliced block.
     for survivor in blocks:
-        for vid in survivor.phis:
-            phi = nodes[vid]
-            assert isinstance(phi, Phi)
-            arms = tuple((pred.id if arm_pred == merge.id else arm_pred, value) for arm_pred, value in phi.arms)
-            nodes[vid] = Phi(type=phi.type, arms=arms)
+        rename_predecessor(nodes, survivor.phis, merge.id, pred.id)
     return replace(hir, nodes=nodes, blocks=blocks)
 
 
-def run(hir: Hir, max_ops: int) -> Hir | None:
+def run(hir: Hir, max_ops: int) -> Hir:
     assert max_ops >= 0
     converted = 0
     while (diamond := _find_diamond(hir, predecessors(hir.blocks), max_ops)) is not None:
         hir = _splice(hir, diamond)
         converted += 1
     if not converted:
-        return None
+        return hir
     _logger.info("If-conversion: %d diamond(s) collapsed to selects; %d blocks remain", converted, len(hir.blocks))
     return renumber(hir)

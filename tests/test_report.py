@@ -4,6 +4,7 @@ several arms, and the control-transfer arrows. Every synthesis renders the repor
 see that it renders.
 """
 
+from holoso._backend.html._residence import residence
 from holoso import FloatFormat
 from holoso._eel import lower
 from holoso._lir import RegRef
@@ -63,7 +64,7 @@ def test_control_arrows_anchor_at_the_terminator_pc() -> None:
     assert arrows, "the branchy kernel must emit at least one control-transfer arrow"
     term_pcs = {lir.term_pc(block) for block in lir.blocks}
     bases = set(lir.block_base.values())
-    bool_live = lir.liveness
+    bool_live = residence(lir)
     for arrow in arrows:
         assert arrow.src_cyc in term_pcs, f"arrow root {arrow.src_cyc} is not a terminator PC"
         assert arrow.dst_cyc in bases, f"arrow target {arrow.dst_cyc} is not a block base PC"
