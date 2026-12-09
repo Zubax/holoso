@@ -63,6 +63,13 @@ jobs:
     steps:
       - *checkout_step
       - *python_cache_step
+      - &tool_versions_step
+        name: tool versions
+        run: |
+          yosys --version
+          nextpnr-ecp5 --version
+          vivado -version
+          trce -h
       - run: nox -s synth
       - if: always()
         uses: actions/upload-artifact@v7
@@ -76,6 +83,7 @@ jobs:
     steps:
       - *checkout_step
       - *python_cache_step
+      - *tool_versions_step
       - run: nox -s synth_examples
       - if: always()
         uses: actions/upload-artifact@v7

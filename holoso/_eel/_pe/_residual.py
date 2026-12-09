@@ -1,6 +1,6 @@
 """
 Statement-tree utilities of the partial evaluator: the syntactic assigned-name scan feeding loop carries and
-the state seed, origin re-chaining for inlined callees, and the residual liveness sweep.
+the state seed, origin re-chaining for inlined callees, and the residual statements, open and published.
 """
 
 import dataclasses
@@ -79,124 +79,104 @@ def _collect(stmts: tuple[Stmt, ...], found: Assigned) -> None:
                 pass
 
 
-def drop_return_rows(stmts: list[Stmt] | tuple[Stmt, ...], keep: list[bool]) -> list[Stmt]:
-    """Every return site carries one atom per pre-elision output row; drop the elided positions everywhere."""
-    rebuilt: list[Stmt] = []
-    for stmt in stmts:
-        match stmt:
-            case ResidualReturn(origin=origin, values=values):
-                rebuilt.append(ResidualReturn(origin, tuple(v for v, kept in zip(values, keep, strict=True) if kept)))
-            case If(origin=origin, cond=cond, then=then, orelse=orelse):
-                rebuilt.append(
-                    If(origin, cond, tuple(drop_return_rows(then, keep)), tuple(drop_return_rows(orelse, keep)))
-                )
-            case ResidualWhile(header=header, body=body):
-                rebuilt.append(
-                    dataclasses.replace(
-                        stmt, header=tuple(drop_return_rows(header, keep)), body=tuple(drop_return_rows(body, keep))
-                    )
-                )
-            case _:
-                rebuilt.append(stmt)
-    return rebuilt
+type Sink = list[Stmt | OpenIf | OpenWhile | OpenRegion]
 
 
-def _terminated(stmts: tuple[Stmt, ...]) -> bool:
-    """Whether every path through the suffix ends in a return site."""
-    if not stmts:
-        return False
-    match stmts[-1]:
-        case ResidualReturn():
-            return True
-        case If(then=then, orelse=orelse):
-            return _terminated(then) and _terminated(orelse)
-        case _:
-            return False
+@dataclasses.dataclass(slots=True)
+class OpenIf:
+    origin: Origin
+    cond: Atom
+    then: Sink
+    orelse: Sink
 
 
-def prune(stmts: list[Stmt] | tuple[Stmt, ...], live_after: set[int] | None = None) -> tuple[list[Stmt], set[int]]:
+@dataclasses.dataclass(slots=True)
+class OpenWhile:
+    origin: Origin
+    phis: tuple[LoopPhi, ...]
+    header: Sink
+    cond: Atom
+    body: Sink
+
+
+@dataclasses.dataclass(slots=True)
+class OpenRegion:
+    origin: Origin
+    label: int
+    body: Sink
+
+
+def publish(sink: Sink, kept_rows: list[bool]) -> Block:
     """
-    One reverse-liveness sweep; returns the surviving statements and the temp reads they need live-in.
-    A branch whose arms both empty is dropped whole, de-rooting its condition so the condition's producer can
-    disappear too. An arm is swept against the post-branch live set, so a join temp it assigns stays exactly
-    when something after the branch reads it; an arm terminated by its own return sites sweeps against the
-    EMPTY set, since nothing after the branch runs on that path.
+    The evaluator builds control flow open, because a path that exits receives its join temps and its terminator only
+    where its lanes meet, long after the statements around it were appended.
     """
-    kept_reversed: list[Stmt] = []
-    live = set(live_after) if live_after is not None else set()
-    for stmt in reversed(stmts):
-        match stmt:
-            case Assign(target=TempBind(index=index), value=value):
-                if index not in live:
-                    continue
-                live.discard(index)
-                live |= reads(value)
-                kept_reversed.append(stmt)
-            case If(origin=origin, cond=cond, then=then, orelse=orelse):
-                then_kept, then_live = prune(then, set() if _terminated(then) else live)
-                else_kept, else_live = prune(orelse, set() if _terminated(orelse) else live)
-                if not then_kept and not else_kept:
-                    continue
-                live = then_live | else_live | reads(cond)
-                kept_reversed.append(If(origin, cond, tuple(then_kept), tuple(else_kept)))
-            case ResidualWhile() | ResidualFrame():
-                # A residual loop is never dead (termination is observable), and a frame always contains
-                # one; the interior is kept whole and HIR's own sweeps clean any dead interior operations.
-                defined, read = _loop_temps((stmt,))
-                live -= defined
-                live |= read - defined
-                kept_reversed.append(stmt)
-            case SlotWrite(value=value):
-                live |= reads(value)
-                kept_reversed.append(stmt)
-            case ResidualReturn(values=values):
-                for atom in values:
-                    live |= reads(atom)
-                kept_reversed.append(stmt)
-            case _:
-                raise AssertionError(stmt)
-    return list(reversed(kept_reversed)), live
+    body, live = _Sweep(kept_rows).block(sink, set(), frozenset())
+    assert not live, "a residual temp is read before any assignment"
+    return body
 
 
-def _loop_temps(stmts: tuple[Stmt, ...]) -> tuple[set[int], set[int]]:
-    """The (defined, read) temp-index sets over a residual subtree, uncut by liveness."""
-    defined: set[int] = set()
-    read: set[int] = set()
-    for stmt in stmts:
-        match stmt:
-            case Assign(target=TempBind(index=index), value=value):
-                defined.add(index)
-                read |= reads(value)
-            case If(cond=cond, then=then, orelse=orelse):
-                read |= reads(cond)
-                for arm in (then, orelse):
-                    inner_defined, inner_read = _loop_temps(arm)
-                    defined |= inner_defined
-                    read |= inner_read
-            case ResidualWhile(phis=phis, header=header, cond=cond, body=body):
-                defined |= {phi.index for phi in phis}
-                for phi in phis:
-                    read |= reads(phi.entry) | reads(phi.back)
-                read |= reads(cond)
-                for part in (header, body):
-                    inner_defined, inner_read = _loop_temps(part)
-                    defined |= inner_defined
-                    read |= inner_read
-            case SlotWrite(value=value):
-                read |= reads(value)
-            case ResidualReturn(values=values) | ResidualFrameReturn(values=values):
-                for atom in values:
-                    read |= reads(atom)
-            case ResidualBreak() | ResidualContinue():
-                pass
-            case ResidualFrame(rows=rows, body=body):
-                defined |= {row.index for row in rows}
-                inner_defined, inner_read = _loop_temps(body)
-                defined |= inner_defined
-                read |= inner_read
-            case _:
-                raise AssertionError(stmt)
-    return defined, read
+class _Sweep:
+    """
+    A reverse-liveness pass. A loop is never dropped, since its termination is observable, and an exit that nothing
+    separates from its target always is, since falling there is the same edge.
+    """
+
+    def __init__(self, kept_rows: list[bool]) -> None:
+        self._kept_rows = kept_rows
+        self._live_at: dict[int, set[int]] = {}
+        self._exited: set[int] = set()
+
+    def block(self, sink: Sink, live: set[int], ends: frozenset[int]) -> tuple[Block, set[int]]:
+        """`ends` names the targets that falling off the block's end reaches."""
+        kept: list[Stmt] = []
+        live = set(live)
+        for item in reversed(sink):
+            if kept:
+                ends = frozenset()
+            match item:
+                case Assign(target=TempBind(index=index), value=value):
+                    if index in live:
+                        live.discard(index)
+                        live |= reads(value)
+                        kept.append(item)
+                case OpenIf(origin=origin, cond=cond):
+                    then, then_live = self.block(item.then, live, ends)
+                    orelse, else_live = self.block(item.orelse, live, ends)
+                    if then or orelse:  # dropped whole otherwise, so that the condition's producer can disappear too
+                        live = then_live | else_live | reads(cond)
+                        kept.append(If(origin, cond, then, orelse))
+                case OpenRegion(origin=origin, label=label):
+                    after = self._live_at[label] = live
+                    body, live = self.block(item.body, after, ends | {label})
+                    del self._live_at[label]
+                    if label in self._exited:
+                        kept.append(ResidualRegion(origin, label, tuple(sorted(after - live)), body))
+                    else:
+                        kept.extend(reversed(body))
+                case OpenWhile(phis=phis, cond=cond):
+                    body, around = self.block(item.body, set().union(*(reads(phi.back) for phi in phis)), frozenset())
+                    header, live = self.block(item.header, live | around | reads(cond), frozenset())
+                    live -= {phi.index for phi in phis}
+                    live = live.union(*(reads(phi.entry) for phi in phis))
+                    kept.append(ResidualWhile(item.origin, phis, header, cond, body))
+                case SlotWrite(value=value):
+                    live |= reads(value)
+                    kept.append(item)
+                case ResidualExit(label=label):
+                    assert not kept, "an exit ends its path"
+                    live = set(self._live_at[label])
+                    if label not in ends:
+                        self._exited.add(label)
+                        kept.append(item)
+                case ResidualReturn(origin=origin, values=values):
+                    assert not kept, "a return ends its path"
+                    row = tuple(atom for atom, keep in zip(values, self._kept_rows, strict=True) if keep)
+                    live = set().union(*(reads(atom) for atom in row))
+                    kept.append(ResidualReturn(origin, row))
+                case _:
+                    assert False, item
+        return tuple(reversed(kept)), live
 
 
 def reads(expr: Expr) -> set[int]:
@@ -208,4 +188,4 @@ def reads(expr: Expr) -> set[int]:
         case SlotRead() | LocalRef() | Const():
             return set()
         case _:
-            raise AssertionError(expr)
+            assert False, expr

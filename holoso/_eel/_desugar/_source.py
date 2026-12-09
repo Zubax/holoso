@@ -1,6 +1,10 @@
 """
 Source retrieval and location mapping for the desugarer.
 
+The source is the text the function's own code object was compiled from: its file, its first line, and the name it
+was defined under. Neither a reassigned `__name__` nor a `__wrapped__` attribute redirects the lookup, so a wrapper
+compiles as the wrapper it is.
+
 Indented source (a method, a nested function) is parsed under a synthetic `if 1:` block instead of being
 dedented: dedenting rewrites content inside multi-line string literals and breaks on continuation lines that
 start at column zero, and it skews every reported column. Under the wrapper, node columns and line text index
@@ -9,6 +13,7 @@ the ORIGINAL source exactly; only line numbers carry a constant offset.
 
 import ast
 import inspect
+import tokenize
 import types
 from dataclasses import dataclass
 
@@ -38,37 +43,36 @@ def _char_col(line: str | None, byte_col: int) -> int:
 
 
 def load(fn: types.FunctionType) -> SourceUnit:
-    try:
-        lines, start = inspect.getsourcelines(fn)
-    except (OSError, TypeError) as exc:
-        origin = getattr(getattr(fn, "__code__", None), "co_filename", "?")
-        raise SourceUnavailable(
-            f"cannot retrieve source for {getattr(fn, '__name__', '?')!r} at {origin!r}; "
-            "a runtime-generated function needs its text registered in linecache under that filename"
-        ) from exc
+    code = fn.__code__
     filename = inspect.getsourcefile(fn) or "<unknown>"
-    if fn.__name__ == "<lambda>":
-        location = SourceLocation(filename, start, max(lines[0].find("lambda"), 0), lines[0])
+    try:
+        # Not `inspect.getsourcelines`, which follows `__wrapped__` to another function's text.
+        source, index = inspect.findsource(fn)
+    except (OSError, TypeError) as exc:
+        raise _unavailable(code) from exc
+    start = index + 1
+    location = SourceLocation(filename, start, 0, source[index])
+    if code.co_name == "<lambda>":
         raise UnsupportedConstruct("lambdas are not supported; define the kernel with `def`", location)
-    text = "".join(lines)
-    if lines and lines[0][:1] in (" ", "\t"):
-        body = _parse_block("if 1:\n" + text)
-        line_offset = 1
-    else:
-        body = ast.parse(text).body
-        line_offset = 0
-    for node in body:
-        if isinstance(node, ast.FunctionDef) and node.name == fn.__name__:
-            return SourceUnit(node, lines, start, filename, line_offset)
-        if isinstance(node, ast.AsyncFunctionDef) and node.name == fn.__name__:
-            lineno = node.lineno - line_offset
-            snippet = lines[lineno - 1]
-            location = SourceLocation(filename, start + lineno - 1, _char_col(snippet, node.col_offset), snippet)
-            raise UnsupportedConstruct("async functions are not supported", location)
-    raise SourceUnavailable(f"could not locate a 'def {fn.__name__}' in the retrieved source")
+    if code.co_flags & (inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR):
+        raise UnsupportedConstruct("async functions are not supported", location)
+    # Generated code need not have a `def` of its own at its line: a class's `__annotate__` is at the class statement,
+    # and the methods a dataclass generates name a file that is not theirs.
+    try:
+        lines = inspect.getblock(source[index:])
+        indented = lines[0][:1] in (" ", "\t")
+        body = ast.parse(("if 1:\n" if indented else "") + "".join(lines)).body
+    except (SyntaxError, tokenize.TokenError) as exc:
+        raise _unavailable(code) from exc
+    match body:
+        case [ast.FunctionDef() as fndef] | [ast.If(body=[ast.FunctionDef() as fndef])] if fndef.name == code.co_name:
+            return SourceUnit(fndef, lines, start, filename, line_offset=int(indented))
+        case _:
+            raise _unavailable(code)
 
 
-def _parse_block(wrapped: str) -> list[ast.stmt]:
-    module = ast.parse(wrapped)
-    assert len(module.body) == 1 and isinstance(module.body[0], ast.If)
-    return module.body[0].body
+def _unavailable(code: types.CodeType) -> SourceUnavailable:
+    return SourceUnavailable(
+        f"cannot retrieve source for {code.co_qualname!r} at {code.co_filename!r}; "
+        "a runtime-generated function needs its text registered in linecache under that filename"
+    )

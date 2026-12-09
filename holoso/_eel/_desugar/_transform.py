@@ -1,7 +1,10 @@
 """
 The A-normal-form transformer: whitelisted CPython AST -> Eel, materializing evaluation order.
 
-Every non-atomic subexpression is hoisted to a fresh temp in CPython evaluation order; operands are atoms.
+Every non-atomic subexpression is hoisted to a fresh temp in CPython evaluation order; operands are atoms. A chained
+subscript's prefix is the exception: `m[i][j]` stays one read path, its prefix never bound to a temp, so the read does
+not hold a second handle on `m` -- as long as every selector after the prefix is a name or a literal, which evaluates
+nothing between the prefix and the read.
 Conditionally-evaluated positions (conditional-expression arms, comparison-chain suffixes) become real guarded
 branches assigning a result temp — never eager hoists, so a loop or non-speculatable operation in an untaken
 arm cannot execute. `and`/`or` stay eager binary gates, which is a deliberate deviation from Python.
@@ -19,7 +22,7 @@ from typing import NoReturn
 
 from ..._errors import UnsupportedConstruct
 from .._ir import *
-from ._classify import Classifier, NameKind, build_classifier, mangles
+from ._classify import Classifier, NameKind, build_classifier
 from ._source import SourceUnit, load
 
 _BIN_OPS: dict[type[ast.operator], BinaryOp] = {
@@ -57,16 +60,10 @@ _UNARY_OPS: dict[type[ast.unaryop], UnaryOp] = {
 
 def desugar(fn: types.FunctionType) -> EelFunction:
     unit = load(fn)
-    if getattr(fn, "__wrapped__", None) is not None:
-        # inspect resolves __wrapped__ chains, so the retrieved source is the INNER function's while the live
-        # callable is the wrapper: compiling it would silently drop the wrapper's behavior.
-        raise UnsupportedConstruct(
-            "the target is wrapped by a decorator; pass the undecorated function", unit.location(unit.fndef)
-        )
     if fn.__code__.co_flags & inspect.CO_GENERATOR:
         # A yield can hide inside an ignored assert; the code object is the truth about the function's kind.
         raise UnsupportedConstruct("generators are not supported", unit.location(unit.fndef))
-    return _Transformer(unit, build_classifier(fn, unit.fndef)).function()
+    return _Transformer(unit, build_classifier(fn.__code__, unit.fndef)).function()
 
 
 class _Transformer:
@@ -118,10 +115,8 @@ class _Transformer:
 
     def _statement(self, node: ast.stmt, sink: list[Stmt]) -> None:
         match node:
-            case ast.Expr(value=ast.Constant(value=str())):
-                pass  # a docstring or stray string constant: a no-op in CPython
-            case ast.Expr(value=ast.Constant(value=v)) if v is Ellipsis:
-                self._reject(node, "an `...` statement has no effect (a stub body cannot be synthesized)")
+            case ast.Expr(value=ast.Constant()):
+                pass  # a docstring, an `...` or another stray literal: a no-op in CPython
             case ast.Expr(value=ast.Call() as call):
                 # A bare call runs for its effects (a void state-writing helper).
                 self._to_temp(call, self._call(call, sink), sink)
@@ -189,7 +184,7 @@ class _Transformer:
                 target = self._local_bind(node.target)
                 sink.append(AugAssign(self._origin(node), target=target, op=op, value=self._atom(node.value, sink)))
             case ast.Attribute() | ast.Subscript():
-                root, path = self._store_path(node.target, sink)
+                root, path = self._store_target(node.target, sink)
                 mark = self._fresh_mark()
                 sink.append(AugMark(self._origin(node), mark))
                 value = self._atom(node.value, sink)
@@ -286,12 +281,18 @@ class _Transformer:
                 for elt, temp in zip(elts, temps, strict=True):
                     self._bind_target(elt, TempRef(temp.origin, temp.index), sink)
             case ast.Attribute() | ast.Subscript():
-                root, path = self._store_path(target, sink)
+                root, path = self._store_target(target, sink)
                 sink.append(Store(self._origin(target), root=root, path=path, value=value))
             case ast.Starred():
                 self._reject(target, "starred assignment targets are not supported")
             case _:
                 self._reject(target, f"unsupported assignment target: {type(target).__name__}")
+
+    def _store_target(self, target: ast.expr, sink: list[Stmt]) -> tuple[LocalRef | EnvRead, tuple[Selector, ...]]:
+        # `v[()] = x` writes every element of an array in place, which only rebinding spells here.
+        if isinstance(target, ast.Subscript) and isinstance(target.slice, ast.Tuple) and not target.slice.elts:
+            self._reject(target.slice, "a store through an empty subscript is not supported; rebind the whole value")
+        return self._store_path(target, sink)
 
     def _store_path(self, target: ast.expr, sink: list[Stmt]) -> tuple[LocalRef | EnvRead, tuple[Selector, ...]]:
         match target:
@@ -308,14 +309,14 @@ class _Transformer:
                     self._reject(index, "slice assignment is not supported; rebind the whole value instead")
                 root, path = self._store_path(base, sink)
                 if isinstance(index, ast.Tuple):
-                    return root, (*path, *(IndexSel(self._atom(e, sink)) for e in index.elts))
+                    return root, (*path, AxesSel(tuple(self._atom(e, sink) for e in index.elts)))
                 return root, (*path, IndexSel(self._atom(index, sink)))
             case _:
                 self._reject(target, "a store target must be a plain name followed by attributes and indexes")
 
     def _demand_unmangled(self, node: ast.AST, name: str, kind: str = "name") -> None:
-        if mangles(name):
-            self._reject(node, f"the private {kind} {name!r} is subject to name mangling; rename it")
+        if self._classifier.mangled(name):
+            self._reject(node, f"the private {kind} {name!r} is mangled inside a class body; rename it")
 
     def _local_bind(self, node: ast.Name) -> LocalBind:
         self._demand_unmangled(node, node.id)
@@ -541,8 +542,12 @@ class _Transformer:
             args.append(KwArg(keyword.arg, self._atom(keyword.value, sink)))
         return Call(self._origin(node), callee, tuple(args))
 
-    def _subscript(self, node: ast.Subscript, sink: list[Stmt]) -> Expr:
-        base = self._atom(node.value, sink)
+    def _subscript(self, node: ast.Subscript, sink: list[Stmt]) -> IndexRead | MultiIndexRead:
+        base: Atom | IndexRead | MultiIndexRead
+        if isinstance(node.value, ast.Subscript) and _inert(node.slice):
+            base = self._subscript(node.value, sink)
+        else:  # a selector that evaluates anything runs after the prefix it subscripts, as in CPython
+            base = self._atom(node.value, sink)
         if isinstance(node.slice, ast.Tuple):  # one selector per axis, bounds hoisted in source order
             return MultiIndexRead(self._origin(node), base, tuple(self._axis(elt, sink) for elt in node.slice.elts))
         return IndexRead(self._origin(node), base, self._axis(node.slice, sink))
@@ -586,3 +591,16 @@ class _Transformer:
         finally:
             self._comp_renames.pop()
         return Comp(self._origin(node), fresh, iterable, tuple(body_sink), element)
+
+
+def _inert(selector: ast.expr | None) -> bool:
+    """Whether a selector is names and literals alone, so that reading it evaluates nothing."""
+    match selector:
+        case ast.Tuple(elts=elts):
+            return all(map(_inert, elts))
+        case ast.Slice(lower=lower, upper=upper):
+            return _inert(lower) and _inert(upper)
+        case ast.UnaryOp(operand=ast.Constant()):
+            return True
+        case _:
+            return selector is None or isinstance(selector, (ast.Name, ast.Constant))

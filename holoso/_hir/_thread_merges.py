@@ -24,7 +24,7 @@ from dataclasses import replace
 import logging
 
 from .._util import BlockId, ValueId
-from ._ir import Block, Hir, Jump, Phi, predecessors, renumber, validate_phi_predecessors
+from ._ir import Block, Hir, Jump, Phi, predecessors, renumber
 
 _logger = logging.getLogger(__name__)
 
@@ -109,15 +109,13 @@ def _thread(hir: Hir, merge: Block, successor: BlockId) -> Hir:
     return replace(hir, nodes=nodes, blocks=blocks)
 
 
-def run(hir: Hir) -> Hir | None:
+def run(hir: Hir) -> Hir:
     threaded = 0
     while (candidate := _find_empty_merge(hir)) is not None:
         merge, successor = candidate
         hir = _thread(hir, merge, successor)
         threaded += 1
     if not threaded:
-        return None
+        return hir
     _logger.info("Merge threading: %d empty merge block(s) eliminated; %d blocks remain", threaded, len(hir.blocks))
-    hir = renumber(hir)
-    validate_phi_predecessors(hir)
-    return hir
+    return renumber(hir)

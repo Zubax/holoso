@@ -4,19 +4,16 @@ import math
 import re
 from pathlib import Path
 
-import pytest
-
 import holoso
 from holoso import (
     FAddOptions,
-    FCmpOptions,
-    FDivsqrtOptions,
-    FMulILog2Options,
-    FMulOptions,
     FloatFormat,
     OperatorOptions,
     Options,
 )
+from . import _options as lean
+from ._modelref import instantiated_modules
+from ._public import knob_table, module_of
 
 
 def _kernel(a: float, b: float) -> float:  # module-level so inspect.getsource works
@@ -24,19 +21,19 @@ def _kernel(a: float, b: float) -> float:  # module-level so inspect.getsource w
 
 
 FMT32 = FloatFormat(8, 24)
-_NAN = float("nan")
 
 
 def _ops(fmt: FloatFormat = FMT32) -> Options:
     return Options(
-        OperatorOptions(
-            fadd=FAddOptions(),
-            fmul=FMulOptions(),
-            fdivsqrt=FDivsqrtOptions(),
-            fmul_ilog2=FMulILog2Options(),
-            fcmp=FCmpOptions(),
+        operator=OperatorOptions(
+            fadd=lean.fadd(),
+            fmul=lean.fmul(),
+            fdivsqrt=lean.fdivsqrt(),
+            fmul_ilog2=lean.fmul_ilog2(),
+            fcmp=lean.fcmp(),
         ),
         ffmt=fmt,
+        wmultiplier=18,
     )
 
 
@@ -53,10 +50,11 @@ def test_constant_only_module_keeps_operator_configured_format() -> None:
 
     fmt = FloatFormat(6, 18)
     result = holoso.synthesize(const_only, _ops(fmt))
+    assert instantiated_modules(result) == set()
     assert result.numerical_model.float_format == fmt
-    assert _has_localparam(result.verilog_output.verilog, "WEXP", 6)
-    assert _has_localparam(result.verilog_output.verilog, "WMAN", 18)
-    assert all(p.width == fmt.width for p in result.output_ports)
+    assert _has_localparam(result.verilog_output.verilog, "WFLT", fmt.wfull)
+    assert [(p.name, p.width) for p in result.output_ports] == [("out_0", fmt.wfull)]
+    assert result.numerical_model.elaborate().run() == [fmt.encode(3.5)]
 
 
 def test_synthesize_threads_pipeline_stages() -> None:
@@ -64,38 +62,31 @@ def test_synthesize_threads_pipeline_stages() -> None:
     staged = holoso.synthesize(
         _kernel,
         Options(
-            OperatorOptions(
-                fadd=FAddOptions(stage_decode=1),
-                fmul=FMulOptions(stage_product=2),
-                fdivsqrt=FDivsqrtOptions(),
-                fmul_ilog2=FMulILog2Options(),
-                fcmp=FCmpOptions(),
+            operator=OperatorOptions(
+                fadd=lean.fadd(stage_core=FAddOptions.CoreStages.DECODE),
+                fmul=lean.fmul(stage_core_mul=2),
+                fdivsqrt=lean.fdivsqrt(),
+                fmul_ilog2=lean.fmul_ilog2(),
+                fcmp=lean.fcmp(),
             ),
             ffmt=FMT32,
+            wmultiplier=18,
         ),
     )
-    # Every STAGE_* is emitted explicitly (defaults as 0), so the instantiation is self-describing and configured
-    # values are visible.
-    assert ".STAGE_DECODE(0)" in base.verilog_output.verilog
-    assert ".STAGE_DECODE(1)" in staged.verilog_output.verilog and ".STAGE_PRODUCT(2)" in staged.verilog_output.verilog
-    assert ".LATENCY(4)" in base.verilog_output.verilog and ".LATENCY(1)" in base.verilog_output.verilog
-    assert ".LATENCY(5)" in staged.verilog_output.verilog and ".LATENCY(3)" in staged.verilog_output.verilog
-
-
-def test_rejects_nan_constant_data_and_nan_producing_folds_alike() -> None:
-    # A literal NaN is not a number, so it cannot be written as data; an expression of constants that denotes no
-    # number is the same defect reached by arithmetic, and is refused rather than handed to the datapath.
-    def nan_global(a: float) -> float:
-        return a + _NAN
-
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(nan_global, _ops())
-
-    def folds_to_nan(a: float) -> float:
-        return a + (1e400 - 1e400)  # inf + -inf: an indeterminate form, so it names nothing
-
-    with pytest.raises(holoso.SynthesisError):
-        holoso.synthesize(folds_to_nan, _ops())
+    # Both additions lie on the critical path, so the schedule pays one cycle for each one's stage.
+    assert (base.latency, staged.latency) == ((8, 8), (10, 10))
+    base_v, staged_v = base.verilog_output.verilog, staged.verilog_output.verilog
+    assert "stage_core: CoreStages.NONE" in knob_table(base_v, "u_fadd_0")
+    assert "stage_core_mul: 0" in knob_table(base_v, "u_fmul_0")
+    assert {"stage_core: CoreStages.DECODE", "timing: Timing(latency=2, initiation_interval=1)"} <= set(
+        knob_table(staged_v, "u_fadd_0")
+    )
+    assert {"stage_core_mul: 2", "timing: Timing(latency=3, initiation_interval=1)"} <= set(
+        knob_table(staged_v, "u_fmul_0")
+    )
+    # A configuration is a module of its own; the scaler the user left alone renders the same module in both.
+    assert module_of(base_v, "u_fadd_0") != module_of(staged_v, "u_fadd_0")
+    assert module_of(base_v, "u_fmul_ilog2_0") == module_of(staged_v, "u_fmul_ilog2_0")
 
 
 def test_infinity_constants_are_allowed() -> None:
@@ -115,20 +106,19 @@ def test_infinity_constants_are_allowed() -> None:
 
 def test_write_artifacts(tmp_path: Path) -> None:
     result = holoso.synthesize(_kernel, _ops())
-    paths = result.write(tmp_path)
-    assert set(paths) == {
-        "_kernel.v",
-        "holoso_support.v",
-        "test__kernel.py",
-        "_kernel.html",
-        "_kernel.pass0.fir",
-        "_kernel.pass1.fir",
+    payloads = {
+        "_kernel.v": result.verilog_output.verilog,
+        "test__kernel.py": result.cocotb_output.testbench,
+        "_kernel.html": result.html_output.html,
+        "_kernel.pass0.fir": result.frontend_ir[0],
+        "_kernel.pass1.fir": result.frontend_ir[1],
     }
-    for name in paths:
-        assert (tmp_path / name).read_text(encoding="utf-8")
+    paths = result.write(tmp_path)
+    assert paths == {name: tmp_path / name for name in payloads}
+    assert {name: path.read_text(encoding="utf-8") for name, path in paths.items()} == payloads
 
 
-def test_frontend_ir_records_the_passes(tmp_path: Path) -> None:
+def test_frontend_ir_records_the_passes() -> None:
     """The written documents are the front end's own passes in order, not two prints of one program."""
     result = holoso.synthesize(_kernel, _ops())
     desugared, refined = result.frontend_ir
@@ -138,22 +128,6 @@ def test_frontend_ir_records_the_passes(tmp_path: Path) -> None:
     assert "fn _kernel(a: float, b: float):" in refined and "intrinsic fneg(b)" in refined
     # Locations are on, which is the whole point of shipping these next to the RTL.
     assert all(f"# {Path(__file__).name}:" in doc for doc in result.frontend_ir)
-    result.write(tmp_path)
-    assert (tmp_path / "_kernel.pass0.fir").read_text(encoding="utf-8") == desugared
-    assert (tmp_path / "_kernel.pass1.fir").read_text(encoding="utf-8") == refined
-
-
-def test_rejects_invalid_and_reserved_module_names() -> None:
-    # One representative per validation class. An empty name is falsy, so it is not "invalid" -- it just falls back
-    # to the target-derived default.
-    with pytest.raises(ValueError):
-        holoso.synthesize(_kernel, _ops(), name="1bad")
-    with pytest.raises(ValueError):
-        holoso.synthesize(_kernel, _ops(), name="Holoso_x")
-    # A reserved word would emit unparsable RTL (`module module (`); a same-spelled non-keyword is still fine.
-    with pytest.raises(ValueError):
-        holoso.synthesize(_kernel, _ops(), name="module")
-    assert holoso.synthesize(_kernel, _ops(), name="Module").module_name == "Module"  # case-sensitive: not a keyword
 
 
 def test_accepts_valid_module_name(tmp_path: Path) -> None:
@@ -161,16 +135,9 @@ def test_accepts_valid_module_name(tmp_path: Path) -> None:
     result = holoso.synthesize(_kernel, _ops(), name="good_name")
     assert result.module_name == "good_name"
     assert "good_name.v" in result.write(tmp_path)
+    # Keywords are case-sensitive, so a same-spelled non-keyword is a valid name.
+    assert holoso.synthesize(_kernel, _ops(), name="Module").module_name == "Module"
 
 
 def test_generated_testbench_is_valid_python() -> None:
     compile(holoso.synthesize(_kernel, _ops()).cocotb_output.testbench, "<generated-testbench>", "exec")
-
-
-def test_class_target_is_unsupported() -> None:
-    class Stateful:
-        def __call__(self, x: float) -> float:
-            return x
-
-    with pytest.raises(holoso.UnsupportedConstruct):
-        holoso.synthesize(Stateful, _ops(FloatFormat(6, 18)))

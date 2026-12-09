@@ -22,27 +22,27 @@ import logging
 
 from ._const import BoolConst
 from .._util import BlockId
-from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, renumber
-from ._operators import BoolSelect, FloatSelect, IntSelect, Operator
-from ._types import BoolType, FloatType, IntType, Type
+from ._ir import Block, Branch, Hir, Jump, Operation, Phi, predecessors, rename_predecessor, renumber
+from ._operators import SELECT
 
 _logger = logging.getLogger(__name__)
 
-_SELECT: dict[Type, Operator] = {FloatType(): FloatSelect(), IntType(): IntSelect(), BoolType(): BoolSelect()}
+
+def speculatable(hir: Hir, block: Block) -> bool:
+    """Whether every operation of the block may run on a path that does not need it."""
+    for vid in block.operations:
+        node = hir.nodes[vid]
+        assert isinstance(node, Operation)
+        if not node.operator.speculatable:
+            return False
+    return True
 
 
 def _arm_convertible(hir: Hir, preds: dict[BlockId, set[BlockId]], arm: Block, pred: BlockId, max_ops: int) -> bool:
     """A convertible arm: single-pred from `pred`, phi-free, all-speculatable ops within budget, one Jump out."""
     if preds[arm.id] != {pred} or arm.phis or not isinstance(arm.terminator, Jump):
         return False
-    if len(arm.operations) > max_ops:
-        return False
-    for vid in arm.operations:
-        node = hir.nodes[vid]
-        assert isinstance(node, Operation)
-        if not node.operator.speculatable:
-            return False
-    return True
+    return len(arm.operations) <= max_ops and speculatable(hir, arm)
 
 
 def _find_diamond(
@@ -82,7 +82,7 @@ def _splice(hir: Hir, diamond: tuple[Block, Block, Block, Block]) -> Hir:
         phi = nodes[vid]
         assert isinstance(phi, Phi)
         arm_value = dict(phi.arms)
-        nodes[vid] = Operation(_SELECT[phi.type], (terminator.cond, arm_value[arm_t.id], arm_value[arm_f.id]))
+        nodes[vid] = Operation(SELECT[phi.type], (terminator.cond, arm_value[arm_t.id], arm_value[arm_f.id]))
     spliced = Block(
         id=pred.id,
         phis=pred.phis,
@@ -94,21 +94,17 @@ def _splice(hir: Hir, diamond: tuple[Block, Block, Block, Block]) -> Hir:
     blocks = [spliced if block.id == pred.id else block for block in hir.blocks if block.id not in dissolved]
     # A successor phi taking an arm from the dissolved merge block now takes it from the spliced block.
     for survivor in blocks:
-        for vid in survivor.phis:
-            phi = nodes[vid]
-            assert isinstance(phi, Phi)
-            arms = tuple((pred.id if arm_pred == merge.id else arm_pred, value) for arm_pred, value in phi.arms)
-            nodes[vid] = Phi(type=phi.type, arms=arms)
+        rename_predecessor(nodes, survivor.phis, merge.id, pred.id)
     return replace(hir, nodes=nodes, blocks=blocks)
 
 
-def run(hir: Hir, max_ops: int) -> Hir | None:
+def run(hir: Hir, max_ops: int) -> Hir:
     assert max_ops >= 0
     converted = 0
     while (diamond := _find_diamond(hir, predecessors(hir.blocks), max_ops)) is not None:
         hir = _splice(hir, diamond)
         converted += 1
     if not converted:
-        return None
+        return hir
     _logger.info("If-conversion: %d diamond(s) collapsed to selects; %d blocks remain", converted, len(hir.blocks))
     return renumber(hir)

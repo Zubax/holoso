@@ -1,7 +1,7 @@
 """
 The compiler's layers depend one way: MIR on HIR and the operators, LIR on MIR and the operators, the backends on
-LIR and MIR. The transitive closures pin the two edges that can be pinned; LIR and the backends reach HIR through MIR
-by design, so they are pinned by their direct imports instead.
+LIR and MIR. The transitive closures pin the edges that can be pinned; LIR and the backends reach HIR through MIR by
+design, so they are pinned by their direct imports instead.
 """
 
 import ast
@@ -45,11 +45,18 @@ def test_mir_never_reaches_lir() -> None:
     assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
 
 
-def test_hir_never_reaches_mir_or_lir() -> None:
+def test_hir_never_reaches_the_front_end_mir_or_lir() -> None:
     offenders = {
-        module: forbidden_imports(module, "holoso._mir") + forbidden_imports(module, "holoso._lir")
+        module: forbidden_imports(module, "holoso._eel")
+        + forbidden_imports(module, "holoso._mir")
+        + forbidden_imports(module, "holoso._lir")
         for module in _modules("_hir")
     }
+    assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
+
+
+def test_operators_never_reach_hir() -> None:
+    offenders = {module: forbidden_imports(module, "holoso._hir") for module in _modules("_operators")}
     assert not any(offenders.values()), {k: v for k, v in offenders.items() if v}
 
 
@@ -63,3 +70,22 @@ def test_backends_import_only_lir_and_below() -> None:
     allowed: tuple[str, ...] = ("holoso._backend", "holoso._lir", "holoso._mir", "holoso._operators", "holoso._type")
     allowed += ("holoso._value", "holoso._util", "holoso._errors", "holoso._legal")
     assert not _offending("_backend", allowed)
+
+
+def test_operators_import_only_the_value_model_and_below() -> None:
+    allowed: tuple[str, ...] = ("holoso._operators", "holoso._type", "holoso._value", "holoso._util")
+    allowed += ("holoso._errors",)
+    assert not _offending("_operators", allowed)
+
+
+def test_the_operator_families_are_leaves_over_one_shared_vocabulary() -> None:
+    """
+    The families answer only to `_common`: were one to import another, the shared vocabulary would have to live in
+    whichever family happened to be lowest, which is how a family module becomes everyone's dumping ground.
+    """
+    families = ["holoso._operators._float", "holoso._operators._int", "holoso._operators._bool"]
+    for family in families:
+        for other in families:
+            if family != other:
+                assert not forbidden_imports(family, other), f"{family} reaches into {other}"
+        assert not forbidden_imports("holoso._operators._common", family), f"the shared vocabulary reaches {family}"

@@ -1,9 +1,10 @@
 """
 HIR algebraic strength reduction and constant folding. Every rewrite here is licensed by the fastmath charter in
-DESIGN.md (Direction): the identities hold unconditionally for every value, and no rewrite may consult a numeric format
+DESIGN.md: the identities hold unconditionally for every value, and no rewrite may consult a numeric format
 or decline because the datapath would answer differently.
 """
 
+import logging
 import math
 
 from ._const import BoolConst, Const, FloatConst, IntConst
@@ -21,7 +22,7 @@ from ._scaling import (
     scaling_of,
 )
 from .._util import Relation, ValueId
-from ._ir import Hir, HirBuilder, Node, Operation
+from ._ir import Hir, HirBuilder, Node, Operation, StateRead
 from ._operators import (
     BoolAnd,
     BoolNot,
@@ -43,6 +44,7 @@ from ._operators import (
     FloatRounding,
     FloatSelect,
     FloatToInt,
+    IntAbs,
     IntAdd,
     IntBwAnd,
     IntBwNot,
@@ -61,6 +63,8 @@ from ._operators import (
     NoNumber,
     Operator,
 )
+
+_logger = logging.getLogger(__name__)
 
 _MUX = (FloatSelect, BoolSelect, IntSelect)  # the three scalar families share both universal mux identities
 
@@ -82,6 +86,15 @@ def run(hir: Hir) -> Hir:
     selection, and none of it minting a LEFT shift, whose count the machine-word substitution below MIR settles.
     """
     uses = hir.use_counts()
+    # A slot that ends every transaction on its own live-in is never written, so it holds its reset value forever. The
+    # front end cannot always see this: a branch the optimizer proves dead may be the only writer.
+    unwritten = {
+        slot.name: slot.reset_value
+        for slot in hir.state_slots
+        if isinstance(live_out := hir.nodes[slot.live_out], StateRead) and live_out.slot == slot.name
+    }
+    for name in unwritten:
+        _logger.info("Strength reduction: slot %r is never written, so it reads as its reset value", name)
     known: dict[ValueId, Const] = {}  # constants this pass established, keyed by the id it built them under
     neg_of: dict[ValueId, ValueId] = {}  # both numeric families share it: an id names one node of one family
     complement_of: dict[ValueId, ValueId] = {}  # the integer and the boolean complement alike
@@ -139,9 +152,8 @@ def run(hir: Hir) -> Hir:
         and a constant operand settled on the right through the mirror, where an identity is read.
         """
         mirror = operator.mirror
-        if mirror is not None and operands[0] in known and operands[-1] not in known:
-            assert len(operands) == 2
-            operator, operands = mirror, operands[::-1]
+        if mirror is not None and operands[0] in known and operands[1] not in known:
+            operator, operands = mirror, [operands[1], operands[0], *operands[2:]]
         if operator.idempotent and operands[0] == operands[-1]:
             return operands[0]
         if operator.absorbing is not None and operator.absorbing in (known.get(operand) for operand in operands):
@@ -398,7 +410,9 @@ def run(hir: Hir) -> Hir:
         return node.operator if isinstance(node, Operation) else None
 
     def unsigned(vid: ValueId) -> ValueId:
-        while isinstance(node := hir.nodes[vid], Operation) and isinstance(node.operator, (FloatNeg, FloatAbs)):
+        while isinstance(node := hir.nodes[vid], Operation) and isinstance(
+            node.operator, (FloatNeg, FloatAbs, IntNeg, IntAbs)
+        ):
             (vid,) = node.operands
         return vid
 
@@ -467,6 +481,8 @@ def run(hir: Hir) -> Hir:
                     return copy_node(builder, node, remap)
                 return emit_const(builder, folded)
         match node:
+            case StateRead(slot=slot) if slot in unwritten:
+                return emit_const(builder, unwritten[slot])
             case Const():
                 return emit_const(builder, node)
             case Operation(operator=mux, operands=(cond, a, b)) if (
@@ -492,6 +508,8 @@ def run(hir: Hir) -> Hir:
                 return builder.operation(FloatToInt(inner.rounding), [remap[_sole_operand(hir.nodes[a])]])
             case Operation(operator=FloatNeg(), operands=(a,)):
                 return make_neg(builder, remap[a])
+            case Operation(operator=FloatAbs() | IntAbs() as magnitude, operands=(a,)):
+                return builder.operation(magnitude, [remap[unsigned(a)]])
             case Operation(operator=FloatAdd(), operands=(a, b)):
                 return reduce_add(builder, remap, a, b)
             case Operation(operator=FloatMul(), operands=(a, b)):

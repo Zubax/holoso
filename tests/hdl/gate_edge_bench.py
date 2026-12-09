@@ -5,8 +5,8 @@ The DUT is a cycle-0-leading kernel. `transacting` (the qualifier AND-ed into ev
 LOW while the PC dwells idle at pc 0, stay LOW through the fetch_lag fetch-fill bubbles after the accept (the in-flight
 `ucode[0]` re-fetches ahead of the genuine step-0), and rise on EXACTLY the fetch_lag-th cycle after the accept -- the
 cycle the genuine step-0 executes. A late rise drops step-0; an early rise fires a spurious issue in the fill window,
-the cosim-invisible hazard the gate exists to stop. The idle length k and fetch_lag come from the environment so the
-test can sweep k and stay valid as fetch_lag is configurable.
+the hazard the gate exists to stop, which this bench pins to the exact cycle. The idle length k and fetch_lag come from
+the environment so the test can sweep k and stay valid as fetch_lag is configurable.
 """
 
 import os

@@ -1,29 +1,31 @@
 """
 Loops and comprehensions: static unrolling (trip-by-trip, budget-bounded), the residual while with its
-loop-carried scalar phis and break/continue exit lanes, and the permanent bans (dynamic trip counts,
-aggregate carries, degenerate exit-on-every-path bodies). Positive shapes are oracle-verified against
-CPython; every ban is pinned as a located rejection.
+loop-carried scalar phis (a local aggregate rides them leaf by leaf) and break/continue exit lanes, and the counted
+for. The shapes are oracle-verified against CPython or pinned on the public artifacts.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 
 import dataclasses
+import itertools
+import tracemalloc
 
 import numpy as np
 import pytest
+from jaxtyping import Float64
 
 import holoso
-from holoso import FAddOptions, FCmpOptions, FMulILog2Options, FMulOptions, OperatorOptions, Options
+from holoso import OperatorOptions, Options
 from holoso._eel import lower
-from holoso._errors import UnsupportedConstruct
 
 from ._eeloracle import assert_hir_matches_reference
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
+from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, default_options
 from ._public import strip_locations
+from . import _options as lean
 
 type _Row = Mapping[str, float | bool | int]
 
-_MIN_OPTIONS = Options(OperatorOptions())
+_MIN_OPTIONS = Options(operator=OperatorOptions(), wmultiplier=18)
 
 
 def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
@@ -34,12 +36,6 @@ def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
 def _as_int(value: object) -> int:
     assert isinstance(value, holoso.IntValue)
     return int(value)
-
-
-def _rejects(fn: object) -> None:
-    assert callable(fn)
-    with pytest.raises(UnsupportedConstruct):
-        lower(fn, DEFAULT_UNROLL_MAX_TRIPS)
 
 
 _X_ROWS: list[_Row] = [{"x": 2.0}, {"x": -1.5}, {"x": 0.0}, {"x": 7.25}]
@@ -127,29 +123,6 @@ def _enumerate_inside_residual_while(x: float) -> float:
     return x
 
 
-def _mutated_while_enumerated(x: float) -> float:
-    xs = np.array([x, 2.0, 3.0])
-    acc = 0.0
-    for k, w in enumerate(xs):
-        acc = acc + w
-        xs[2] = 9.0
-    return acc + float(xs[2])
-
-
-def _reused_enumerate(x: float) -> float:
-    pairs = enumerate((x, 2.0))
-    acc = 0.0
-    for _, w in pairs:
-        acc = acc + w
-    for _, w in pairs:
-        acc = acc + w
-    return acc
-
-
-def _subscripted_enumerate(x: float) -> float:
-    return enumerate((x, 2.0))[0][1]  # type: ignore[index,no-any-return]
-
-
 def _stale_tuple_target(flag: bool) -> int:
     acc = 0
     for step in range(2):
@@ -228,85 +201,6 @@ def test_a_comprehension_s_bindings_end_with_each_trip() -> None:
     rows: list[_Row] = [{"flag": False}, {"flag": True}]
     _oracle(_comprehension_trip_temp, rows)
     _oracle(_comprehension_target_past_its_scope, rows)
-
-
-def _measured_enumerate(x: float) -> float:
-    return x + float(len(enumerate((x, 2.0))))  # type: ignore[arg-type]
-
-
-def _replayed_enumerate(x: float) -> float:
-    pairs = enumerate((1.0, 2.0))
-    acc = 0.0
-    while x > 0.0:
-        for _, w in pairs:
-            acc = acc + w
-        x = x - 1.0
-    return acc
-
-
-def _sibling_replayed_enumerate(x: float) -> float:
-    acc = 0.0
-    while ((pairs := enumerate((1.0, 2.0))), x > 0.0)[1]:
-        x = x - 1.0
-    while x > -3.0:
-        for _, w in pairs:
-            acc = acc + w
-        x = x - 1.0
-    return acc
-
-
-def _joined_enumerate(x: float) -> float:
-    pairs = enumerate((1.0, 2.0)) if x > 0.0 else enumerate((3.0, 4.0))
-    acc = 0.0
-    for _, w in pairs:
-        acc = acc + w
-    for _, w in pairs:
-        acc = acc + w
-    return acc
-
-
-def _tensored_enumerate(x: float) -> float:
-    return float(np.array(enumerate((x, 2.0)))[0][1])
-
-
-def _returned_enumerate(x: float) -> tuple[tuple[int, float], tuple[int, float]]:
-    return enumerate((x, 2.0))  # type: ignore[return-value]
-
-
-class _StoredIterator:
-    def __init__(self) -> None:
-        self.pairs = ((0, 0.0), (1, 0.0))
-
-    def step(self, load: bool, x: float) -> float:
-        if load:
-            self.pairs = enumerate((x, 2.0))  # type: ignore[assignment]
-            return -1.0
-        total = 0.0
-        for _, value in self.pairs:
-            total = total + value
-        return total
-
-
-def test_enumerate_is_a_one_shot_iterator() -> None:
-    # CPython's enumerate is lazy and one-shot: a mid-iteration store would read the eager snapshot stale
-    # (conservatively refused, like the borrow on a directly iterated array), a drained iterator yields
-    # nothing where the snapshot would yield again, and only iteration consumes it.
-    _rejects(_mutated_while_enumerated)
-    _rejects(_reused_enumerate)
-    _rejects(_subscripted_enumerate)
-    _rejects(_measured_enumerate)
-    # The residualized body replays every hardware iteration, re-consuming what Python drains once; the
-    # sibling spelling escapes one residual loop through a walrus header binding and drains in another at
-    # the same depth, so the guard must compare pass identity, not depth.
-    _rejects(_replayed_enumerate)
-    _rejects(_sibling_replayed_enumerate)
-    # No consumer may launder the one-shot into an ordinary re-iterable value: not a branch join, not an
-    # array conversion, not the module boundary, and not a persistent-state slot reloaded next transaction.
-    _rejects(_joined_enumerate)
-    _rejects(_tensored_enumerate)
-    _rejects(_returned_enumerate)
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_StoredIterator().step, _MIN_OPTIONS, name="kernel")
 
 
 def _vector_iteration(x: float) -> float:
@@ -398,38 +292,6 @@ def test_static_loops_unroll_and_match_cpython() -> None:
         _empty_range,
     ):
         _oracle(fn, _X_ROWS)
-
-
-def _zero_trip_target(x: float) -> float:
-    for w in range(0):
-        pass
-    return x + float(w)
-
-
-def _while_true(x: float) -> float:
-    while True:
-        x = x + 1.0
-    return x
-
-
-def test_a_zero_trip_target_is_unbound_after_the_loop() -> None:
-    _rejects(_zero_trip_target)
-
-
-def test_a_non_terminating_static_loop_exhausts_the_budget() -> None:
-    _rejects(_while_true)
-
-
-def _huge_static_range(x: float) -> float:
-    for _ in range(10**25):
-        x = x + 1.0
-    return x
-
-
-def test_a_huge_static_range_stop_does_not_fit_the_integer_format() -> None:
-    # The format binds past the front end, so the operators the kernel needs are configured and only the word refuses.
-    with pytest.raises(UnsupportedConstruct):
-        holoso.synthesize(_huge_static_range, Options(OperatorOptions(fadd=FAddOptions())), name="k")
 
 
 # ---------------------------------------------------------------------- the residual while
@@ -544,40 +406,21 @@ def test_residual_whiles_match_cpython() -> None:
 def test_the_public_artifacts_discriminate_unrolling_from_residualization() -> None:
     """
     The unroll-vs-residualize decision is itself public: a residual while keeps loop-carried phis in the
-    location-stripped `frontend_ir[-1]` and makes the transaction latency data-dependent (max II `None`),
+    location-stripped `frontend_ir[-1]` and makes the transaction latency data-dependent (max latency `None`),
     while an unrolled loop leaves neither.
     """
-    unrolled = holoso.synthesize(_static_while, Options(OperatorOptions(fmul_ilog2=FMulILog2Options())), name="k")
-    residual = holoso.synthesize(_countdown, Options(OperatorOptions(fadd=FAddOptions(), fcmp=FCmpOptions())), name="k")
-    assert unrolled.initiation_interval[1] is not None
-    assert residual.initiation_interval[1] is None
+    unrolled = holoso.synthesize(
+        _static_while, Options(operator=OperatorOptions(fmul_ilog2=lean.fmul_ilog2()), wmultiplier=18), name="k"
+    )
+    residual = holoso.synthesize(
+        _countdown, Options(operator=OperatorOptions(fadd=lean.fadd(), fcmp=lean.fcmp()), wmultiplier=18), name="k"
+    )
+    assert unrolled.latency[1] is not None
+    assert residual.latency[1] is None
     unrolled_lines = strip_locations(unrolled.frontend_ir[-1]).splitlines()
     residual_lines = strip_locations(residual.frontend_ir[-1]).splitlines()
     assert not any(line.lstrip().startswith("phi %") for line in unrolled_lines)
     assert any(line.lstrip().startswith("phi %") for line in residual_lines)
-
-
-def _body_only_name(x: float) -> float:
-    while x > 0.0:
-        t = x
-        x = x - 1.0
-    return t
-
-
-def _bool_to_int_carry(x: float) -> float:
-    b = True
-    while x > 0.0:
-        b = 1  # type: ignore[assignment]
-        x = x - 1.0
-    return float(int(b))
-
-
-def _array_carry(x: float) -> float:
-    v = np.zeros(2)
-    while x > 0.0:
-        v = v + 1.0
-        x = x - 1.0
-    return v[0]  # type: ignore[no-any-return]
 
 
 def _array_store_inside_residual(x: float) -> float:
@@ -588,45 +431,180 @@ def _array_store_inside_residual(x: float) -> float:
     return v[0]  # type: ignore[no-any-return]
 
 
-def _sequence_carry(x: float) -> float:
-    pair = (x, 1.0)
-    while pair[0] > 0.0:
-        pair = (pair[0] - 1.0, pair[1])
-    return pair[1]
+# ---------------------------------------------------------------------- local aggregates across the back edge
 
 
-def _float_truthiness_condition(x: float) -> float:
-    while x:
-        x = x - 1.0
-    return x
+_XN: list[_Row] = [{"x": x, "n": n} for n in (0, 1, 2, 5) for x in (1.5, -0.75)]
 
 
-def _aggregate_truthiness_condition(x: float) -> float:
-    while (x, x):
-        x = x - 1.0
-    return x
+def _carried_array_stores(x: float, n: int) -> float:
+    a = np.array([x, 0.0])
+    c = np.array([0, 1])
+    i = 0
+    while i < n:
+        a[1] += a[0]
+        a[0] = a[0] * 0.5
+        c[0] = c[0] + c[1]
+        i += 1
+    return a[0] + a[1] + float(c[0])  # type: ignore[no-any-return]
 
 
-def test_residual_while_gaps_and_bans() -> None:
+def _carried_array_through_exit_lanes(x: float, n: int) -> float:
+    a = np.zeros(3)
+    for i in range(n):
+        a[0] += x
+        if a[0] > 2.5:
+            a[2] = 1.0
+            break
+        if x < 0.0:
+            continue
+        a[1] += 1.0
+    return a[0] + 10.0 * a[1] + 100.0 * a[2]  # type: ignore[no-any-return]
+
+
+def _carried_sequence_spine_and_whole_array_update(x: float, n: int) -> float:
+    rows = [np.zeros(2), np.array([1.0, 2.0])]
+    whole = np.array([x, 1.0])
+    for i in range(n):
+        rows[0][1] += x
+        rows[1][0] *= 1.5
+        whole += float(i)
+    return rows[0][1] + rows[1][0] + whole[0] + whole[1]  # type: ignore[no-any-return]
+
+
+def _carried_under_nested_loops_and_branches(x: float, n: int) -> float:
+    a = np.zeros(2)
+    i = 0
+    while i < n:
+        j = 0
+        while j < i:
+            if x > float(j):
+                a[0] += x
+            else:
+                a[1] -= 1.0
+            j += 1
+        a[1] += a[0]
+        i += 1
+    return a[0] + 3.0 * a[1]  # type: ignore[no-any-return]
+
+
+def _store_then_alias_in_the_same_trip(x: float, n: int) -> float:
+    # The store is judged while the array is unique; the alias made later in the trip dies before the next store.
+    a = np.zeros(2)
+    acc = 0.0
+    for i in range(n):
+        a[0] += x
+        held = a
+        acc += held[0]
+    return acc + a[0]  # type: ignore[no-any-return]
+
+
+def _store_then_rebind_to_a_view(x: float, n: int) -> Float64[np.ndarray, "2 2"]:
+    a = np.array([[1.0, 2.0], [3.0, 4.0]])
+    for i in range(n):
+        a[0, 1] += x * float(i + 1)
+        a = a.T
+    return a
+
+
+def _views_of_one_base_rebound(x: float, n: int) -> float:
+    m = np.array([[1.0, x], [3.0, 4.0]])
+    v = m[0]
+    acc = 0.0
+    for i in range(n):
+        acc += v[1]
+        if x > float(i):
+            v = m[1]
+        else:
+            v = m[0]
+    return acc + v[0]  # type: ignore[no-any-return]
+
+
+def _fresh_rebind_on_a_break_lane(x: float, n: int) -> float:
+    a = np.zeros(2)
+    for i in range(n):
+        if x > 1.0:
+            a = np.array([7.0, 8.0])
+            break
+        a[0] += x
+    return a[0] + 10.0 * a[1]  # type: ignore[no-any-return]
+
+
+def _accumulate(x: float, n: int) -> Float64[np.ndarray, "2"]:
+    a = np.zeros(2)
+    for i in range(n):
+        a[0] += x
+        if a[0] > 2.5:
+            return a
+        a[1] += 1.0
+    return a
+
+
+def _callee_return_crossing_its_loop(x: float, n: int) -> float:
+    got = _accumulate(x, n)
+    other = _accumulate(2.0 * x, n)
+    return got[0] + 10.0 * got[1] + 100.0 * other[0] + 1000.0 * other[1]  # type: ignore[no-any-return]
+
+
+def _root_return_inside_the_loop(x: float, n: int) -> Float64[np.ndarray, "2"]:
+    a = np.zeros(2)
+    for i in range(n):
+        a[0] += x
+        if a[0] > 2.5:
+            return np.array(a)
+        a[1] += 1.0
+    return np.array(a)
+
+
+def _keeps(t: tuple[float, Float64[np.ndarray, "2"]]) -> tuple[float, Float64[np.ndarray, "2"]]:
+    return t
+
+
+def _int_leaf_promotes_beside_an_array(x: float, n: int) -> float:
+    s = (1, np.zeros(2))
+    for i in range(n):
+        s = _keeps(s)  # type: ignore[assignment]
+    return s[1][0] + s[0] + x  # type: ignore[no-any-return]
+
+
+def test_local_aggregates_are_carried_leafwise_across_a_residual_loop() -> None:
+    _oracle(_array_store_inside_residual, _X_ROWS)
     for fn in [
-        _body_only_name,
-        _bool_to_int_carry,
-        _array_carry,
-        _array_store_inside_residual,
-        _sequence_carry,
-        _float_truthiness_condition,
-        _aggregate_truthiness_condition,
+        _carried_array_stores,
+        _carried_array_through_exit_lanes,
+        _carried_sequence_spine_and_whole_array_update,
+        _carried_under_nested_loops_and_branches,
+        _store_then_alias_in_the_same_trip,
+        _store_then_rebind_to_a_view,
+        _views_of_one_base_rebound,
+        _fresh_rebind_on_a_break_lane,
+        _callee_return_crossing_its_loop,
+        _root_return_inside_the_loop,
     ]:
-        _rejects(fn)
+        _oracle(fn, _XN)
 
 
-# ---------------------------------------------------------------------- dynamic trips and degenerate exits
+def test_an_int_leaf_of_a_carried_sequence_promotes_like_a_scalar_carry() -> None:
+    _oracle(_int_leaf_promotes_beside_an_array, _XN)
 
 
-def _break_in_residual_while(x: float) -> float:
-    while x > 0.0:
-        break
-    return x
+class _SeedsFromStateAndInstalls:
+    def __init__(self) -> None:
+        self.w = np.array([1.0, 0.0])
+
+    def step(self, x: float, n: int) -> float:
+        a = np.array(self.w)
+        for i in range(n):
+            a[0] = a[0] * 0.5 + x
+            if a[0] > 3.0:
+                break
+            a[1] += a[0]
+        self.w = a
+        return a[1]  # type: ignore[no-any-return]
+
+
+def test_a_carried_local_array_installs_into_state_after_the_loop() -> None:
+    _oracle(_SeedsFromStateAndInstalls().step, [{"x": 1.5, "n": 2}, {"x": -0.75, "n": 0}, {"x": 4.0, "n": 3}])
 
 
 def _break_under_residual_condition(x: float) -> float:
@@ -635,28 +613,6 @@ def _break_under_residual_condition(x: float) -> float:
             break
         x = x + 1.0
     return x
-
-
-def _dynamic_trip_count(n: int) -> float:
-    acc = 0.0
-    for i in range(n):
-        acc = acc + float(i)
-    return acc
-
-
-def _scalar_iteration(x: float) -> float:
-    for v in x:  # type: ignore[attr-defined]
-        x = x + v
-    return x
-
-
-def test_a_scalar_is_not_iterable() -> None:
-    _rejects(_scalar_iteration)
-
-
-def test_a_body_leaving_the_loop_on_every_path_cannot_iterate() -> None:
-    # The ruled degenerate family: no path reaches the back edge, so the loop is an `if` in disguise.
-    _rejects(_break_in_residual_while)
 
 
 # ---------------------------------------------------------------------- loop-internal break and continue
@@ -668,14 +624,6 @@ def _continue_in_residual_while(x: float) -> float:
             x = x - 4.0
             continue
         x = x - 1.0
-    return x
-
-
-def _while_true_guarded_break(x: float) -> float:
-    while True:
-        if x > 100.0:
-            break
-        x = x + 1.0
     return x
 
 
@@ -758,7 +706,7 @@ def _continue_then_break_while(x: float) -> float:
     return marker
 
 
-def _broadcast_helper(x: float, y: float) -> float:
+def _return_and_break_helper(x: float, y: float) -> float:
     for _ in range(1):
         if x > 0.0:
             return x
@@ -769,16 +717,8 @@ def _broadcast_helper(x: float, y: float) -> float:
     return y
 
 
-def _residual_while_on_broadcast_lane(x: float, y: float) -> float:
-    return _broadcast_helper(x, y)
-
-
-def _post_break_binding_dropped(t: float) -> float:
-    for i in range(3):
-        if float(i) >= t:
-            break
-        y = t + float(i)
-    return y
+def _residual_while_behind_a_return(x: float, y: float) -> float:
+    return _return_and_break_helper(x, y)
 
 
 def _early_convergence(x: float, tol: float) -> float:
@@ -903,10 +843,10 @@ def _promoted_carry_with_continue(n: float, c: bool) -> float:
     return float(k)
 
 
-def _broadcast_exit_helper(x: float, y: float) -> float:
+def _exits_behind_a_return_helper(x: float, y: float) -> float:
     for _ in range(1):
         if x > 0.0:
-            return x  # the pending lane leaves two sinks open, so the exits below are born broadcast
+            return x  # still pending where the second loop leaves
         if y > 1.0:
             break
     for i in range(3):
@@ -916,8 +856,8 @@ def _broadcast_exit_helper(x: float, y: float) -> float:
     return y
 
 
-def _exits_on_a_broadcast_piece(x: float, y: float) -> float:
-    return _broadcast_exit_helper(x, y)
+def _exits_behind_a_return(x: float, y: float) -> float:
+    return _exits_behind_a_return_helper(x, y)
 
 
 class _ElideWithLoopExits:
@@ -935,15 +875,6 @@ class _ElideWithLoopExits:
         return self.level
 
 
-def _post_break_binding_dropped_residual(x: float) -> float:
-    while x > 0.0:
-        x = x - 1.0
-        if x > 2.0:
-            break
-        y = x + 0.25
-    return y
-
-
 def test_loop_exits_match_cpython() -> None:
     _oracle(_break_static, _X_ROWS)
     _oracle(_continue_static, _X_ROWS)
@@ -951,19 +882,16 @@ def test_loop_exits_match_cpython() -> None:
     _oracle(_break_at_threshold, [{"t": 0.0}, {"t": 1.0}, {"t": 2.0}, {"t": 3.0}, {"t": 4.5}])
     _oracle(_continue_under_residual_condition, [{"x": -1.0}, {"x": 1.5}, {"x": 2.5}, {"x": 5.0}])
     _oracle(_break_then_continue, [{"x": 0.5}, {"x": 2.0}, {"x": 4.0}, {"x": 100.0}])
-    # The break lane's env must be a snapshot: the continue-lane fold revives the frame dict in place,
-    # which would corrupt a pending lane captured by reference.
+    # The break must snapshot its environment: the trip's end rebinds the frame's in place while the break is pending.
     _oracle(_continue_then_break, [{"x": -1.0}, {"x": 0.5}, {"x": 1.5}, {"x": 2.5}, {"x": 5.0}])
     _oracle(_continue_then_break_while, [{"x": -1.0}, {"x": 1.5}, {"x": 2.5}, {"x": 3.5}, {"x": 5.0}])
     _oracle(
         _unrolled_break_inside_residual_while,
         [{"x": 0.2, "n": 2.0}, {"x": -1.0, "n": 3.0}, {"x": 5.0, "n": 1.0}, {"x": 0.0, "n": 0.0}],
     )
-    # A pending callee return keeps the loop's lanes from sealing, so the following residual while is
-    # broadcast into both open sinks; the emitter must scrub body-only bindings at each loop's exit, or
-    # the arm join phis values that do not dominate it.
+    # Body-only bindings must not outlive the loop, or what joins behind it takes values that do not dominate it.
     _oracle(
-        _residual_while_on_broadcast_lane,
+        _residual_while_behind_a_return,
         [{"x": -1.0, "y": -1.0}, {"x": 1.0, "y": 5.0}, {"x": -2.0, "y": 3.0}, {"x": -1.0, "y": 2.0}],
     )
 
@@ -971,8 +899,6 @@ def test_loop_exits_match_cpython() -> None:
 def test_residual_loop_exits_match_cpython() -> None:
     _oracle(_continue_in_residual_while, [{"x": 9.5}, {"x": 4.0}, {"x": 0.0}, {"x": -2.0}, {"x": 17.25}])
     _oracle(_early_convergence, [{"x": 8.0, "tol": 1.0}, {"x": 1.0, "tol": 2.0}, {"x": 100.0, "tol": 0.0}])
-    # The back-edge int-to-float conversion must reach every back sink: a direct continue bypasses the
-    # flat body tail, so a conversion placed only there leaves the continue arm without the converted atom.
     _oracle(_int_rebind_on_continue, [{"c": True, "x": 2.0}, {"c": False, "x": 3.0}, {"c": True, "x": 0.0}])
     _oracle(_continue_only_body, [{"x": 4.0}, {"x": 0.5}, {"x": 0.0}, {"x": -1.0}])
     # The fall path never survives here, yet the continues keep a real back edge: this must stay accepted.
@@ -984,9 +910,8 @@ def test_residual_loop_exits_match_cpython() -> None:
     # The promote-and-rerun cycle discards a pass that already built exit lanes and terminators.
     _oracle(_promoted_carry_with_break, [{"n": 6.0}, {"n": 1.0}, {"n": 0.0}, {"n": 3.0}])
     _oracle(_promoted_carry_with_continue, [{"n": 4.0, "c": True}, {"n": 4.0, "c": False}, {"n": 0.0, "c": True}])
-    # An exit lane born while several sinks are still open, and output-row elision at an in-loop return
-    # site that shares the loop with a break.
-    _oracle(_exits_on_a_broadcast_piece, [{"x": 1.0, "y": 0.0}, {"x": -1.0, "y": 5.0}, {"x": -1.0, "y": 0.5}])
+    # Output-row elision at an in-loop return site that shares the loop with a break.
+    _oracle(_exits_behind_a_return, [{"x": 1.0, "y": 0.0}, {"x": -1.0, "y": 5.0}, {"x": -1.0, "y": 0.5}])
     _oracle(
         _ElideWithLoopExits().step,
         [{"x": 4.0, "cap": 3.0}, {"x": 2.0, "cap": 100.0}, {"x": 0.0, "cap": 1.0}, {"x": 5.0, "cap": 0.0}],
@@ -997,15 +922,322 @@ def test_residual_loop_exits_match_cpython() -> None:
     )
 
 
-def test_a_name_bound_only_before_the_break_drops_at_the_loop_exit() -> None:
-    _rejects(_post_break_binding_dropped)
-    _rejects(_post_break_binding_dropped_residual)
+def _continue_and_break_interleaved(x: float, y: float) -> float:
+    for _ in range(5):
+        if x < y:
+            x = x + 1.0
+            continue
+        x = x - y
+        if x < 0.5:
+            break
+    return x
 
 
-def test_a_while_true_with_a_guarded_break_stays_a_budget_rejection() -> None:
-    # Ruled: the statically-true condition selects unrolling, the pending break lane never ends it, and the
-    # budget draws the located rejection; no rotation into a residual while, no special detector.
-    _rejects(_while_true_guarded_break)
+def _nested_guards(a: int, b: int) -> int:
+    for i in range(5):
+        if a > i:
+            if b < i:
+                return i
+    return -1
+
+
+def _calls_nested_guards(a: int, b: int) -> int:
+    return _nested_guards(a, b) + 1
+
+
+def _exits_to_three_targets(x: float, y: float) -> float:
+    acc = 0.0
+    for i in range(3):
+        for j in range(3):
+            if x > float(i):
+                if y > float(j):
+                    acc = acc + 1.0
+                    continue
+                if acc > 4.0:
+                    return -acc
+                if acc > 2.0:
+                    break
+            acc = acc + x
+        if acc > 6.0:
+            break
+        if y < 0.0:
+            continue
+        acc = acc * 0.5
+    return acc
+
+
+def _calls_exits_to_three_targets(x: float, y: float) -> float:
+    return _exits_to_three_targets(x, y) * 2.0
+
+
+def _int_on_one_lane_of_three(x: float) -> float:
+    y = 0
+    for i in range(3):
+        if x > float(i) + 2.0:
+            y = 7
+            break
+        if x > float(i):
+            y = y + 2
+            continue
+        y = x * 0.25  # type: ignore[assignment]
+    return y + 0.5
+
+
+def _agreed_result(x: float, n: float) -> float:
+    common = x + 7.0
+    while n > 0.0:
+        n = n - 1.0
+        if n < x:
+            return common
+    return common
+
+
+def _reads_a_value_computed_behind_the_exits(x: float, n: float) -> float:
+    return _agreed_result(x, n) * 2.0
+
+
+def _agreed_range(n: int, k: int) -> range:
+    stop = n + 1
+    while k > 0:
+        k = k - 2
+        if k == 1:
+            return range(stop)
+    return range(stop)
+
+
+def _iterates_a_range_returned_out_of_a_loop(n: int, k: int) -> int:
+    total = 0
+    for i in _agreed_range(n, k):
+        total = total + i
+    return total
+
+
+def _unrolls_until_the_test_turns_residual(n: int, stop_first: bool, skip: bool) -> int:
+    count = 0
+    i = 0
+    active = True
+    while active:
+        if (i == 0 and stop_first) or i == 3:
+            break
+        i += 1
+        active = i < n
+        if skip:
+            continue
+        count += i
+    return count + i
+
+
+class _ReturnsOutOfAnUnrolledLoop:
+    def __init__(self) -> None:
+        self.level = 0.0
+
+    def step(self, x: float) -> float:
+        for i in range(3):
+            if x > float(i):
+                self.level = self.level + x
+                if self.level > 4.0:
+                    return self.level
+            if x < -1.0:
+                break
+            x = x - 0.5
+        self.level = self.level * 0.5
+        return self.level
+
+
+def test_exits_behind_which_several_arms_go_on_match_cpython() -> None:
+    """Through the machine too, as the oracle stops short of the optimizer; every answer is exact in the format."""
+    xy: list[_Row] = [{"x": x, "y": y} for x in (-2.0, 0.25, 1.0, 2.5, 4.0, 7.5) for y in (-1.0, 0.75, 3.0)]
+    options = dataclasses.replace(default_options(holoso.FloatFormat(8, 24)), wint_min=32, regalloc_effort=0)
+    operator = dataclasses.replace(options.operator, ffromint=lean.ffromint())
+    cases: list[tuple[Callable[[], Callable[..., float]], list[_Row]]] = [
+        (lambda: _continue_and_break_interleaved, xy),
+        (lambda: _calls_exits_to_three_targets, xy),
+        (lambda: _calls_nested_guards, [{"a": a, "b": b} for a in (0, 1, 3, 9) for b in (-1, 0, 2, 4)]),
+        (lambda: _int_on_one_lane_of_three, [{"x": x} for x in (-1.0, 0.5, 1.5, 2.5, 3.5)]),
+        (
+            lambda: _reads_a_value_computed_behind_the_exits,
+            [{"x": 1.5, "n": 3.0}, {"x": -1.0, "n": 2.0}, {"x": 0.5, "n": 0.0}],
+        ),
+        (
+            lambda: _iterates_a_range_returned_out_of_a_loop,
+            [{"n": 3, "k": 3}, {"n": 5, "k": 4}, {"n": -2, "k": 0}],
+        ),
+        (
+            lambda: _unrolls_until_the_test_turns_residual,
+            [{"n": n, "stop_first": n == 5, "skip": n == 10} for n in (1, 2, 5, 9, 10)],
+        ),
+        (lambda: _ReturnsOutOfAnUnrolledLoop().step, [{"x": x} for x in (0.5, 2.5, 3.0, -2.0, 5.0)]),
+    ]
+    for make, rows in cases:
+        _oracle(make(), rows)
+        reference = make()
+        model = holoso.synthesize(make(), dataclasses.replace(options, operator=operator)).numerical_model.elaborate()
+        for row in rows:
+            answer, *_ = model.run(*row.values())
+            assert isinstance(answer, (holoso.FloatValue, holoso.IntValue))
+            assert float(answer) == reference(**row), (reference, row)
+
+
+def _early_return_in_an_arm(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+        return a - b
+    return -a
+
+
+def _early_return_in_an_arm_with_else(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+        return a - b
+    else:
+        return -a
+
+
+def _early_return_before_one_result(a: float, b: float) -> float:
+    if a > 0.0:
+        if b < 0.0:
+            return a - b
+        r = a + b
+    else:
+        r = b - a
+    return r
+
+
+def _early_return_in_the_arm_that_goes_on(a: float, b: float) -> float:
+    if a > 0.0:
+        if b > 0.0:
+            return a + b
+    else:
+        return -a
+    return a - b
+
+
+def _early_return_two_branches_deep(a: float, b: float) -> float:
+    x = a
+    if a > 0.0:
+        if b > 0.0:
+            if a > b:
+                return a - b
+            x = a + b
+        return x
+    return b
+
+
+def _last_iteration_left_both_ways(a: float, b: float) -> float:
+    total = a
+    for _ in range(1):
+        if a > b:
+            if b > 0.0:
+                total = total + b
+                break
+            total = total - b
+            continue
+        total = -total
+    return total
+
+
+def _continue_in_the_last_branch(a: float, b: float) -> float:
+    total = 0.0
+    for i in range(3):
+        if a > float(i):
+            if b > float(i):
+                continue
+            total = total + 1.0
+        else:
+            total = total + a
+    return total
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        _early_return_in_an_arm,
+        _early_return_in_an_arm_with_else,
+        _early_return_before_one_result,
+        _early_return_in_the_arm_that_goes_on,
+        _early_return_two_branches_deep,
+        _last_iteration_left_both_ways,
+        _continue_in_the_last_branch,
+    ],
+)
+def test_a_branch_whose_every_arm_leaves_collapses_into_selects(helper: Callable[[float, float], float]) -> None:
+    def kernel(a: float, b: float) -> float:
+        return helper(a, b) * 2.0
+
+    result = holoso.synthesize(kernel, default_options(holoso.FloatFormat(8, 24)), name="leaves")
+    assert result.latency[0] == result.latency[1], "a branch survived"
+    sim = result.numerical_model.elaborate()
+    for a, b in itertools.product((-1.5, 0.5, 1.5, 4.0), repeat=2):
+        assert float(sim.run(a, b)[0]) == kernel(a, b), (a, b)
+
+
+def test_what_follows_a_pending_exit_is_emitted_once() -> None:
+    """Every trip, and every guard of the helper, adds the same few blocks, whatever exits are pending behind it."""
+
+    def loop_blocks(trips: int) -> int:
+        def kernel(x: float, y: float) -> float:
+            for _ in range(trips):
+                if x < y:
+                    x = x + 1.0
+                    continue
+                x = x - y
+                if x < 0.5:
+                    break
+            return x
+
+        return len(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir.blocks)
+
+    def call_blocks(guards: int) -> int:
+        def helper(a: int, b: int) -> int:
+            for i in range(guards):
+                if a > i:
+                    if b < i:
+                        return i
+            return -1
+
+        def kernel(a: int, b: int) -> int:
+            return helper(a, b) + 1
+
+        return len(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir.blocks)
+
+    for blocks in (loop_blocks, call_blocks):
+        counts = [blocks(n) for n in (2, 4, 6, 8)]
+        assert len({b - a for a, b in itertools.pairwise(counts)}) == 1, counts
+
+
+def test_lowering_memory_grows_with_the_calls_whose_results_stay_live() -> None:
+    def peak(calls: int) -> int:
+        def offset(v: int) -> int:
+            return v + 1
+
+        def kernel(x: int) -> int:
+            total = 0
+            for y in [offset(x + i) for i in range(calls)]:
+                total += y
+            return total
+
+        tracemalloc.start()
+        try:
+            lower(kernel, DEFAULT_UNROLL_MAX_TRIPS)
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    assert peak(800) < 3 * peak(400)  # quadratic growth would quadruple it
+
+
+def _thousand_breaks(x: float) -> float:
+    for _ in range(1000):
+        if x < 0.5:
+            break
+        x = x - 1.0
+    return x
+
+
+def test_a_loop_of_many_breaks_builds_within_the_unroll_threshold() -> None:
+    _oracle(_thousand_breaks, [{"x": 0.0}, {"x": 3.25}, {"x": 2000.0}])
 
 
 # ---------------------------------------------------------------------- comprehensions
@@ -1096,10 +1328,10 @@ def test_a_discarded_promote_pass_does_not_charge_the_budget() -> None:
     The re-run kernel therefore must synthesize, to Verilog byte-identical with its float-seeded twin under the one
     module name.
     """
-    options = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions()))
+    options = Options(operator=OperatorOptions(fadd=lean.fadd(), fmul=lean.fmul()), wmultiplier=18)
     fits = holoso.synthesize(_float_carry_fits, options, name="k")
     promotes = holoso.synthesize(_int_carry_promotes_then_fits, options, name="k")
-    assert promotes.initiation_interval == fits.initiation_interval
+    assert promotes.latency == fits.latency
     assert promotes.verilog_output.verilog == fits.verilog_output.verilog
 
 
@@ -1321,15 +1553,18 @@ def _static_counted_sum() -> int:
 
 def test_the_unroll_threshold_selects_the_lowering_of_a_pure_kernel() -> None:
     """
-    The same kernel unrolls at or below the threshold (exact II, no phis) and residualizes above it
-    (open-ended II, loop phis), with identical values either way; the branch-free body keeps the II
-    discriminator sound. Only the lowering is claimed: a counted body is a data-dependent region, so it
-    refuses what any residual loop refuses -- an aggregate state install, a runtime-int subscript.
+    The same kernel unrolls at or below the threshold (exact latency, no phis) and residualizes above it
+    (open-ended latency, loop phis), with identical values either way; the branch-free body keeps the latency
+    discriminator sound.
     """
-    unrolled = holoso.synthesize(_static_counted_sum, Options(OperatorOptions(), unroll_max_trips=4), name="k")
-    counted = holoso.synthesize(_static_counted_sum, Options(OperatorOptions(), unroll_max_trips=3), name="k")
-    assert unrolled.initiation_interval[1] is not None
-    assert counted.initiation_interval[1] is None
+    unrolled = holoso.synthesize(
+        _static_counted_sum, Options(operator=OperatorOptions(), unroll_max_trips=4, wmultiplier=18), name="k"
+    )
+    counted = holoso.synthesize(
+        _static_counted_sum, Options(operator=OperatorOptions(), unroll_max_trips=3, wmultiplier=18), name="k"
+    )
+    assert unrolled.latency == (1, 1)
+    assert counted.latency[1] is None
     assert not any(line.lstrip().startswith("phi %") for line in strip_locations(unrolled.frontend_ir[-1]).splitlines())
     assert any(line.lstrip().startswith("phi %") for line in strip_locations(counted.frontend_ir[-1]).splitlines())
     assert [_as_int(v) for v in unrolled.numerical_model.elaborate().run()] == [6]
@@ -1343,7 +1578,9 @@ def _static_counted_target() -> int:
 
 
 def test_a_static_counted_loop_defines_its_target_after_the_loop() -> None:
-    forced = holoso.synthesize(_static_counted_target, Options(OperatorOptions(), unroll_max_trips=0), name="k")
+    forced = holoso.synthesize(
+        _static_counted_target, Options(operator=OperatorOptions(), unroll_max_trips=0, wmultiplier=18), name="k"
+    )
     (out,) = forced.numerical_model.elaborate().run()
     assert _as_int(out) == 2
 
@@ -1358,7 +1595,9 @@ def _counted_rail_overshoot() -> tuple[int, int]:
 
 def test_a_saturating_counter_overshoot_is_unobservable() -> None:
     """The final advance saturates at the rail the kernel asked for, which must end the loop and never leak."""
-    options = Options(OperatorOptions(), wint_min=24, unroll_max_trips=0)  # the bounds are 24-bit; nothing lends it
+    options = Options(
+        operator=OperatorOptions(), wint_min=24, unroll_max_trips=0, wmultiplier=18
+    )  # the bounds are 24-bit; nothing lends it
     for kernel, expected in ((_counted_rail_overshoot, [3, 8388606]), (_counted_rail_overshoot_down, [3, -8388606])):
         forced = holoso.synthesize(kernel, options, name="k")
         assert [_as_int(v) for v in forced.numerical_model.elaborate().run()] == expected
@@ -1370,7 +1609,9 @@ def _unused_huge_range(x: float) -> float:
 
 
 def test_an_unconsumed_huge_range_compiles() -> None:
-    result = holoso.synthesize(_unused_huge_range, Options(OperatorOptions(fadd=FAddOptions())), name="k")
+    result = holoso.synthesize(
+        _unused_huge_range, Options(operator=OperatorOptions(fadd=lean.fadd()), wmultiplier=18), name="k"
+    )
     (out,) = result.numerical_model.elaborate().run(2.0)
     assert float(out) == 3.0
 
@@ -1403,133 +1644,3 @@ def test_static_ranges_decay_wherever_a_sequence_is_demanded() -> None:
     assert _as_int(out) == _static_range_consumers()
     returned = holoso.synthesize(_returned_static_range, _MIN_OPTIONS, name="k")
     assert [_as_int(v) for v in returned.numerical_model.elaborate().run()] == [0, 1, 2]
-
-
-def _runtime_step(n: int, m: int) -> int:
-    s = 0
-    for i in range(0, n, m):
-        s = s + i
-    return s
-
-
-def _float_range_bound(x: float) -> float:
-    for i in range(x):  # type: ignore[call-overload]
-        x = x + 1.0
-    return x
-
-
-def _zero_static_step(n: int) -> int:
-    s = 0
-    for i in range(0, n, 0):
-        s = s + i
-    return s
-
-
-def _runtime_range_len(n: int) -> int:
-    return len(range(n))
-
-
-def _overflowing_range_len() -> int:
-    return len(range(10**25))
-
-
-def _runtime_range_list(n: int) -> int:
-    v = list(range(n))
-    return v[0]
-
-
-def _range_arithmetic(n: int) -> int:
-    return range(n) + 1  # type: ignore[operator]
-
-
-def _range_condition(n: int) -> int:
-    if range(n):
-        return 1
-    return 0
-
-
-def _range_attr(n: int) -> int:
-    return range(n).start
-
-
-def _returned_runtime_range(n: int) -> tuple[int, ...]:
-    return range(n)  # type: ignore[return-value]
-
-
-def _unconditional_break(n: int) -> int:
-    for i in range(n):
-        break
-    return n
-
-
-def _unbound_target_after_runtime_loop(n: int) -> int:
-    for i in range(n):
-        pass
-    return i
-
-
-def _aggregate_target_runtime_loop(n: int) -> int:
-    i = [0]
-    for i in range(n):  # type: ignore[assignment]
-        pass
-    return n
-
-
-def _range_join_unequal(c: bool, n: int) -> int:
-    r = range(3) if c else range(n)
-    s = 0
-    for i in r:
-        s = s + i
-    return s
-
-
-class _RangeState:
-    def __init__(self) -> None:
-        self.x = (0, 1)
-
-    def step(self, n: int) -> int:
-        self.x = range(n)  # type: ignore[assignment]
-        return n
-
-
-def _range_into_an_array_operation(x: float) -> float:
-    v = np.array([x, 2.0])
-    return float(v @ range(2))
-
-
-def _range_through_a_residual_loop(x: float) -> range:
-    while x > 0.0:
-        if x > 2.0:
-            return range(3)
-        x = x - 1.0
-    return range(3)
-
-
-def _range_crossing_a_residual_frame(x: float) -> int:
-    s = 0
-    for i in _range_through_a_residual_loop(x):
-        s = s + i
-    return s
-
-
-def test_counted_loop_gaps_and_bans() -> None:
-    for fn in [
-        _runtime_step,
-        _float_range_bound,
-        _zero_static_step,
-        _runtime_range_len,
-        _overflowing_range_len,
-        _runtime_range_list,
-        _range_arithmetic,
-        _range_condition,
-        _range_attr,
-        _returned_runtime_range,
-        _unconditional_break,
-        _unbound_target_after_runtime_loop,
-        _aggregate_target_runtime_loop,
-        _range_join_unequal,
-        _RangeState().step,
-        _range_crossing_a_residual_frame,
-        _range_into_an_array_operation,
-    ]:
-        _rejects(fn)

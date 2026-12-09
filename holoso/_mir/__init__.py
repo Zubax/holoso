@@ -1,6 +1,7 @@
 """Thin API for the selected hardware-aware mid-level IR."""
 
 from ._ir import (
+    FiringKey as FiringKey,
     Mir as Mir,
     MirBlock as MirBlock,
     MirBranch as MirBranch,
@@ -14,6 +15,8 @@ from ._ir import (
     MirStateRead as MirStateRead,
     MirStateSlot as MirStateSlot,
     MirTerminator as MirTerminator,
+    ArmLanding as ArmLanding,
+    land_at_producer as land_at_producer,
     reverse_postorder as reverse_postorder,
     successors as successors,
     thread_arm as thread_arm,

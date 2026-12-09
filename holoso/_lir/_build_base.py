@@ -18,8 +18,8 @@ from ._regalloc import Coloring
 class PooledConst:
     """
     A constant's place in the pool, with the conditioner its consumers compose onto. Only the float half folds
-    anything there -- the magnitude/sign split rides the free `holoso_fsgnop` sideband, which two's complement has
-    no counterpart for -- so an integer entry is stored whole and carries the identity.
+    anything there -- the magnitude/sign split rides the free sign sideband, which two's complement has no
+    counterpart for -- so an integer entry is stored whole and carries the identity.
     """
 
     index: int

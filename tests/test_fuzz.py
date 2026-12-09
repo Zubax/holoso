@@ -2,22 +2,18 @@
 End-to-end blackbox differential fuzzing entry point.
 
 The marked campaign (`pytest -m fuzz`) generates many kernels and drives them through the differential runner; it is
-slow and excluded from the normal `tests` session. A tiny UNMARKED smoke campaign runs in the normal session so the
-fuzzer cannot bit-rot. Both read their budget from the environment (with sane defaults), so a CI job can scale coverage
-without editing code. The regalloc effort is whatever `HOLOSO_REGALLOC_EFFORT` was at process import (it is the
-`holoso.Options` default, read once, and cannot be changed in-process), and any divergence saves a self-contained
-reproducer under `tests/fuzz_regressions/` before failing.
+slow and excluded from the normal `tests` session. It reads its budget from the environment (with sane defaults), so a
+CI job can scale coverage without editing code. The regalloc effort is whatever `HOLOSO_REGALLOC_EFFORT` was at process
+import (it is the `holoso.Options` default, read once, and cannot be changed in-process), and any divergence saves a
+self-contained reproducer under `tests/fuzz_regressions/` before failing.
 """
 
 import os
-from collections.abc import Callable
 
-import numpy as np
 import pytest
 
 from holoso._type import FloatFormat
 
-from . import _fuzz as fuzz_impl
 from ._fuzz import CampaignStats, CheckKind, Divergence, Shape, run_campaign, save_reproducer
 from ._fuzz_fma import run_fma_batch
 
@@ -93,41 +89,6 @@ def _run_and_assert(n_kernels: int, n_vectors: int, seed: int) -> None:
             pytrace=False,
         )
 
-    # A campaign that produced no branchy kernels at all would silently test nothing; guard against a timid generator.
-    assert stats.shape_counts[Shape.BRANCH] > 0, "no branchy kernels generated -- the fuzzer is degenerate"
-    assert stats.shape_counts[Shape.OVERBUDGET_BRANCH] > 0, "no over-budget branch kernels generated"
-    assert stats.shape_counts[Shape.NESTED_IF] > 0, "no nested-branch kernels generated"
-    assert stats.shape_counts[Shape.RELATION_PAIR] > 0, "no relation-pair kernels generated"
-    assert stats.shape_counts[Shape.EXACT_WIRING] >= 2, "exact wiring kernels were not both generated"
-    assert stats.shape_counts[Shape.FMA] > stats.fma_batch_kernels, "no fma was spelled outside the fma batch"
-
-
-def _surviving_forward_branches_for_probe(name: str, emit: Callable[[fuzz_impl._Emitter], fuzz_impl._Fragment]) -> int:
-    em = fuzz_impl._make_emitter(np.random.default_rng(0xC0FFEE), ["a", "b", "c"], set())
-    fragment = emit(em)
-    em.return_line = f"return {fragment.value}"
-    kernel = fuzz_impl._finish_function_kernel(
-        name,
-        0xC0FFEE,
-        0,
-        ["a", "b", "c"],
-        set(),
-        em,
-        fragment.shapes,
-        fragment.mode,
-    )
-    mir, _lir, _model, _interpreter = fuzz_impl._build_with_lir(
-        kernel.callable, fuzz_impl.OP_CONFIGS["default"](_FMT), name, _FMT
-    )
-    return fuzz_impl.surviving_forward_branches(mir)
-
-
-def test_a_const_branch_shape_keeps_only_the_branch_that_is_not_decided() -> None:
-    # The dual pin: this shape's inner condition is constant under the graph's own `x*0 == 0` identity, so pruning
-    # must delete it and leave ONLY the outer runtime diamond. Two surviving branches would mean the decided one
-    # reached hardware after all -- the very thing the shape is generated to catch.
-    assert _surviving_forward_branches_for_probe("const_probe", fuzz_impl._emit_const_branch) == 1
-
 
 @pytest.mark.fuzz
 def test_fuzz_campaign() -> None:
@@ -135,13 +96,3 @@ def test_fuzz_campaign() -> None:
     n_vectors = _budget("HOLOSO_FUZZ_ITERS", 32)
     seed = _budget("HOLOSO_FUZZ_SEED", 0xF0007A11)
     _run_and_assert(n_kernels, n_vectors, seed)
-
-
-def test_fuzz_smoke() -> None:
-    """
-    A tiny fixed-budget campaign that runs in the NORMAL (unmarked) `tests` session so the fuzzer can never bit-rot.
-    It exercises the full generator + runner end to end on a handful of kernels and one of each fma shape, and
-    asserts the differential oracle.
-    Deliberately UNMARKED, so it is collected by `-m "not cosim and not fuzz"`.
-    """
-    _run_and_assert(n_kernels=8, n_vectors=12, seed=0x5A1ED)

@@ -2,7 +2,7 @@
 
 import logging
 
-from . import _dce, _fuse, _if_convert, _linear, _prune, _reciprocal, _strength_reduce, _thread_merges
+from . import _dce, _fuse, _if_convert, _linear, _nested_ifs, _prune, _reciprocal, _strength_reduce, _thread_merges
 from ._ir import Hir
 
 _logger = logging.getLogger(__name__)
@@ -33,10 +33,11 @@ def optimize(hir: Hir, ifconv_max_ops: int) -> Hir:
         assert spent <= budget, "the optimization round is oscillating rather than converging"
         previous = hir
         hir = _strength_reduce.run(hir)
-        hir = _prune.run(hir) or hir
-        hir = _fuse.run(hir) or hir
-        hir = _if_convert.run(hir, ifconv_max_ops) or hir
-        hir = _thread_merges.run(hir) or hir
+        hir = _prune.run(hir)
+        hir = _fuse.run(hir)
+        hir = _nested_ifs.run(hir, ifconv_max_ops)
+        hir = _if_convert.run(hir, ifconv_max_ops)
+        hir = _thread_merges.run(hir)
         hir = _dce.eliminate_dead_code(hir)
         if hir != previous:
             continue

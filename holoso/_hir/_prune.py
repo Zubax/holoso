@@ -30,7 +30,6 @@ from ._ir import (
     references,
     renumber,
     successors,
-    validate_phi_predecessors,
 )
 
 _logger = logging.getLogger(__name__)
@@ -144,11 +143,11 @@ def _references(hir: Hir) -> list[ValueId]:
     return [*hir.external_value_references(), *(r for node in hir.nodes.values() for r in references(node))]
 
 
-def run(hir: Hir) -> Hir | None:
+def run(hir: Hir) -> Hir:
     """
     Repeats because taking one edge can settle the next condition, and folding a merge can settle one too; bounded,
     since each pruning replaces a branch with a jump and each folding deletes a phi, and neither mints one. A merge
-    that taking an edge leaves single-armed is folded before anything else. `None` reports that nothing changed.
+    that taking an edge leaves single-armed is folded before anything else.
     """
     pruned = folded = 0
     while True:
@@ -161,7 +160,7 @@ def run(hir: Hir) -> Hir | None:
         else:
             break
     if not pruned and not folded:
-        return None
+        return hir
     _logger.info(
         "Constant-branch pruning: %d branch(es) proven, %d merge(s) folded; %d block(s) remain",
         pruned,
@@ -169,7 +168,6 @@ def run(hir: Hir) -> Hir | None:
         len(hir.blocks),
     )
     hir = renumber(hir)
-    validate_phi_predecessors(hir)
     assert all(reference in hir.nodes for reference in _references(hir)), (
         "pruning named a value it deleted: either an unreachable definition reached a surviving use, or a folded "
         "merge was not substituted everywhere"

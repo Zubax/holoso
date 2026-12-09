@@ -2,7 +2,7 @@
 End-to-end blackbox differential fuzzing of the Holoso compiler.
 
 The campaign generates small kernels as Python *source text* -- rendered to linecache-backed modules under `build/` so
-the frontend's `inspect.getsourcelines` retrieval succeeds -- and drives each through the public-ish compiler pipeline
+the frontend finds each function's text by its code object -- and drives each through the public-ish compiler pipeline
 twice: once into the numerical model (downstream of LIR scheduling/binding/regalloc/overlap) and once into the MIR
 interpreter (the schedule-independent oracle, upstream of the LIR layer). The two share the front/mid-end and
 `primitive.evaluate` but NOT the LIR, so the primary check `interpreter == model` (bit-exact, exception-free on both
@@ -45,12 +45,12 @@ from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
+import zkf
 
 from holoso._backend.numerical import NumericalSimulator, generate
 from holoso._eel import lower as lower_frontend
-from holoso._lir import Branch, Lir, RegRef, ScheduledOp, landing_cycle
-from holoso._lir import operand_read_cycle
-from holoso import FFmaOptions, Options
+from holoso._lir import Branch, Lir, RegRef, ScheduledOp, landing_cycle, read_cycle
+from holoso import FAddOptions, FFmaOptions, Options
 from holoso._mir import MirOptions, Mir, MirBranch, MirJump, MirOperation, MirTerminator
 from holoso._mir._interpret import MirInterpreter
 from holoso._mir import lower as lower_to_mir
@@ -61,6 +61,7 @@ from holoso._value import FloatValue, IntValue, ScalarValue
 from ._modelref import (
     build_lir,
     DEFAULT_IFCONV_MAX_OPS,
+    default_ifmt,
     default_mir,
     default_options,
     default_tolerance,
@@ -74,6 +75,7 @@ from ._modelref import (
     Vector,
     within,
 )
+from . import _options as lean
 
 # `build/` is gitignored, so the fuzz corpus never pollutes the tree.
 _REPO = Path(__file__).resolve().parent.parent
@@ -85,12 +87,18 @@ def _with_ffma(options: Options, ffma: FFmaOptions) -> MirOptions:
 
 
 def _ffma_mir(fmt: FloatFormat) -> MirOptions:
-    return _with_ffma(default_options(fmt), FFmaOptions())
+    return _with_ffma(default_options(fmt), lean.ffma())
 
 
 def _ffma_staged_mir(fmt: FloatFormat) -> MirOptions:
-    deep = FFmaOptions(
-        stage_input=1, stage_product=1, stage_decode=1, stage_align=1, stage_normalize=1, stage_pack=1, stage_output=1
+    deep = lean.ffma(
+        stage_input=1,
+        stage_core_mul=1,
+        stage_output=1,
+        stage_core_add=FAddOptions.CoreStages.DECODE
+        | FAddOptions.CoreStages.ALIGN
+        | FAddOptions.CoreStages.NORMALIZE
+        | FAddOptions.CoreStages.PACK,
     )
     return _with_ffma(staged_options(fmt), deep)
 
@@ -126,6 +134,7 @@ class Shape(Enum):
     RELATION_PAIR = auto()  # two comparator taps over the same ordered operand pair
     EXACT_WIRING = auto()  # exact non-commutative arithmetic that exposes operand transposition
     REDUCTION = auto()  # an unrolled `for` reduction over a literal range
+    EXITS = auto()  # breaks, continues and returns under nested branches of nested loops, inside a callee
     STATE = auto()  # persistent private slots (a stateful class), including the chained-slot pattern
     FMA = auto()  # a spelled fused multiply-add, which is what sends the kernel through the machines with the operator
 
@@ -149,22 +158,44 @@ class FormatArithmetic:
     fused: bool  # whether the machine has the fused multiply-add operator
 
     def mul(self, a: float, b: float) -> float:
-        return float(self._value(a) * self._value(b))
+        return float(_blocks(self.fmt).mul.evaluate(self._value(a), self._value(b)))
 
     def add(self, a: float, b: float) -> float:
-        return float(self._value(a) + self._value(b))
+        return float(_blocks(self.fmt).add.evaluate(self._value(a), self._value(b)))
 
     def scale(self, a: float, k: int) -> float:
         """By `2**k` as the exponent scaler does it: exact, until the result leaves the format at either rail."""
-        return float(self._value(a).scale_pow2(k))
+        return float(_blocks(self.fmt).scale.evaluate(self._value(a), k))
 
     def fma(self, a: float, b: float, c: float) -> float:
         if self.fused:
-            return float(FloatValue.fma(self._value(a), self._value(b), self._value(c)))
+            return float(_blocks(self.fmt).fma.evaluate(self._value(a), self._value(b), self._value(c)))
         return self.add(c, self.mul(a, b))
 
     def _value(self, x: float) -> FloatValue:
-        return FloatValue.from_float(self.fmt, x)
+        return self.fmt.encode(x)
+
+
+@dataclass(frozen=True, slots=True)
+class _Blocks:
+    add: zkf.Add
+    mul: zkf.Mul
+    fma: zkf.Fma
+    scale: zkf.MulIlog2
+
+
+@functools.cache
+def _blocks(fmt: FloatFormat) -> _Blocks:
+    """
+    The operators a machine computes with, at their defaults: each rounds correctly, so its bits do not depend on its
+    stages, and the scaler is exact; every configuration a campaign sweeps computes as these do.
+    """
+    return _Blocks(
+        add=zkf.Add(fmt=fmt),
+        mul=zkf.Mul(fmt=fmt, wmultiplier=lean.WMULTIPLIER),
+        fma=zkf.Fma(fmt=fmt, wmultiplier=lean.WMULTIPLIER),
+        scale=zkf.MulIlog2(fmt=fmt, wk=default_ifmt(fmt).width),
+    )
 
 
 def reference_twin_name(kernel_name: str) -> str:
@@ -295,6 +326,7 @@ class _Emitter:
         self._bools: list[str] = []
         self._counter = 0
         self._lines: list[_Line] = []
+        self.helpers: list[str] = []  # functions the kernel calls, its twin with it
         self.return_line = ""  # set by the assembly step before rendering
         self.return_annotation = "float"  # a multi-lane return overrides this to a tuple[...]
 
@@ -710,6 +742,51 @@ def _emit_reduction(em: _Emitter) -> _Fragment:
     return _fragment(acc, Mode.CONTINUOUS, frozenset({Shape.REDUCTION}))
 
 
+def _emit_exits(em: _Emitter) -> _Fragment:
+    """
+    A callee whose loops, unrolled and data-dependent, leave early wherever the branches of their bodies say so. Every
+    path tallies small integers and compares inputs, so the answer is exact and tells the paths apart.
+    """
+    name = em.fresh("exits")
+    inputs = em.pick_floats(2)
+    lines = [_body("tally = 0.0")]
+
+    def condition() -> str:
+        if em.chance(0.3):
+            return f"tally {em.choice(['<', '>'])} {em.randint(1, 9)}.0"
+        return f"{em.choice(['p', 'q'])} {em.choice(['<', '>='])} {em.choice(['0.0', '1.0', '-2.0', 'p', 'q'])}"
+
+    def suite(indent: int, depth: int, leaves: bool) -> None:
+        lines.append(_body(f"tally = tally + {em.randint(1, 5)}.0", indent))
+        for _ in range(em.randint(1, 2) if depth else 0):
+            lines.append(_body(f"if {condition()}:", indent))
+            then_leaves = em.chance(0.6)
+            suite(indent + 1, depth - 1, then_leaves)
+            if em.chance(0.4):
+                lines.append(_body("else:", indent))
+                # One arm goes on, or no path might be left to go round a data-dependent loop.
+                suite(indent + 1, depth - 1, not then_leaves and em.chance(0.5))
+            lines.append(_body(f"tally = tally {em.choice(['+', '-'])} {em.randint(1, 9)}.0", indent))
+        if leaves:
+            lines.append(_body(em.choice(["break", "continue", "return tally", "return tally - 500.0"]), indent))
+
+    for _ in range(em.randint(1, 2)):
+        residual = em.chance(0.4)
+        if residual:
+            lines += [_body("n = 2.0 if p < q else 3.0"), _body("while n > 0.0:"), _body("n = n - 1.0", 1)]
+        else:
+            lines.append(_body(f"for _ in range({em.randint(2, 3)}):"))
+        if em.chance(0.3):
+            lines.append(_body("for _ in range(2):", 1))
+            suite(2, 2, False)
+        suite(1, 2, False)
+    body = "\n".join("    " * (indent + 1) + line for indent, line in [*lines, _body("return tally")])
+    em.helpers.append(f"def {name}(p: float, q: float) -> float:\n{body}\n")
+    result = em.fresh("r")
+    em.emit(f"{result} = {name}({', '.join(inputs)})")
+    return _fragment(result, shapes=frozenset({Shape.EXITS}))
+
+
 def _emit_bool_logic(em: _Emitter) -> _Fragment:
     """Cross-domain bool/float logic, exact because the float cast of a boolean is 0.0 or 1.0."""
     a, b = em.pick_floats(2)
@@ -846,6 +923,7 @@ _STATELESS_TEMPLATES: list[Callable[[_Emitter], _Fragment]] = [
     _emit_bounded_loop,
     _emit_diamond_then_loop,
     _emit_reduction,
+    _emit_exits,
     _emit_bool_logic,
     _emit_exact_select,
     _emit_exact_clamp,
@@ -861,6 +939,7 @@ _DIRECTED_TEMPLATES: list[Callable[[_Emitter], _Fragment]] = [
     # `_assert_danger_survived` enforces the two-forward-branch nested invariant on every run.
     lambda em: _emit_diamond(em, nested=True),
     _emit_fused_arm_branch,
+    _emit_exits,
 ]
 
 
@@ -900,7 +979,7 @@ def _finish_function_kernel(
     definitions = [_assemble_function(name, params, bool_set, em.render_body(), em.return_line, em.return_annotation)]
     if em.has_twin:
         definitions.append(_assemble_twin(name, params, em.render_twin_body(), em.return_line))
-    source = _assemble_module(definitions)
+    source = _assemble_module([*em.helpers, *definitions])
     module = _render_module(name, source)
     kernel = getattr(module, name)
     return GeneratedKernel(
@@ -1240,9 +1319,9 @@ def _overlap_spill_depth(lir: Lir) -> int | None:
             [*block.ops, *block.inline_ops], key=lambda op: (op.issue_cycle, op.commit_cycle)
         )
         for op in block_ops:
-            read_cycle = operand_read_cycle(op.primitive, op.issue_cycle, lir.fetch_lag)
+            read = read_cycle(op.issue_cycle, lir.fetch_lag)
             operands = [
-                _depth_at(reg_depth.get(operand.source, []), read_cycle)
+                _depth_at(reg_depth.get(operand.source, []), read)
                 for operand in op.operands
                 if isinstance(operand.source, RegRef)
             ]
@@ -1261,11 +1340,11 @@ def _has_fused_relation_pair(lir: Lir) -> bool:
     """
     Whether the LIR contains one comparator firing with multiple tapped order-flag outputs. The relation-pair directed
     kernel emits `a < b` and `a == b` over the same ordered pair; if scheduler firing fusion regresses to two
-    independent comparator firings, each `fcmp` scheduled op will have only one write and this witness fails.
+    independent comparator firings, each `fcmp` scheduled op will tap only one port and this witness fails.
     """
     for block in lir.blocks:
         for op in block.ops:
-            if op.inst.operator.name == "fcmp" and len(op.writes) > 1:
+            if op.inst.operator.name == "fcmp" and len({primitive for primitive, _ in op.taps}) > 1:
                 return True
     return False
 
@@ -1362,7 +1441,7 @@ def _port_vector(model: NumericalSimulator, fmt: FloatFormat, values: dict[str, 
         if isinstance(port.scalar_type, BoolType):
             vector.append(bool(raw))
         else:
-            vector.append(FloatValue.from_float(fmt, float(raw)))
+            vector.append(fmt.encode(float(raw)))
     return vector
 
 
@@ -1373,7 +1452,7 @@ def _vector_from_bits(model: NumericalSimulator, fmt: FloatFormat, bits: dict[st
         if isinstance(port.scalar_type, BoolType):
             vector.append(bool(raw))
         else:
-            vector.append(FloatValue.from_bits(fmt, raw))
+            vector.append(FloatValue(fmt, raw))
     return vector
 
 

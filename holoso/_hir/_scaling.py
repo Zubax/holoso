@@ -87,7 +87,7 @@ class Scaling:
     def rendering(self) -> Rendering | None:
         """
         None where it is a product no host float names; an exponent never asks the host, which is what lets
-        `x * 2**1200` compose at any width.
+        `(x * 2.0**600) * 2.0**600` compose at any width.
         """
         if self.is_power_of_two:
             return Rendering(Identity() if self.k == 0 else Exponent(self.k), self.negative)

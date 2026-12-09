@@ -1,59 +1,43 @@
 """
-The white-box integer selection sentinels: fabric, latency and resource contracts that no public artifact names.
-Values, typed ports and the public initiation interval cannot tell one shared firing from two, an inline primitive
-from a module, or a conditioner fold from a survived sign chain -- these few tests pin them directly, while all
-value coverage lives in `test_int_synthesis`.
+The integer selection sentinels: fabric and resource contracts that values, typed ports and the public latency cannot
+see. They cannot tell one shared firing from two, an inline primitive from a module, or a conditioner fold from a
+survived sign chain; the firings and landings the emitted microcode lists can, so most tests read those. The selection
+table, the hand-built graphs and the declaration sweep stay on the compiler's own structures. All value coverage lives
+in `test_int_synthesis`.
 """
 
+import dataclasses
 import math
+import re
 from collections.abc import Callable
 
 import pytest
 
 import holoso
-from holoso import (
-    FAddOptions,
-    FCmpOptions,
-    FFromIntOptions,
-    FILog2Options,
-    FloatFormat,
-    FMulILog2Options,
-    FMulOptions,
-    FRintOptions,
-    OperatorOptions,
-    Options,
-)
+from holoso import FloatFormat, OperatorOptions, Options
 import holoso._operators as operators
 from holoso._backend.verilog._emit import generate
 from holoso._eel import lower as lower_frontend
 from holoso._hir import FloatNeg, FloatRounding, Rounding, FloatToInt, FloatType as HirFloatType, HirBuilder
-from holoso._lir import Lir, PooledScheduledOp, WideOperand
-from holoso._mir import Mir, MirConst, MirOperation, lower as lower_to_mir
+from holoso._lir import WideOperand
+from holoso._mir import Mir, MirOperation, lower as lower_to_mir
 from holoso._mir._ir import MirBuilder
 from holoso._mir._interpret import MirInterpreter
 from holoso._operators import (
-    FILog2Operator,
     FILog2Primitive,
     FloatIsFinitePrimitive,
     FloatIsNegInfPrimitive,
     FloatIsPosInfPrimitive,
     FloatSignControl,
     FloatToBoolPrimitive,
-    FMulILog2Operator,
-    FMulILog2Primitive,
-    FRintPrimitive,
-    IAddPrimitive,
-    ICmpPrimitive,
     IntIdentity,
-    ISubPrimitive,
-    PooledPrimitive,
     Primitive,
-    RoundMode,
 )
-from holoso._type import FloatType, IntType
-from holoso._value import FloatValue, IntValue
+from holoso._operators._float import FILog2Operator
+from holoso._type import FloatType
+from holoso._value import IntValue
 
-from ._modelref import default_ifmt, build_lir, early_install, mir_options, hardware_name, DEFAULT_UNROLL_MAX_TRIPS
+from ._modelref import default_ifmt, build_lir, mir_options, hardware_name, DEFAULT_UNROLL_MAX_TRIPS
 from .test_eel_calls import _min_max_of_ints
 from .test_int_synthesis import (
     cross_boundary,
@@ -61,26 +45,35 @@ from .test_int_synthesis import (
     eighth,
     eighth_remainder,
     family_crossings,
-    floored_for_two_readers,
     mux_and_casts,
     negated_by_product,
     negated_crossing,
     popcount_of,
     shift_pair,
     times_eight,
-    truncated_and_floored,
 )
+from ._public import instance_count, issues, landings
+from . import _options as lean
 
 OPTIONS = Options(
-    OperatorOptions(
-        fadd=FAddOptions(),
-        fmul=FMulOptions(),
-        fcmp=FCmpOptions(),
-        frint=FRintOptions(),
-        ffromint=FFromIntOptions(),
+    operator=OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fcmp=lean.fcmp(),
+        frint=lean.frint(),
+        ffromint=lean.ffromint(),
     ),
     ffmt=FloatFormat(5, 11),
+    wmultiplier=18,
 )
+
+
+def _pinned(target: Callable[..., object]) -> holoso.SynthesisResult:
+    """
+    A build whose allocation is read. The register allocator decides the copies that land beside the inline primitives
+    and the order in which a commutative firing reads its operands, which the microcode spells, so its effort is pinned.
+    """
+    return holoso.synthesize(target, dataclasses.replace(OPTIONS, regalloc_effort=0), name=target.__name__)
 
 
 def _select(target: Callable[..., object]) -> Mir:
@@ -97,17 +90,8 @@ def _operations(mir: Mir, name: str) -> list[MirOperation]:
     ]
 
 
-def _rounding(operation: MirOperation) -> RoundMode:
-    assert isinstance(operation.primitive, FRintPrimitive)
-    return operation.primitive.rounding
-
-
 def three_relations(a: int, b: int) -> tuple[bool, bool, bool]:
     return a < b, a == b, a > b
-
-
-def four_relations(a: int, b: int) -> tuple[bool, bool, bool, bool]:
-    return a <= b, a != b, a >= b, a > b
 
 
 def sign_ops(a: int, b: int) -> tuple[int, int]:
@@ -132,18 +116,18 @@ def countdown(n: int) -> int:
         (divmod_pair, ["idivs", "idivs"]),
         (three_relations, ["iadds", "iadds", "iadds"]),
         (sign_ops, ["iabss", "iadds"]),
-        (bitwise_ops, ["ibwand", "ibwnot", "ibwor", "ibwxor"]),
-        (mux_and_casts, ["iadds", "ifrombool", "itobool", "select"]),
-        (_min_max_of_ints, ["iadds", "iadds", "iadds", "imuls", "select", "select"]),
+        (bitwise_ops, ["IntBwAndPrimitive", "IntBwNotPrimitive", "IntBwOrPrimitive", "IntBwXorPrimitive"]),
+        (mux_and_casts, ["BoolToIntPrimitive", "IntToBoolPrimitive", "SelectPrimitive", "iadds"]),
+        (_min_max_of_ints, ["SelectPrimitive", "SelectPrimitive", "iadds", "iadds", "iadds", "imuls"]),
         (family_crossings, ["ffromint", "frint"]),
         (shift_pair, ["ishft", "ishft"]),
         (countdown, ["iadds", "iadds", "iadds"]),
         (times_eight, ["imuls"]),
-        (eighth, ["ishiftc"]),
-        (eighth_remainder, ["ibwand"]),
+        (eighth, ["IntShiftConstPrimitive"]),
+        (eighth_remainder, ["IntBwAndPrimitive"]),
         (negated_by_product, ["iadds"]),
         (popcount_of, ["ipopcnt"]),
-        (cross_boundary, ["ffromint", "frint", "ibwand"]),
+        (cross_boundary, ["IntBwAndPrimitive", "ffromint", "frint"]),
     ],
     ids=lambda value: getattr(value, "__name__", str(value)),
 )
@@ -152,61 +136,19 @@ def test_the_lowering_names_each_integer_operator_in_one_table(
 ) -> None:
     """
     Every primitive the lowering can choose, named in one place: `-x` selects the adder because there is no
-    negation module, both shift directions select the one shifter, the strength rewrites pick the
-    inline `ishiftc`/`ibwand` no public artifact can name, and `min`/`max` become one compare-and-select
-    pair each rather than branches.
+    negation module, both shift directions select the one shifter, the strength rewrites pick the inline constant shift
+    and bitwise AND, and `min`/`max` become one compare-and-select pair each rather than branches. The table counts
+    operations, where the microcode counts firings; and it names the inline primitives, which the microcode shows only
+    as landings on allocated registers beside the allocator's copies.
     """
     assert _mnemonics(_select(target)) == selected
 
 
-@pytest.mark.parametrize(
-    "target,primitives",
-    [
-        (three_relations, [ICmpPrimitive, ICmpPrimitive, ICmpPrimitive]),
-        (sign_ops, [ISubPrimitive]),
-        (mux_and_casts, [IAddPrimitive]),
-        (_min_max_of_ints, [IAddPrimitive, ICmpPrimitive, ICmpPrimitive]),
-        (countdown, [IAddPrimitive, ICmpPrimitive, ISubPrimitive]),
-        (negated_by_product, [ISubPrimitive]),
-    ],
-    ids=lambda value: getattr(value, "__name__", str(value)),
-)
-def test_the_lowering_selects_the_adder_primitive_each_use_means(
-    target: Callable[..., object], primitives: list[type[PooledPrimitive]]
-) -> None:
-    """
-    The adder's name cannot tell an addition from a subtraction or a comparison, so the primitive each use selects is
-    the sentinel: a negation is the subtraction from zero, a relation the comparison, and a sum the addition.
-    """
-    selected = sorted(type(operation.primitive).__name__ for operation in _operations(_select(target), "iadds"))
-    assert selected == [primitive.__name__ for primitive in primitives]
-
-
-def _wide_firings(lir: Lir) -> list[PooledScheduledOp]:
-    return [op for block in lir.blocks for op in block.ops]
-
-
 def test_the_quotient_and_the_remainder_share_one_divider_firing() -> None:
     """`a // b` beside `a % b` is one activation with two taps -- counted, because fusion is not automatic."""
-    lir = build_lir(_select(divmod_pair), "divmod_pair")
-    (firing,) = _wide_firings(lir)
-    assert [instance.operator.name for instance in lir.instances] == ["idivs"]
-    assert sorted(write.result for write in firing.writes) == [0, 1]
-
-
-def test_relations_fuse_into_one_firing_and_opposite_inversions_split() -> None:
-    """
-    Three relations, three flags, one activation. A firing taps each port at most once, so `a <= b` and `a > b`
-    -- the same flag under opposite inversions -- need an activation each, still bound to the one pooled adder: the
-    cost is a cycle, never a module.
-    """
-    fused = build_lir(_select(three_relations), "three_relations")
-    (firing,) = _wide_firings(fused)
-    assert [instance.operator.name for instance in fused.instances] == ["iadds"]
-    assert isinstance(firing.primitive, ICmpPrimitive) and len(firing.writes) == 3
-    split = build_lir(_select(four_relations), "four_relations")
-    assert [instance.operator.name for instance in split.instances] == ["iadds"]
-    assert [type(firing.primitive) for firing in _wide_firings(split)] == [ICmpPrimitive, ICmpPrimitive]
+    verilog = holoso.synthesize(divmod_pair, OPTIONS, name="divmod_pair").verilog_output.verilog
+    assert issues(verilog) == [["r//r", "r%r"]]
+    assert instance_count(verilog, "idivs") == 1
 
 
 def strength_mix(x: int, n: int) -> tuple[int, int, int, int]:
@@ -217,42 +159,14 @@ def test_strength_selection_keeps_the_multiplier_the_shifter_and_the_divider() -
     """
     One graph holding every strength decision: a power-of-two product is a multiplication like any other (it rails
     where a shift would wrap), the runtime shift takes the shifter, the non-power-of-two quotient still pays the
-    divider, and the constant count `3` is an `ishiftc` immediate -- neither a module nor a pooled constant.
+    divider, and the constant count `3` is a parameter of the inline constant shift -- neither a module nor a pooled
+    constant.
     """
-    mir = _select(strength_mix)
-    assert _mnemonics(mir) == ["idivs", "imuls", "ishft", "ishiftc"]
-    lir = build_lir(mir, "strength_mix")
-    assert sorted(instance.operator.name for instance in lir.instances) == ["idivs", "imuls", "ishft"]
-    assert 3 not in {
-        node.value
-        for node in mir.nodes.values()
-        if isinstance(node, MirConst) and isinstance(node.scalar_type, IntType)
-    }
-
-
-def test_a_runtime_exponent_scaling_carries_mixed_conditioner_lists() -> None:
-    """
-    The frontend can only spell a STATIC `FloatMulPow2(k)`, which lowering materializes as a constant, so the
-    runtime-exponent `fmul_ilog2` contract -- a float port beside an integer port, each with its own conditioner
-    algebra -- is reachable only as a hand-built graph.
-    """
-    fmt = OPTIONS.ffmt
-    ifmt = default_ifmt(fmt)  # hand-built, so the word is named rather than settled
-    builder = MirBuilder(fmt, ifmt)
-    builder.block()
-    k = builder.input("k", IntType(ifmt))
-    builder.output(
-        "scaled",
-        builder.operation(
-            FMulILog2Primitive(FMulILog2Operator.build(fmt, ifmt, FMulILog2Options())),
-            [builder.const(1.5, FloatType(fmt)), k],
-            [FloatSignControl(), IntIdentity()],
-        ),
-    )
-    builder.ret()
-    interpreter = MirInterpreter(builder.finish())
-    for exponent in (2, -3, 0):
-        assert interpreter.run(exponent) == [FloatValue.from_float(fmt, 1.5 * 2.0**exponent)], exponent
+    verilog = _pinned(strength_mix).verilog_output.verilog
+    assert sorted(tap for firing in issues(verilog) for tap in firing) == ["r//c", "r<<r", "r×c"]
+    assert [instance_count(verilog, operator) for operator in ("idivs", "imuls", "ishft")] == [1, 1, 1]
+    (shift,) = landings(verilog)
+    assert re.fullmatch(r"r\d+=r\d+<<3", shift), shift
 
 
 def test_exponent_extraction_places_the_limit_cases_outside_the_finite_span() -> None:
@@ -271,16 +185,17 @@ def test_exponent_extraction_places_the_limit_cases_outside_the_finite_span() ->
     builder.output(
         "exponent",
         builder.operation(
-            FILog2Primitive(FILog2Operator.build(fmt, ifmt, FILog2Options())),
+            FILog2Primitive(FILog2Operator.build(fmt, ifmt, lean.filog2())),
             [builder.input("x", FloatType(fmt))],
-            [FloatSignControl()],
+            [FloatSignControl.IDENTITY],
         ),
+        IntIdentity(),
     )
     builder.ret()
     interpreter = MirInterpreter(builder.finish())
 
     def extracted(value: float) -> int:
-        (answer,) = interpreter.run(FloatValue.from_float(fmt, value))
+        (answer,) = interpreter.run(fmt.encode(value))
         assert isinstance(answer, IntValue)  # the extraction crosses into the integer family
         return answer.value
 
@@ -292,39 +207,14 @@ def test_exponent_extraction_places_the_limit_cases_outside_the_finite_span() ->
         assert -bias < extracted(magnitude) < bias + 1
 
 
-def test_a_rounding_and_its_conversion_are_two_taps_of_one_firing() -> None:
-    """
-    Values cannot distinguish a conversion that reads the already-rounded node in this format, nor one firing from
-    two: the operand identity, the rounding modes and the firing count are the contract.
-    """
-    mir = _select(floored_for_two_readers)
-    assert _mnemonics(mir) == ["fadd", "frint", "frint"]
-    rounding, conversion = sorted(_operations(mir, "frint"), key=lambda operation: operation.result)
-    assert (rounding.result, conversion.result) == (0, 1)
-    assert conversion.operands == rounding.operands, "the conversion reads the value, not the rounding's result"
-    assert _rounding(conversion) == _rounding(rounding) == RoundMode.FLOOR
-    lir = build_lir(mir, "floored_for_two_readers")
-    (firing,) = [op for op in _wide_firings(lir) if op.inst.operator.name == "frint"]
-    assert sorted(write.result for write in firing.writes) == [0, 1], "the float and the integer leave one firing"
-
-
-def test_two_roundings_of_one_value_share_the_instance_but_not_a_firing() -> None:
-    """One firing runs one rounding mode, so a truncation and a floor of the same operand are two firings."""
-    mir = _select(truncated_and_floored)
-    conversions = _operations(mir, "frint")
-    assert [_rounding(c) for c in conversions] == [RoundMode.TRUNC, RoundMode.FLOOR]
-    assert len({c.operands[0] for c in conversions}) == 1
-    lir = build_lir(mir, "truncated_and_floored")
-    assert [instance.operator.name for instance in lir.instances] == ["frint"]
-    assert len(_wide_firings(lir)) == 2
-
-
 def test_a_negated_operand_folds_onto_the_conversion() -> None:
     """
-    `int(-x)` conditions the `frint` float port rather than emitting a sign primitive of its own; the public
-    module regex cannot see an inline sign, so the exact mnemonic list is the sentinel.
+    `int(-x)` conditions the `frint` float port rather than emitting a sign primitive of its own: the one conversion
+    reads its operand negated, and nothing else fires or lands.
     """
-    assert _mnemonics(_select(negated_crossing)) == ["frint"]
+    verilog = _pinned(negated_crossing).verilog_output.verilog
+    assert issues(verilog) == [["itrunc(-r)"]] and landings(verilog) == []
+    assert instance_count(verilog, "frint") == 1
 
 
 def test_a_sign_applied_after_the_rounding_blocks_the_absorption() -> None:
@@ -348,43 +238,24 @@ def test_a_sign_applied_after_the_rounding_blocks_the_absorption() -> None:
         assert isinstance(converted, IntValue) and int(converted) == int(-math.floor(value)), value
 
 
-class InputLatch:
-    def __init__(self) -> None:
-        self.prev = 0
-
-    def step(self, x: int, y: int) -> int:
-        out = self.prev * y + x * 3 - y * y
-        self.prev = x
-        return out
-
-
-def test_a_slot_fed_by_an_integer_input_installs_ahead_of_the_boundary() -> None:
-    """
-    A register-pressure claim with no public spelling (values and II are unchanged); it belongs beside the
-    schedule allocation contracts.
-    """
-    lir = build_lir(_select(InputLatch().step), "input_latch")
-    (slot,) = lir.wide_state_slots
-    assert early_install(lir, slot)[1].issue_cycle == 0
-
-
-def test_an_unconditioned_operand_binds_no_port_and_keeps_none_through_lowering() -> None:
+def test_an_unconditioned_operand_keeps_the_identity_conditioner_through_lowering() -> None:
     """
     `filog2` reads the exponent field alone, so its operand is declared unconditioned: no conditioner may reach it
-    and the wrapper binds no sign port. The NEGATIVE constant is the case that matters -- the pool stores a float as
-    its magnitude and folds the sign onto whoever reads it, below the normalization in the builder, so it is the one
-    way a sign could reappear on a port that has none.
+    and the kernel conditions its port by a constant identity, which folds away. The NEGATIVE constant is the case
+    that matters -- the pool stores a float as its magnitude and folds the sign onto whoever reads it, below the
+    normalization in the builder, so it is the one way a sign could reappear on a port that has none.
     """
     fmt = OPTIONS.ffmt
     ifmt = default_ifmt(fmt)
-    primitive = FILog2Primitive(FILog2Operator.build(fmt, ifmt, FILog2Options()))
+    primitive = FILog2Primitive(FILog2Operator.build(fmt, ifmt, lean.filog2()))
 
     for value, expected in ((3.5, 1), (-3.5, 1)):
         builder = MirBuilder(fmt, ifmt)
         builder.block()
         builder.output(
             "exponent",
-            builder.operation(primitive, [builder.const(value, FloatType(fmt))], [FloatSignControl()]),
+            builder.operation(primitive, [builder.const(value, FloatType(fmt))], [FloatSignControl.IDENTITY]),
+            IntIdentity(),
         )
         builder.ret()
         mir = builder.finish()
@@ -395,7 +266,9 @@ def test_an_unconditioned_operand_binds_no_port_and_keeps_none_through_lowering(
         for operand in firing.operands:
             assert isinstance(operand, WideOperand)  # a float port, so the wide bank
             assert operand.conditioner.is_identity, value
-        assert ".a_sgnop(" not in generate(lir).verilog, value
+        verilog = generate(lir, {}).verilog
+        for flag in ("negate", "absolute"):
+            assert re.search(rf"\buc_filog2_0_a_{flag}\s*=\s*1'd0;", verilog), value
 
 
 def test_a_sign_that_cannot_be_observed_costs_no_conditioner() -> None:
@@ -407,10 +280,15 @@ def test_a_sign_that_cannot_be_observed_costs_no_conditioner() -> None:
     def kernel(x: float) -> tuple[bool, bool]:
         return bool(x), bool(-x)
 
-    # The conditioner count is the sentinel; `bool(x)` and `bool(-x)` agree for every x, so the values below only
-    # confirm that the erasure left the answer intact.
+    # One landing over the operand as it is, read by both outputs, is the sentinel; `bool(x)` and `bool(-x)` agree for
+    # every x, so the values below only confirm that the erasure left the answer intact.
     result = holoso.synthesize(kernel, OPTIONS, name="unobservable_sign")
-    assert result.verilog_output.verilog.count("holoso_fsgnop(") == 0
+    verilog = result.verilog_output.verilog
+    (landing,) = landings(verilog)
+    flag = re.fullmatch(r"b(\d+)=bool\(r\d+\)", landing)
+    assert flag is not None, landing
+    taps = dict(re.findall(r"^assign (out_\w+) = (.*);$", verilog, re.MULTILINE))
+    assert taps["out_0"] == taps["out_1"] == f"bregs[{flag.group(1)}]", taps
     model = result.numerical_model.elaborate()
     for x in (2.5, -2.5, 0.0):
         assert tuple(bool(value) for value in model.run(x)) == kernel(x), x
@@ -439,7 +317,7 @@ def test_every_unconditioned_declaration_holds_over_every_result() -> None:
     ifmt = default_ifmt(fmt)
     bias = (1 << (fmt.wexp - 1)) - 1
     declaring = [
-        FILog2Primitive(FILog2Operator.build(fmt, ifmt, FILog2Options())),
+        FILog2Primitive(FILog2Operator.build(fmt, ifmt, lean.filog2())),
         FloatToBoolPrimitive(fmt),
         FloatIsFinitePrimitive(fmt),
     ]
@@ -455,10 +333,9 @@ def test_every_unconditioned_declaration_holds_over_every_result() -> None:
     magnitudes = [0.0, 1.0, 3.5, 2.0 ** (1 - bias), 2.0**bias, math.inf]
     for primitive in declaring:
         for magnitude in magnitudes:
-            base = FloatValue.from_float(fmt, magnitude)
+            base = fmt.encode(magnitude)
             answers = {
-                primitive.evaluate(base.apply_sign(negate=negate, absolute=absolute))
-                for negate in (False, True)
-                for absolute in (False, True)
+                primitive.evaluate(FloatSignControl(code).apply_value(base))
+                for code in range(1 << len(FloatSignControl))
             }
             assert len(answers) == 1, (type(primitive).__name__, magnitude, answers)

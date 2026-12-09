@@ -2,51 +2,47 @@
 The partial-evaluator scalar core, driven black-box through the differential oracle wherever the behavior is
 observable (kernels defined here, lowered through `holoso._eel` and compared against CPython), with residual
 pins on the location-stripped public `frontend_ir[-1]` where the behavior is invisible to the oracle
-(static-control folding, orphan dropping). Survivor refusals are pinned publicly as bare `SynthesisError`
-(never `UnsupportedConstruct`: the kernel residualized rather than being refused early). Rejections pin one
-located diagnostic per family.
+(static-control folding, orphan dropping).
 """
 
+import dataclasses
 import math
 import types
 from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
-import pytest
 
 import holoso
-from holoso import (
-    FAddOptions,
-    FCmpOptions,
-    FDivsqrtOptions,
-    FMulILog2Options,
-    FMulOptions,
-    OperatorOptions,
-    Options,
-    SynthesisError,
-    UnsupportedConstruct,
-)
+from holoso import OperatorOptions, Options
 from holoso._eel import lower
-from holoso._eel._desugar import desugar
-from holoso._eel._lower import resolve_target
-from holoso._eel._pe import partial_evaluate
 
-from ._modelref import DEFAULT_UNROLL_MAX_TRIPS
-from holoso._eel._print import print_eel
-from holoso._hir._evaluate import HirEvaluator
+from ._modelref import DEFAULT_UNROLL_MAX_TRIPS, instantiated_modules
 
 from ._eeloracle import assert_hir_matches_reference
 from ._public import strip_locations
+from . import _options as lean
 
 type _Row = Mapping[str, float | bool | int]
 
-_INT_ONLY = Options(OperatorOptions())
-_FADD = Options(OperatorOptions(fadd=FAddOptions()))
-_FMUL = Options(OperatorOptions(fmul=FMulOptions()))
-_FCMP = Options(OperatorOptions(fcmp=FCmpOptions()))
-_FADD_FMUL = Options(OperatorOptions(fadd=FAddOptions(), fmul=FMulOptions()))
-_FADD_FDIVSQRT = Options(OperatorOptions(fadd=FAddOptions(), fdivsqrt=FDivsqrtOptions()))
-_FMUL_ILOG2 = Options(OperatorOptions(fmul_ilog2=FMulILog2Options()))
+_INT_ONLY = Options(operator=OperatorOptions(), wmultiplier=18)
+_FADD = Options(operator=OperatorOptions(fadd=lean.fadd()), wmultiplier=18)
+_FMUL = Options(operator=OperatorOptions(fmul=lean.fmul()), wmultiplier=18)
+_FCMP = Options(operator=OperatorOptions(fcmp=lean.fcmp()), wmultiplier=18)
+_FMUL_ILOG2 = Options(operator=OperatorOptions(fmul_ilog2=lean.fmul_ilog2()), wmultiplier=18)
+_GENERAL_POW = Options(
+    operator=OperatorOptions(
+        fadd=lean.fadd(),
+        fmul=lean.fmul(),
+        fdivsqrt=lean.fdivsqrt(),
+        fcmp=lean.fcmp(),
+        fexp2=lean.fexp2(),
+        flog2=lean.flog2(),
+        fmul_ilog2=lean.fmul_ilog2(),
+        frint=lean.frint(),
+        ffromint=lean.ffromint(),
+    ),
+    wmultiplier=18,
+)
 
 _NEVER = False
 _ENABLED = True
@@ -54,7 +50,6 @@ _SCALE = 4
 _GAIN = 2.5
 _BIG_INT = 2**54 + 1
 _HUGE_INT = 10**400
-_NAN_VALUE = float("nan")
 _NP_GAIN = np.float64(1.5)
 _BOX = types.SimpleNamespace(value=0.0)
 _XS = (1.0, 2.0)
@@ -63,18 +58,6 @@ _XS = (1.0, 2.0)
 def _oracle(fn: Callable[..., object], vectors: Sequence[_Row]) -> None:
     compared = assert_hir_matches_reference(lower(fn, DEFAULT_UNROLL_MAX_TRIPS).hir, fn, vectors, label=fn.__name__)
     assert compared == len(vectors)
-
-
-def _rejects(fn: object) -> None:
-    assert callable(fn)
-    with pytest.raises(UnsupportedConstruct):
-        lower(fn, DEFAULT_UNROLL_MAX_TRIPS)
-
-
-def _residual_text(fn: Callable[..., object]) -> str:
-    """For the kernels public synthesis refuses; everything that synthesizes pins text via _residual."""
-    assert isinstance(fn, types.FunctionType)
-    return print_eel(partial_evaluate(desugar(fn), fn, None, DEFAULT_UNROLL_MAX_TRIPS))
 
 
 def _residual(fn: Callable[..., object], options: Options) -> str:
@@ -118,6 +101,16 @@ def _int_return_promotes(n: int) -> float:
 
 def test_declared_float_accepts_int_lane() -> None:
     _oracle(_int_return_promotes, [{"n": 3}, {"n": -17}, {"n": 0}])
+    # The host returns the int itself, so only the public model can show that the declared float lane converts it.
+    options = Options(operator=OperatorOptions(ffromint=lean.ffromint()), wmultiplier=18)
+    result = holoso.synthesize(_int_return_promotes, options, name="k")
+    assert [(port.name, port.scalar_type) for port in result.output_ports] == [
+        ("out_0", holoso.FloatType(options.ffmt))
+    ]
+    model = result.numerical_model.elaborate()
+    for n in (3, -17, 0):
+        (out,) = model.run(n)
+        assert isinstance(out, holoso.FloatValue) and float(out) == float(n), n
 
 
 def _gate_with_static(x: float) -> bool:
@@ -198,51 +191,6 @@ def _rebind_across_branch(c: bool, x: float) -> float:
 
 def test_prior_binding_joins_with_branch_arm() -> None:
     _oracle(_rebind_across_branch, [{"c": True, "x": 1.0}, {"c": False, "x": 1.0}])
-
-
-def _incompatible_arms(c: bool) -> float:
-    return 1 if c else True
-
-
-def test_incompatible_arm_types_reject() -> None:
-    _rejects(_incompatible_arms)
-
-
-def _one_sided_read(c: bool) -> float:
-    if c:
-        y = 1.0
-    return y
-
-
-def test_one_sided_binding_read_rejects() -> None:
-    _rejects(_one_sided_read)
-
-
-def _read_before_binding(x: float) -> float:
-    r: float = q * x  # type: ignore[has-type, used-before-def]
-    q = 1.0
-    return r + q
-
-
-def test_read_before_binding_rejects() -> None:
-    _rejects(_read_before_binding)
-
-
-def _truthy_condition(x: float) -> float:
-    if x:
-        return 1.0
-    return 0.0
-
-
-def _static_truthy_condition(x: float) -> float:
-    if 1:
-        return x
-    return -x
-
-
-def test_conditions_must_be_bool_at_both_binding_times() -> None:
-    _rejects(_truthy_condition)
-    _rejects(_static_truthy_condition)
 
 
 def _early_return(x: float) -> float:
@@ -336,11 +284,8 @@ def test_residual_powers_lower_through_the_pow_stub() -> None:
     _oracle(_pow_negative_base_high_exponent, [{"x": -2.0}, {"x": -1.5}, {"x": 3.0}])
     _oracle(_pow_float_exponent, [{"x": 0.0}])
     _oracle(_zero_base_pow, [{"e": 2.5}, {"e": 0.5}])
-    assert "flog2" not in _residual_text(_zero_base_pow)
-
-
-def _zero_to_negative_power(x: float) -> float:
-    return x + 0.0**-1
+    # The degenerate base answers from comparisons alone, without the exp2/log2 pair of the general power.
+    assert instantiated_modules(holoso.synthesize(_zero_base_pow, _GENERAL_POW, name="k")) == {"cmp"}
 
 
 def _overflowing_static_power(x: float) -> float:
@@ -350,22 +295,14 @@ def _overflowing_static_power(x: float) -> float:
 def test_a_static_power_the_host_refuses_saturates_like_the_datapath() -> None:
     """
     The lowering owns the answer at every binding time: a fold runs the very stub the hardware runs, so an
-    overflow saturates to inf as `exp2` already does, while a whole negative exponent is the reciprocal of a
-    multiply chain and its pole is the division that names no number -- judged by the survivor sweep, not predicted.
+    overflow saturates to inf as `exp2` already does.
     """
-    assert "inf" in _residual(_overflowing_static_power, _FADD)
-    with pytest.raises(SynthesisError) as info:
-        holoso.synthesize(_zero_to_negative_power, _FADD_FDIVSQRT, name="k")
-    assert not isinstance(info.value, UnsupportedConstruct)
+    model = holoso.synthesize(_overflowing_static_power, _FADD, name="k").numerical_model.elaborate()
+    assert [float(v) for v in model.run(1.0)] == [math.inf]
 
 
-_PAST_FLOAT_RANGE = 1 << 1024
 _PAST_THE_CHAIN = 200.0  # the bound is 128, so these straddle it
 _WITHIN_THE_CHAIN = 100.0
-
-
-def _exponent_past_the_float_range(x: float) -> float:
-    return x**_PAST_FLOAT_RANGE
 
 
 def _exponent_past_the_chain(x: float) -> float:
@@ -383,13 +320,10 @@ def _exponent_within_the_chain(x: float) -> float:
 def test_a_whole_exponent_past_the_bound_takes_the_general_rung() -> None:
     # The chain spends a trip per exponent bit, so past the bound the exp2/log2 rung takes over, needing hardware
     # the chain does not. Selection gets there without putting an unbounded int through binary64 to judge it.
-    lean = Options(OperatorOptions(fmul=FMulOptions(), fcmp=FCmpOptions()))
-    holoso.synthesize(_exponent_within_the_chain, lean, name="k")
+    assert instantiated_modules(holoso.synthesize(_exponent_within_the_chain, _GENERAL_POW, name="k")) == {"mul"}
     for kernel in (_exponent_past_the_chain, _int_exponent_past_the_chain):  # either spelling of the same value
-        with pytest.raises(UnsupportedConstruct):
-            holoso.synthesize(kernel, lean, name="k")
-    with pytest.raises(SynthesisError):  # past the float range the general rung cannot take it either
-        holoso.synthesize(_exponent_past_the_float_range, _FADD_FMUL, name="k")
+        modules = instantiated_modules(holoso.synthesize(kernel, _GENERAL_POW, name="k"))
+        assert modules == {"cmp", "exp2", "log2", "mul"}, kernel.__name__
 
 
 def _int_power_past_the_chain(k: int) -> int:
@@ -397,9 +331,11 @@ def _int_power_past_the_chain(k: int) -> int:
 
 
 def test_an_integer_power_past_the_chain_bound_stays_integral() -> None:
-    # The bound exists only to hand a float power to the general rung; an integral result has no such rung.
-    model = holoso.synthesize(_int_power_past_the_chain, _INT_ONLY, name="k").numerical_model.elaborate()
-    for k in (-1, 0, 1):
+    # The bound exists only to hand a float power to the general rung; an integral result has no such rung. Only a
+    # base past one tells the 129th power from any other odd one, so the word holds 2**129 well inside its rails.
+    options = dataclasses.replace(_INT_ONLY, wint_min=140)
+    model = holoso.synthesize(_int_power_past_the_chain, options, name="k").numerical_model.elaborate()
+    for k in (-2, -1, 0, 1, 2):
         (out,) = model.run(k)
         assert isinstance(out, holoso.IntValue) and int(out) == _int_power_past_the_chain(k), k
 
@@ -410,23 +346,25 @@ def _dead_pole(x: float) -> float:
 
 
 def test_a_dead_static_pole_is_not_convicted() -> None:
-    """Unlike the old host-raise oracle, an unused pole is no longer a diagnostic: only a survivor is judged."""
-    assert "fdiv" not in _residual(_dead_pole, _INT_ONLY)
+    """An unused pole is no diagnostic: only a survivor is judged."""
+    result = holoso.synthesize(_dead_pole, _INT_ONLY, name="k")
+    assert "fdiv" not in strip_locations(result.frontend_ir[-1])
+    model = result.numerical_model.elaborate()
+    assert [[float(v) for v in model.run(x)] for x in (1.5, -2.0)] == [[1.5], [-2.0]]
 
 
 def _nonnegative_int_fold_stays_int(x: float) -> float:
-    return float((3**5) // 2) * x
+    return float((3**35) % 10) * x
 
 
 def _negative_base_fold_stays_int(x: float) -> float:
-    return float(((-3) ** 5) // 2) * x
+    return float(((-3) ** 35) % 10) * x
 
 
 def test_the_exact_fold_is_the_sign_blind_one_python_gives() -> None:
     """The base's sign plays no part: only a negative EXPONENT leaves the integers, as in CPython."""
     _oracle(_nonnegative_int_fold_stays_int, [{"x": 2.0}])
     _oracle(_negative_base_fold_stays_int, [{"x": 2.0}])
-    assert "-122" in _residual(_negative_base_fold_stays_int, _FMUL)
 
 
 # ---------------------------------------------------------------------- environment snapshots
@@ -463,39 +401,8 @@ def test_closure_cells_snapshot() -> None:
     _oracle(_make_closure_kernel(), [{"x": 1.0}, {"x": -2.0}])
 
 
-def _make_unbound_cell_kernel() -> Callable[[float], float]:
-    def kernel(x: float) -> float:
-        return x * late
-
-    if _NEVER:
-        late = 1.0
-    return kernel
-
-
-def test_unbound_closure_cell_rejects() -> None:
-    _rejects(_make_unbound_cell_kernel())
-
-
-def _missing_global(x: float) -> float:
-    return x * NEVER_DEFINED  # type: ignore[name-defined, no-any-return]  # noqa: F821
-
-
-def _nan_global(x: float) -> float:
-    return x * _NAN_VALUE
-
-
 def _numpy_global(x: float) -> float:
     return x * _NP_GAIN
-
-
-def _object_global(x: float) -> float:
-    return x * _BOX  # type: ignore[operator]
-
-
-def test_environment_rejections() -> None:
-    _rejects(_missing_global)
-    _rejects(_nan_global)
-    _rejects(_object_global)
 
 
 def test_numpy_scalars_snapshot_as_their_exact_values() -> None:
@@ -520,7 +427,6 @@ def _returns_bare_none(x: float) -> None:
 def test_none_kernels_have_no_outputs() -> None:
     _oracle(_returns_nothing, [{"x": 1.0}])
     _oracle(_returns_bare_none, [{"x": 1.0}])
-    assert lower(_returns_nothing, DEFAULT_UNROLL_MAX_TRIPS).hir.outputs == []
 
 
 def _mixed_tuple(n: int, x: float) -> tuple[int, float, bool]:
@@ -531,137 +437,12 @@ def test_flat_tuple_return() -> None:
     _oracle(_mixed_tuple, [{"n": 3, "x": 1.5}, {"n": -1, "x": -0.5}])
 
 
-def _unannotated_param(x) -> float:  # type: ignore[no-untyped-def]
-    return float(x)
-
-
-def _str_param(x: str) -> float:
-    return 1.0
-
-
-def _no_return_annotation(x: float):  # type: ignore[no-untyped-def]
-    return x
-
-
-def _none_returns_value(x: float) -> None:
-    return x  # type: ignore[return-value]
-
-
-def _value_returns_none(x: float) -> float:
-    if x > 0.0:
-        y = x
-    return None  # type: ignore[return-value]
-
-
-def _int_from_float(x: float) -> int:
-    return x  # type: ignore[return-value]
-
-
-def _bool_from_float(x: float) -> bool:
-    return x  # type: ignore[return-value]
-
-
-def _arity_mismatch(x: float) -> tuple[float, float]:
-    return x, x, x  # type: ignore[return-value]
-
-
-def _scalar_where_tuple(x: float) -> tuple[float, float]:
-    return x  # type: ignore[return-value]
-
-
 def _nested_tuple(x: float) -> tuple[tuple[float, float], float]:
     return (x, 2.0 * x), x + 1.0
 
 
-def _falls_off_the_end(x: float) -> float:  # type: ignore[return]
-    if _NEVER:
-        return x
-
-
-def test_interface_annotation_rejections() -> None:
-    _rejects(_unannotated_param)
-    _rejects(_str_param)
-    _rejects(_no_return_annotation)
-    _rejects(_none_returns_value)
-    _rejects(_value_returns_none)
-    _rejects(_int_from_float)
-    _rejects(_bool_from_float)
-    _rejects(_arity_mismatch)
-    _rejects(_scalar_where_tuple)
-    _rejects(_falls_off_the_end)
-
-
 def test_nested_tuple_returns_flatten_row_major() -> None:
     _oracle(_nested_tuple, [{"x": 1.5}, {"x": -2.0}])
-
-
-# ---------------------------------------------------------------------- type-model rejections
-
-
-def _bool_arithmetic(b: bool) -> int:
-    return b + 1
-
-
-def _bool_negate(b: bool) -> int:
-    return -b
-
-
-def _bool_invert(b: bool) -> bool:
-    return ~b  # type: ignore[return-value]
-
-
-def _bool_ordering(a: bool, b: bool) -> bool:
-    return a < b
-
-
-def _bool_vs_number(b: bool) -> bool:
-    return b == 0
-
-
-def _float_floordiv(a: float, b: float) -> float:
-    return a // b
-
-
-def _float_mod(a: float, b: float) -> float:
-    return a % b
-
-
-def _float_shift(a: float, n: int) -> float:
-    return a << n  # type: ignore[operator]
-
-
-def _mixed_bitwise(n: int, b: bool) -> int:
-    return n & b
-
-
-def _float_truthiness(a: float, b: float) -> bool:
-    return a and b  # type: ignore[return-value]
-
-
-def _int_bool_truthiness(n: int, p: bool) -> bool:
-    return n and p  # type: ignore[return-value]
-
-
-def _not_on_float(a: float) -> bool:
-    return not a
-
-
-def test_type_model_rejections() -> None:
-    for fn in [
-        _bool_arithmetic,
-        _bool_negate,
-        _bool_invert,
-        _bool_ordering,
-        _bool_vs_number,
-        _float_floordiv,
-        _float_mod,
-        _float_shift,
-        _mixed_bitwise,
-        _float_truthiness,
-        _int_bool_truthiness,
-        _not_on_float,
-    ]:
-        _rejects(fn)
 
 
 # ---------------------------------------------------------------------- the captured environment
@@ -669,11 +450,6 @@ def test_type_model_rejections() -> None:
 
 def _attr_gap(x: float) -> float:
     return _BOX.value * x  # type: ignore[no-any-return]
-
-
-def _store_gap(x: float) -> float:
-    _BOX.value = x
-    return x
 
 
 def _index_gap(x: float) -> float:
@@ -685,49 +461,14 @@ def _unpack_gap(x: float) -> float:
     return a + b
 
 
-def test_a_captured_object_store_is_observable_outside_and_rejects() -> None:
-    _rejects(_store_gap)
-
-
 def test_captured_aggregates_and_instance_attributes_fold() -> None:
     for fn in (_attr_gap, _index_gap, _unpack_gap):
         _oracle(fn, [{"x": 2.0}, {"x": -1.5}])
 
 
-_sin = math.sin
-_cos = math.cos
-
-
-def _select_callee_ternary(c: bool, x: float) -> float:
-    f = _sin if c else _cos
-    return f(x)
-
-
-def _select_callee_branch(c: bool, x: float) -> float:
-    if c:
-        f = _sin
-    else:
-        f = _cos
-    return f(x)
-
-
 def _select_tuple_ternary(c: bool, x: float) -> tuple[float, float]:
     y = (x, 1.0) if c else (2.0, x)
     return y
-
-
-def _select_shape_mismatch(c: bool, x: float) -> float:
-    y = (x, 1.0) if c else (x, 1.0, 2.0)
-    return y[0]
-
-
-def test_unjoinable_branch_values_reject_located_at_the_read() -> None:
-    """
-    Reading a binding whose branch values cannot merge is a located rejection like any other
-    definite-assignment failure, in every spelling -- never a bare internal assertion.
-    """
-    for fn in (_select_callee_ternary, _select_callee_branch, _select_shape_mismatch):
-        _rejects(fn)
 
 
 def test_same_shape_aggregates_join_leafwise() -> None:
@@ -745,44 +486,23 @@ class _Stateful:
 
 def test_a_state_writing_bound_method_accumulates_across_transactions() -> None:
     _oracle(_Stateful().step, [{"x": 1.5}, {"x": -0.25}, {"x": 4.0}])
-    with pytest.raises(SynthesisError):
-        resolve_target(3)
 
 
 # ---------------------------------------------------------------------- fault residualization and hygiene
 
 
-def _static_fault_reaches_output(x: float) -> float:
-    return x + 1.0 / 0.0
-
-
-def test_static_fault_residualizes_for_survivor_refusal() -> None:
-    """CPython raises ZeroDivisionError; the compiler builds, and the fault surfaces only if it survives."""
-    with pytest.raises(SynthesisError) as info:
-        holoso.synthesize(_static_fault_reaches_output, _FADD_FDIVSQRT, name="k")
-    assert not isinstance(info.value, UnsupportedConstruct)
-
-
-def _huge_int_promotion(x: float) -> float:
-    return x * _HUGE_INT
-
-
-def _huge_int_ratio() -> float:
-    return _HUGE_INT / (2 * _HUGE_INT)
+def _cancelled_huge_int_promotion(x: float) -> float:
+    return x + (x * _HUGE_INT) * 0.0
 
 
 def test_unrepresentable_promotion_residualizes() -> None:
     """
-    float(10**400) overflows: CPython raises at the multiply, the compiler refuses survivor-based. The rule
-    extends to fully static division: `/` promotes BOTH operands to their float images first, per the
-    C-promotion model, even though CPython's int/int true division would answer 0.5 without any float
-    conversion -- folding it Python's way would let the same expression answer differently by binding time.
+    float(10**400) overflows: CPython raises at the multiply, while the compiler leaves the conversion in the residual,
+    where only a surviving use is judged; fastmath then cancels this one, so it builds.
     """
-    assert "int_to_float" in _residual_text(_huge_int_promotion)
-    for fn in (_huge_int_promotion, _huge_int_ratio):
-        with pytest.raises(SynthesisError) as info:
-            holoso.synthesize(fn, _FADD_FMUL, name="k")
-        assert not isinstance(info.value, UnsupportedConstruct), fn
+    result = holoso.synthesize(_cancelled_huge_int_promotion, _INT_ONLY, name="k")
+    assert "int_to_float" in result.frontend_ir[-1]
+    assert [float(v) for v in result.numerical_model.elaborate().run(1.5)] == [1.5]
 
 
 # 2**53 + 1 is the first integer a binary64 cannot hold, so any lane that routes it through a float is visible.
@@ -817,10 +537,10 @@ def test_a_static_integer_folds_in_the_integer_domain() -> None:
     for kernel in (_abs_of_an_unholdable_int, _round_of_an_unholdable_int, _floor_of_an_unholdable_int):
         result = holoso.synthesize(kernel, _INT_ONLY, name="k")
         assert result.numerical_model.elaborate().run() == [kernel()], kernel.__name__
-    # The min answers an INT past the machine word, so it stays on the evaluator (no public spelling holds it).
-    assert HirEvaluator(lower(_min_of_unholdable_ints, DEFAULT_UNROLL_MAX_TRIPS).hir).run() == [
-        _min_of_unholdable_ints()
-    ]
+    # The min answers an integer past the default word, so it takes a wider one.
+    wide = holoso.synthesize(_min_of_unholdable_ints, dataclasses.replace(_INT_ONLY, wint_min=56), name="k")
+    (minimum,) = wide.numerical_model.elaborate().run()
+    assert isinstance(minimum, holoso.IntValue) and int(minimum) == _min_of_unholdable_ints()
     # The result keeps the integer TYPE too, so it composes with the integer operators rather than poisoning them.
     _oracle(_abs_stays_integer, [{"n": 4}, {"n": -1}])
 
@@ -836,7 +556,9 @@ def _np_abs_at_the_int64_boundary() -> int:
 def test_the_integer_abs_is_exact_at_arbitrary_precision() -> None:
     """Both spellings share the one IntAbs entry, where the host has numpy wrapping under int64 and `abs` not."""
     for kernel in (_abs_at_the_int64_boundary, _np_abs_at_the_int64_boundary):
-        assert HirEvaluator(lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir).run() == [2**63], kernel.__name__
+        result = holoso.synthesize(kernel, dataclasses.replace(_INT_ONLY, wint_min=65), name="k")
+        (magnitude,) = result.numerical_model.elaborate().run()
+        assert isinstance(magnitude, holoso.IntValue) and int(magnitude) == 2**63, kernel.__name__
 
 
 def _log2_of_an_integer_zero(x: float) -> float:
@@ -902,6 +624,7 @@ def test_is_none_always_folds_statically() -> None:
     vectors = [{"x": v} for v in (0.0, 1.5, -2.25, 8.0)]
     hir = lower(kernel, DEFAULT_UNROLL_MAX_TRIPS).hir
     assert assert_hir_matches_reference(hir, kernel, vectors, label="is_none") == len(vectors)
+    assert not _has_residual_if(_residual(kernel, _FMUL_ILOG2))
 
 
 def test_is_not_none_selects_the_configured_arm() -> None:

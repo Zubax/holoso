@@ -12,7 +12,7 @@ from typing import ClassVar
 from .._errors import HolosoError
 from .._util import Relation
 from ._const import BoolConst, Const, FloatConst, IntConst, const_value
-from ._types import BoolType, FloatType, IntType, Signature
+from ._types import BoolType, FloatType, IntType, Signature, Type
 
 
 def _float_const(const: Const) -> FloatConst:
@@ -38,9 +38,10 @@ class NoNumber(HolosoError):
 
     It is a signal and not a refusal. Every pass that folds speculatively catches it and leaves the operation exactly
     as it stands, because unrolling and inlining SUBSTITUTE values and so manufacture expressions the kernel never
-    wrote -- `for w in [1.0, 0.0]: if w > 0.0: x / w` becomes `x / 0.0` -- and convicting one of those is the
-    compiler answering for its own transformation. What refuses is the gate at the HIR-to-MIR boundary, over what is
-    left once every deletion and substitution has run. See the fastmath charter in DESIGN.md.
+    wrote -- `for w in [4.0, -1.0]: r = r or (w > 0.0 and x < math.sqrt(w))` computes `math.sqrt(-1.0)` on its second
+    trip, the eager `and` evaluating both operands -- and convicting one of those is the compiler answering for its own
+    transformation. What refuses is the gate at the HIR-to-MIR boundary, over what is left once every deletion and
+    substitution has run. See the fastmath charter in DESIGN.md.
 
     `what` names the expression for that diagnostic; the signal carries no message of its own because where it is
     raised is not where it is reported.
@@ -126,8 +127,8 @@ class Operator(ABC):
     @property
     def mirror(self) -> "Operator | None":
         """
-        Declared rather than inferred from the algebra, because the answer is about bits: `fmin` breaks a tie toward
-        the second operand and `fmax` toward the first, so exchanging them flips the sign of a zero.
+        The operator answering the same with its first two operands exchanged, within the license of the fastmath
+        charter: a minimum or a maximum of two equal operands may be either of them.
         """
         return None
 
@@ -414,11 +415,15 @@ class FloatHypot(Operator):
     arity: int
 
     def __post_init__(self) -> None:
-        assert self.arity >= 1
+        assert self.arity >= 0
 
     @property
     def signature(self) -> Signature:
         return Signature((FloatType(),) * self.arity, FloatType())
+
+    @property
+    def mirror(self) -> Operator | None:
+        return self if self.arity > 1 else None
 
     def evaluate(self, operands: list[Const]) -> Const:
         return _fold_float(operands, "the magnitude", math.hypot)
@@ -469,7 +474,7 @@ class FloatIsNegInf(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatFma(Operator):
+class FloatFma(CommutativeOperator):
     """`a*b + c` rounded once, the product never a value of its own."""
 
     mnemonic: ClassVar[str] = "ffma"
@@ -481,7 +486,7 @@ class FloatFma(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatMin(Operator):
+class FloatMin(CommutativeOperator):
     mnemonic: ClassVar[str] = "fmin"
     signature: ClassVar[Signature] = Signature((FloatType(), FloatType()), FloatType())
     speculatable: ClassVar[bool] = True
@@ -493,7 +498,7 @@ class FloatMin(Operator):
 
 
 @dataclass(frozen=True, slots=True)
-class FloatMax(Operator):
+class FloatMax(CommutativeOperator):
     mnemonic: ClassVar[str] = "fmax"
     signature: ClassVar[Signature] = Signature((FloatType(), FloatType()), FloatType())
     speculatable: ClassVar[bool] = True
@@ -885,3 +890,6 @@ class BoolToInt(Operator):
     def evaluate(self, operands: list[Const]) -> Const:
         (a,) = [_bool_const(operand) for operand in operands]
         return IntConst(1 if a.value else 0)
+
+
+SELECT: dict[Type, Operator] = {FloatType(): FloatSelect(), IntType(): IntSelect(), BoolType(): BoolSelect()}

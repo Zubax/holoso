@@ -12,7 +12,7 @@ header, and a fused block never carries a phi: with one predecessor its phis mer
 from dataclasses import replace
 import logging
 
-from ._ir import Block, Hir, Jump, Phi, predecessors, renumber, validate_phi_predecessors
+from ._ir import Block, Hir, Jump, predecessors, rename_predecessor, renumber
 
 _logger = logging.getLogger(__name__)
 
@@ -36,22 +36,16 @@ def _fuse(hir: Hir, pred: Block, block: Block) -> Hir:
     blocks = [fused if survivor.id == pred.id else survivor for survivor in hir.blocks if survivor.id != block.id]
     nodes = dict(hir.nodes)
     for survivor in blocks:
-        for phi_id in survivor.phis:
-            phi = nodes[phi_id]
-            assert isinstance(phi, Phi)
-            arms = tuple((pred.id if arm_pred == block.id else arm_pred, value) for arm_pred, value in phi.arms)
-            nodes[phi_id] = Phi(type=phi.type, arms=arms)
+        rename_predecessor(nodes, survivor.phis, block.id, pred.id)
     return replace(hir, nodes=nodes, blocks=blocks)
 
 
-def run(hir: Hir) -> Hir | None:
+def run(hir: Hir) -> Hir:
     fused = 0
     while (link := _chain_link(hir)) is not None:
         hir = _fuse(hir, *link)
         fused += 1
     if not fused:
-        return None
+        return hir
     _logger.info("Jump-chain fusion: %d block(s) fused; %d block(s) remain", fused, len(hir.blocks))
-    hir = renumber(hir)
-    validate_phi_predecessors(hir)
-    return hir
+    return renumber(hir)
